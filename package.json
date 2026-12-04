@@ -1,0 +1,31 @@
+{
+  "name": "effect-forge-monorepo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "turbo run build",
+    "typecheck": "turbo run typecheck",
+    "test": "vitest run",
+    "lint": "oxlint --deny-warnings packages apps",
+    "lint:fix": "oxlint --fix packages apps",
+    "format": "oxfmt --write packages apps package.json tsconfig.base.json turbo.json .oxlintrc.json .oxfmtrc.json",
+    "format:check": "oxfmt --check packages apps package.json tsconfig.base.json turbo.json .oxlintrc.json .oxfmtrc.json",
+    "check": "pnpm typecheck && pnpm lint && pnpm format:check && pnpm test"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250927.0",
+    "@types/node": "26.6.11",
+    "effect": "4.2.0",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "rolldown": "^1.4.0",
+    "tsdown": "0.23.8",
+    "turbo": "2.11.13",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "packageManager": "pnpm@10.20.0"
+}

@@ -1,0 +1,202 @@
+import { Context, type Effect } from "effect";
+import type {
+  ForgeConflictError,
+  ForgeNotFoundError,
+  ForgeStorageError,
+  ForgeUnauthorizedError,
+} from "./Errors.js";
+import type {
+  AccessTokenRecord,
+  Comment,
+  Issue,
+  IssueState,
+  PullRequest,
+  PullRequestState,
+  Repository,
+  User,
+  Webhook,
+} from "./Schema.js";
+
+export interface CreateUserInput {
+  readonly username: string;
+  readonly email: string;
+  readonly displayName?: string | undefined;
+  readonly isAdmin?: boolean | undefined;
+}
+
+export interface CreateRepoMetadataInput {
+  readonly owner: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly defaultBranch?: string | undefined;
+  readonly isPrivate?: boolean | undefined;
+}
+
+export interface CreateIssueInput {
+  readonly repoId: string;
+  readonly title: string;
+  readonly body?: string | undefined;
+  readonly authorUsername: string;
+  readonly labels?: ReadonlyArray<string> | undefined;
+}
+
+export interface UpdateIssueInput {
+  readonly title?: string | undefined;
+  readonly body?: string | undefined;
+  readonly state?: IssueState | undefined;
+  readonly labels?: ReadonlyArray<string> | undefined;
+}
+
+export interface CreatePullRequestInput {
+  readonly repoId: string;
+  readonly title: string;
+  readonly body?: string | undefined;
+  readonly authorUsername: string;
+  readonly headRef: string;
+  readonly baseRef: string;
+}
+
+export interface UpdatePullRequestInput {
+  readonly title?: string | undefined;
+  readonly body?: string | undefined;
+  readonly state?: PullRequestState | undefined;
+  readonly mergeCommitOid?: string | null | undefined;
+}
+
+export interface CreateCommentInput {
+  readonly repoId: string;
+  readonly targetType: "issue" | "pull";
+  readonly targetNumber: number;
+  readonly authorUsername: string;
+  readonly body: string;
+}
+
+export interface MetadataStoreShape {
+  readonly createUser: (
+    input: CreateUserInput,
+  ) => Effect.Effect<User, ForgeConflictError | ForgeStorageError>;
+  readonly getUserByUsername: (
+    username: string,
+  ) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
+  readonly getUserById: (id: string) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
+  readonly listUsers: () => Effect.Effect<ReadonlyArray<User>, ForgeStorageError>;
+
+  readonly createRepo: (
+    input: CreateRepoMetadataInput,
+  ) => Effect.Effect<Repository, ForgeConflictError | ForgeStorageError>;
+  readonly getRepo: (
+    owner: string,
+    name: string,
+  ) => Effect.Effect<Repository, ForgeNotFoundError | ForgeStorageError>;
+  readonly listReposByOwner: (
+    owner: string,
+  ) => Effect.Effect<ReadonlyArray<Repository>, ForgeStorageError>;
+
+  readonly createIssue: (input: CreateIssueInput) => Effect.Effect<Issue, ForgeStorageError>;
+  readonly listIssues: (
+    repoId: string,
+    state?: IssueState,
+  ) => Effect.Effect<ReadonlyArray<Issue>, ForgeStorageError>;
+  readonly getIssue: (
+    repoId: string,
+    number: number,
+  ) => Effect.Effect<Issue, ForgeNotFoundError | ForgeStorageError>;
+  readonly updateIssue: (
+    repoId: string,
+    number: number,
+    patch: UpdateIssueInput,
+  ) => Effect.Effect<Issue, ForgeNotFoundError | ForgeStorageError>;
+
+  readonly createPullRequest: (
+    input: CreatePullRequestInput,
+  ) => Effect.Effect<PullRequest, ForgeStorageError>;
+  readonly listPullRequests: (
+    repoId: string,
+    state?: PullRequestState,
+  ) => Effect.Effect<ReadonlyArray<PullRequest>, ForgeStorageError>;
+  readonly getPullRequest: (
+    repoId: string,
+    number: number,
+  ) => Effect.Effect<PullRequest, ForgeNotFoundError | ForgeStorageError>;
+  readonly updatePullRequest: (
+    repoId: string,
+    number: number,
+    patch: UpdatePullRequestInput,
+  ) => Effect.Effect<PullRequest, ForgeNotFoundError | ForgeStorageError>;
+
+  readonly addComment: (input: CreateCommentInput) => Effect.Effect<Comment, ForgeStorageError>;
+  readonly listComments: (
+    repoId: string,
+    targetType: "issue" | "pull",
+    targetNumber: number,
+  ) => Effect.Effect<ReadonlyArray<Comment>, ForgeStorageError>;
+
+  readonly saveAccessToken: (record: AccessTokenRecord) => Effect.Effect<void, ForgeStorageError>;
+  readonly findAccessTokenByHash: (
+    tokenHash: string,
+  ) => Effect.Effect<AccessTokenRecord | undefined, ForgeStorageError>;
+
+  readonly listWebhooks: (
+    repoId: string,
+  ) => Effect.Effect<ReadonlyArray<Webhook>, ForgeStorageError>;
+  readonly createWebhook: (
+    repoId: string,
+    url: string,
+    events: ReadonlyArray<string>,
+  ) => Effect.Effect<Webhook, ForgeStorageError>;
+}
+
+export class MetadataStore extends Context.Service<MetadataStore, MetadataStoreShape>()(
+  "@effect-forge/core/MetadataStore",
+) {}
+
+export interface StoredBlob {
+  readonly data: Uint8Array;
+  readonly contentType: string;
+}
+
+export interface BlobStoreShape {
+  readonly get: (key: string) => Effect.Effect<StoredBlob | undefined, ForgeStorageError>;
+  readonly put: (
+    key: string,
+    data: Uint8Array,
+    contentType?: string,
+  ) => Effect.Effect<void, ForgeStorageError>;
+  readonly delete: (key: string) => Effect.Effect<void, ForgeStorageError>;
+}
+
+export class BlobStore extends Context.Service<BlobStore, BlobStoreShape>()(
+  "@effect-forge/core/BlobStore",
+) {}
+
+export interface AuthServiceShape {
+  readonly createToken: (
+    userId: string,
+    name: string,
+    scopes?: ReadonlyArray<string>,
+  ) => Effect.Effect<
+    { readonly token: string; readonly record: AccessTokenRecord },
+    ForgeStorageError
+  >;
+  readonly authenticate: (
+    authorizationHeader: string | undefined,
+  ) => Effect.Effect<User, ForgeUnauthorizedError | ForgeNotFoundError | ForgeStorageError>;
+}
+
+export class AuthService extends Context.Service<AuthService, AuthServiceShape>()(
+  "@effect-forge/core/AuthService",
+) {}
+
+export interface WebhookEvent {
+  readonly event: string;
+  readonly repoId: string;
+  readonly payload: Readonly<Record<string, unknown>>;
+}
+
+export interface WebhookDispatcherShape {
+  readonly dispatch: (event: WebhookEvent) => Effect.Effect<void>;
+}
+
+export class WebhookDispatcher extends Context.Service<WebhookDispatcher, WebhookDispatcherShape>()(
+  "@effect-forge/core/WebhookDispatcher",
+) {}

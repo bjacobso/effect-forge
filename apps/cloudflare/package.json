@@ -1,0 +1,20 @@
+{
+  "name": "@effect-forge/cloudflare-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "deploy": "npx tsx alchemy.run.ts",
+    "dev": "npx tsx alchemy.run.ts"
+  },
+  "dependencies": {
+    "@effect-forge/cloudflare": "workspace:*",
+    "@effect-forge/core": "workspace:*",
+    "@effect-forge/git": "workspace:*",
+    "@effect-forge/http": "workspace:*"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.0"
+  }
+}
