@@ -177,3 +177,19 @@ export const ReleaseSchema = Schema.Struct({
   createdAt: Schema.String,
 });
 export type Release = typeof ReleaseSchema.Type;
+
+export const CommitStatusStateSchema = Schema.Literals(["pending", "success", "failure", "error"]);
+export type CommitStatusState = typeof CommitStatusStateSchema.Type;
+
+export const CommitStatusSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  commitOid: Schema.String,
+  context: Schema.String,
+  state: CommitStatusStateSchema,
+  description: Schema.String,
+  targetUrl: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type CommitStatus = typeof CommitStatusSchema.Type;

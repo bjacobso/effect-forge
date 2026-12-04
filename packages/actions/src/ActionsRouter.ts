@@ -16,6 +16,7 @@ const errorToResponse = (err: ActionsError): HttpServerResponse.HttpServerRespon
         { status: 400 },
       );
     case "StepExecutionError":
+    case "ActionsStorageError":
       return HttpServerResponse.jsonUnsafe(
         { error: err._tag, message: err.message },
         { status: 500 },
@@ -61,13 +62,15 @@ export const ActionsRoutesLive = HttpRouter.use((router) =>
     const actions = yield* ActionsService;
 
     yield* router.add("GET", "/api/v1/repos/:owner/:repo/actions/runs", () =>
-      Effect.gen(function* () {
-        const params = yield* HttpRouter.params;
-        const owner = params.owner ?? "";
-        const repo = params.repo ?? "";
-        const runs = yield* actions.listRuns(owner, repo);
-        return HttpServerResponse.jsonUnsafe(runs);
-      }),
+      handleActions(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repo = params.repo ?? "";
+          const runs = yield* actions.listRuns(owner, repo);
+          return HttpServerResponse.jsonUnsafe(runs);
+        }),
+      ),
     );
 
     yield* router.add("POST", "/api/v1/repos/:owner/:repo/actions/dispatch", (req) =>

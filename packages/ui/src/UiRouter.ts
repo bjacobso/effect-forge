@@ -1,3 +1,4 @@
+import { ActionsService, type ActionsStorageError, type WorkflowRun } from "@effect-forge/actions";
 import {
   type ForgeError,
   ForgeService,
@@ -6,6 +7,11 @@ import {
 } from "@effect-forge/core";
 import { Effect } from "effect";
 import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  ActionRunDetailPageComponent,
+  ActionsListPageComponent,
+  type WorkflowRunView,
+} from "./ActionsPage.js";
 import {
   CommitsPageComponent,
   type CommitView,
@@ -75,7 +81,9 @@ const isBinaryBytes = (bytes: Uint8Array): boolean => {
 const shortBranchName = (refName: string): string =>
   refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : refName;
 
-const errorStatus = (err: ForgeError): { readonly status: number; readonly title: string } => {
+type UiRouteError = ForgeError | ActionsStorageError;
+
+const errorStatus = (err: UiRouteError): { readonly status: number; readonly title: string } => {
   switch (err._tag) {
     case "ForgeNotFoundError":
     case "GitObjectNotFoundError":
@@ -96,7 +104,7 @@ const errorStatus = (err: ForgeError): { readonly status: number; readonly title
   }
 };
 
-const errorMessage = (err: ForgeError): string => {
+const errorMessage = (err: UiRouteError): string => {
   if ("message" in err && typeof err.message === "string") {
     return err.message;
   }
@@ -104,7 +112,7 @@ const errorMessage = (err: ForgeError): string => {
 };
 
 const handleUi = <R>(
-  eff: Effect.Effect<HttpServerResponse.HttpServerResponse, ForgeError, R>,
+  eff: Effect.Effect<HttpServerResponse.HttpServerResponse, UiRouteError, R>,
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R> =>
   Effect.catch(eff, (err) => {
     const { status, title } = errorStatus(err);
@@ -261,9 +269,44 @@ const renderRepoTree = (
  * Does not shadow `/api/v1/*`, `/:owner/:repo/info/refs`,
  * `/:owner/:repo/git-upload-pack`, or `/:owner/:repo/git-receive-pack`.
  */
+const toWorkflowRunView = (run: WorkflowRun): WorkflowRunView => ({
+  id: run.id,
+  executionId: run.executionId,
+  owner: run.owner,
+  repo: run.repo,
+  workflowName: run.workflowName,
+  ...(run.workflowPath !== undefined ? { workflowPath: run.workflowPath } : {}),
+  event: run.event,
+  ref: run.ref,
+  ...(run.sha !== undefined ? { sha: run.sha } : {}),
+  status: run.status,
+  jobs: run.jobs.map((job) => ({
+    jobId: job.jobId,
+    name: job.name,
+    runsOn: job.runsOn,
+    status: job.status,
+    steps: job.steps.map((step) => ({
+      index: step.index,
+      name: step.name,
+      ...(step.command !== undefined ? { command: step.command } : {}),
+      ...(step.uses !== undefined ? { uses: step.uses } : {}),
+      status: step.status,
+      ...(step.exitCode !== undefined ? { exitCode: step.exitCode } : {}),
+      ...(step.startedAt !== undefined ? { startedAt: step.startedAt } : {}),
+      ...(step.completedAt !== undefined ? { completedAt: step.completedAt } : {}),
+    })),
+    ...(job.startedAt !== undefined ? { startedAt: job.startedAt } : {}),
+    ...(job.completedAt !== undefined ? { completedAt: job.completedAt } : {}),
+  })),
+  createdAt: run.createdAt,
+  ...(run.startedAt !== undefined ? { startedAt: run.startedAt } : {}),
+  ...(run.completedAt !== undefined ? { completedAt: run.completedAt } : {}),
+});
+
 export const ForgeUiRoutesLive = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const forge = yield* ForgeService;
+    const actionsOpt = yield* Effect.serviceOption(ActionsService);
     const sessionSecret = yield* resolveSessionSecret;
 
     // Home / Explore
@@ -555,15 +598,26 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
           const branches = rawBranches.map((b) => shortBranchName(b.name));
           const rawCommits = yield* forge.listCommits(owner, repoName, ref, limit);
 
-          const commits: Array<CommitView> = rawCommits.map((c) => ({
-            oid: c.oid,
-            tree: c.tree,
-            parents: [...c.parents],
-            authorName: c.author.name,
-            authorEmail: c.author.email,
-            authorTimestamp: c.author.timestamp,
-            message: c.message,
-          }));
+          const commits: Array<CommitView> = yield* Effect.forEach(rawCommits, (c) =>
+            forge.listCommitStatuses(owner, repoName, c.oid).pipe(
+              Effect.catch(() => Effect.succeed([])),
+              Effect.map((statuses) => ({
+                oid: c.oid,
+                tree: c.tree,
+                parents: [...c.parents],
+                authorName: c.author.name,
+                authorEmail: c.author.email,
+                authorTimestamp: c.author.timestamp,
+                message: c.message,
+                statuses: statuses.map((s) => ({
+                  context: s.context,
+                  state: s.state,
+                  description: s.description,
+                  targetUrl: s.targetUrl,
+                })),
+              })),
+            ),
+          );
 
           let diffFiles: Array<DiffFileView> = [];
           if (selectedDiffOid) {
@@ -810,6 +864,21 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
           const pull = yield* forge.getPullRequest(owner, repoName, num);
           const comments = yield* forge.listComments(owner, repoName, "pull", num);
           const reviews = yield* forge.listPullRequestReviews(owner, repoName, num);
+          const headCommits = yield* forge
+            .listCommits(owner, repoName, pull.headRef, 1)
+            .pipe(Effect.catch(() => Effect.succeed([])));
+          const headOid = headCommits[0]?.oid;
+          const rawStatuses = headOid
+            ? yield* forge
+                .listCommitStatuses(owner, repoName, headOid)
+                .pipe(Effect.catch(() => Effect.succeed([])))
+            : [];
+          const commitStatuses = rawStatuses.map((s) => ({
+            context: s.context,
+            state: s.state,
+            description: s.description,
+            targetUrl: s.targetUrl,
+          }));
           const diffFiles = yield* diffRefs(forge, owner, repoName, pull.baseRef, pull.headRef);
 
           const html = yield* renderPage(PullDetailPageComponent, {
@@ -817,6 +886,7 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
             pull,
             comments: [...comments],
             reviews: [...reviews],
+            commitStatuses,
             diffFiles,
             currentUser,
           });
@@ -891,6 +961,155 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
           });
 
           return redirectResponse(`/${owner}/${repoName}/pulls/${num}`);
+        }),
+      ),
+    );
+
+    // Actions: Workflow Runs List
+    yield* router.add("GET", "/:owner/:repo/actions", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+
+          if (actionsOpt._tag === "None") {
+            const html = yield* renderPage(ActionsListPageComponent, {
+              repo,
+              runs: [],
+              workflows: [],
+              actionsEnabled: false,
+              currentUser,
+              error: null,
+            });
+            return htmlResponse(html);
+          }
+
+          const actions = actionsOpt.value;
+          const [runs, registered] = yield* Effect.all([
+            actions.listRuns(owner, repoName),
+            actions.listWorkflows(owner, repoName),
+          ]);
+          const html = yield* renderPage(ActionsListPageComponent, {
+            repo,
+            runs: runs.map(toWorkflowRunView),
+            workflows: registered.map((w) => w.definition.name || w.path),
+            actionsEnabled: true,
+            currentUser,
+            error: null,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Actions: Dispatch Workflow Form
+    yield* router.add("POST", "/:owner/:repo/actions/dispatch", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+
+          if (actionsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Actions Unavailable",
+              message: "ActionsService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const actions = actionsOpt.value;
+          const form = yield* readFormBody(req);
+          const workflow = (form.workflow ?? "").trim() || undefined;
+          const ref = (form.ref ?? repo.defaultBranch).trim() || repo.defaultBranch;
+          const yaml = (form.yaml ?? "").trim() || undefined;
+
+          const dispatchResult = yield* actions
+            .dispatch({
+              owner,
+              repo: repoName,
+              workflow,
+              yaml,
+              ref,
+              event: "workflow_dispatch",
+            })
+            .pipe(Effect.result);
+
+          if (dispatchResult._tag === "Failure") {
+            const [runs, registered] = yield* Effect.all([
+              actions.listRuns(owner, repoName),
+              actions.listWorkflows(owner, repoName),
+            ]);
+            const errMsg =
+              "message" in dispatchResult.failure
+                ? dispatchResult.failure.message
+                : `Workflow "${workflow ?? ""}" not found.`;
+            const html = yield* renderPage(ActionsListPageComponent, {
+              repo,
+              runs: runs.map(toWorkflowRunView),
+              workflows: registered.map((w) => w.definition.name || w.path),
+              actionsEnabled: true,
+              currentUser,
+              error: errMsg,
+            });
+            return htmlResponse(html, 400);
+          }
+
+          return redirectResponse(
+            `/${owner}/${repoName}/actions/runs/${encodeURIComponent(dispatchResult.success.id)}`,
+          );
+        }),
+      ),
+    );
+
+    // Actions: Run Detail & Step Logs
+    yield* router.add("GET", "/:owner/:repo/actions/runs/:runId", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const runId = params.runId ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+
+          if (actionsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Actions Unavailable",
+              message: "ActionsService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const actions = actionsOpt.value;
+          const runResult = yield* actions.getRun(owner, repoName, runId).pipe(Effect.result);
+          if (runResult._tag === "Failure") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 404,
+              title: "Not Found",
+              message: `Workflow run "${runId}" not found.`,
+            });
+            return htmlResponse(html, 404);
+          }
+
+          const logs = yield* actions
+            .getRunLogs(owner, repoName, runId)
+            .pipe(Effect.catch(() => Effect.succeed([])));
+
+          const html = yield* renderPage(ActionRunDetailPageComponent, {
+            repo,
+            run: toWorkflowRunView(runResult.success),
+            logs: [...logs],
+            currentUser,
+          });
+          return htmlResponse(html);
         }),
       ),
     );

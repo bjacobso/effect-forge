@@ -7,7 +7,12 @@ import {
 import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
-import { DiffFileViewSchema, renderUnifiedDiffView } from "./CommitsPage.js";
+import {
+  CommitStatusViewSchema,
+  DiffFileViewSchema,
+  renderCommitStatuses,
+  renderUnifiedDiffView,
+} from "./CommitsPage.js";
 import { pageShell, renderMarkdown } from "./Layout.js";
 
 const prStateBadgeClass = (state: "open" | "closed" | "merged"): string => {
@@ -129,6 +134,7 @@ export const PullDetailPagePropsSchema = Schema.Struct({
   comments: Schema.Array(CommentSchema),
   diffFiles: Schema.Array(DiffFileViewSchema),
   reviews: Schema.optional(Schema.Array(PullRequestReviewSchema)),
+  commitStatuses: Schema.optional(Schema.Array(CommitStatusViewSchema)),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type PullDetailPageProps = typeof PullDetailPagePropsSchema.Type;
@@ -150,6 +156,7 @@ export const PullDetailPageComponent = Html.component({
   view: (h) => {
     const { repo, pull, comments, diffFiles, currentUser } = h.props;
     const reviews = h.props.reviews ?? [];
+    const commitStatuses = h.props.commitStatuses ?? [];
     const pullHref = `/${repo.owner}/${repo.name}/pulls/${pull.number}`;
     const mergeAction = `${pullHref}/merge`;
 
@@ -205,6 +212,19 @@ export const PullDetailPageComponent = Html.component({
                   : h.p.class("muted").children("No description provided."),
               ),
           ),
+        commitStatuses.length > 0
+          ? h.section
+              .class("card")
+              .children(
+                h.div
+                  .class("card-header")
+                  .children(
+                    h.span.children("Checks"),
+                    h.span.class("badge").children(`${commitStatuses.length}`),
+                  ),
+                h.div.class("card-body").children(renderCommitStatuses(h, commitStatuses)),
+              )
+          : undefined,
         pull.state === "open"
           ? h.section.class("card").children(
               h.div.class("card-header").children("Merge Pull Request"),

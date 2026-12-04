@@ -13,6 +13,12 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit"
   },
+  "dependencies": {
+    "@effect-forge/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@effect-forge/git": "workspace:*"
+  },
   "peerDependencies": {
     "effect": "^4.2.0"
   }

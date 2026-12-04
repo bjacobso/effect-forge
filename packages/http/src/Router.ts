@@ -1,5 +1,6 @@
 import {
   type ArchiveFormat,
+  type CommitStatusState,
   type ForgeError,
   ForgeService,
   ForgeValidationError,
@@ -277,6 +278,49 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
     );
 
     // Repositories
+    yield* router.add("POST", "/api/v1/repos/provision", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          yield* enforceWriteAuth(req, authCtx);
+          const body = yield* readJsonBody<{
+            owner: string;
+            name: string;
+            description?: string | undefined;
+            defaultBranch?: string | undefined;
+            isPrivate?: boolean | undefined;
+            files?: Readonly<Record<string, string>> | undefined;
+            author?:
+              | {
+                  name: string;
+                  email: string;
+                  timestamp?: number | undefined;
+                  timezone?: string | undefined;
+                }
+              | undefined;
+            commitMessage?: string | undefined;
+          }>(req);
+          const result = yield* forge.provisionRepo({
+            owner: body.owner,
+            name: body.name,
+            description: body.description,
+            defaultBranch: body.defaultBranch,
+            isPrivate: body.isPrivate,
+            files: body.files ?? {},
+            author: body.author
+              ? {
+                  name: body.author.name,
+                  email: body.author.email,
+                  timestamp: body.author.timestamp ?? Math.floor(Date.now() / 1000),
+                  timezone: body.author.timezone ?? "+0000",
+                }
+              : undefined,
+            commitMessage: body.commitMessage,
+          });
+          return HttpServerResponse.jsonUnsafe(result, { status: 201 });
+        }),
+      ),
+    );
+
     yield* router.add("POST", "/api/v1/repos", (req) =>
       handleForge(
         Effect.gen(function* () {
@@ -316,6 +360,40 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           yield* enforceRepoReadAuth(req, repo, authCtx);
           const branches = yield* forge.listBranches(owner, repoName);
           return HttpServerResponse.jsonUnsafe(branches);
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/commits/:oid/statuses", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const statuses = yield* forge.listCommitStatuses(owner, repoName, params.oid ?? "");
+          return HttpServerResponse.jsonUnsafe(statuses);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/commits/:oid/statuses", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            context: string;
+            state: CommitStatusState;
+            description?: string | undefined;
+            targetUrl?: string | null | undefined;
+          }>(req);
+          const status = yield* forge.setCommitStatus(owner, repoName, params.oid ?? "", body);
+          return HttpServerResponse.jsonUnsafe(status, { status: 201 });
         }),
       ),
     );

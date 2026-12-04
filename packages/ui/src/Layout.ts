@@ -14,7 +14,7 @@ export interface RepoNavContext {
   readonly defaultBranch: string;
   readonly isPrivate: boolean;
   readonly description?: string | undefined;
-  readonly activeTab: "code" | "commits" | "issues" | "pulls";
+  readonly activeTab: "code" | "commits" | "issues" | "pulls" | "actions";
 }
 
 export const FORGE_STYLESHEET = `
@@ -665,6 +665,76 @@ a:hover {
   color: #ffffff;
 }
 
+.status-list {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.status-pill:hover {
+  text-decoration: none;
+  opacity: 0.88;
+}
+
+.status-success {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.status-failure {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.status-pending {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.log-terminal {
+  background: #0d1117;
+  color: #e6edf3;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 0;
+}
+
+.log-line {
+  display: flex;
+  gap: 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.log-time {
+  color: #8b949e;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.log-stderr {
+  color: #f85149;
+}
+
+.log-system {
+  color: #79c0ff;
+}
+
 .footer {
   max-width: 1200px;
   margin: 24px auto 32px;
@@ -763,6 +833,10 @@ export const pageShell = <Msg>(
                   .class(repo.activeTab === "pulls" ? "repo-tab active" : "repo-tab")
                   .attr("href", `/${repo.owner}/${repo.repo}/pulls`)
                   .children("Pull Requests"),
+                h.a
+                  .class(repo.activeTab === "actions" ? "repo-tab active" : "repo-tab")
+                  .attr("href", `/${repo.owner}/${repo.repo}/actions`)
+                  .children("Actions"),
               ),
           ),
         )

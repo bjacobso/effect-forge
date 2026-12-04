@@ -1,4 +1,4 @@
-import { Context, Data, Effect, Layer, Queue, Schema, Stream } from "effect";
+import { Context, Data, Effect, Layer, Option, Queue, Schema, Stream } from "effect";
 import { Activity, Workflow, WorkflowEngine } from "effect/workflow";
 import {
   matchesWorkflowTrigger,
@@ -8,6 +8,7 @@ import {
   type WorkflowParseError,
   type WorkflowStep,
 } from "./Parser.js";
+import { ActionsStore, type ActionsStorageError, makeInMemoryActionsStore } from "./Store.js";
 
 export type RunStatus = "queued" | "running" | "success" | "failure";
 export type StepStatus = RunStatus | "skipped";
@@ -30,6 +31,7 @@ export class StepExecutionError extends Data.TaggedError("StepExecutionError")<{
 export type ActionsError =
   | ActionsNotFoundError
   | ActionsValidationError
+  | ActionsStorageError
   | WorkflowParseError
   | StepExecutionError;
 
@@ -98,6 +100,7 @@ export interface StepExecutionContext {
   readonly step: WorkflowStep;
   readonly ref: string;
   readonly sha?: string | undefined;
+  readonly files?: Readonly<Record<string, string>> | undefined;
   readonly env: Readonly<Record<string, string>>;
   readonly log: (message: string, stream?: LogStream) => Effect.Effect<void>;
 }
@@ -117,13 +120,7 @@ export class StepRunner extends Context.Service<StepRunner, StepRunnerShape>()(
   "@effect-forge/actions/StepRunner",
 ) {}
 
-/**
- * Default in-memory `StepRunner` for testing and local execution.
- *
- * Interprets basic shell lines (`echo`, `exit <code>`, `fail <msg>`) and
- * logs `uses:` actions without spawning external processes.
- */
-export const InMemoryStepRunnerLive: Layer.Layer<StepRunner> = Layer.succeed(StepRunner, {
+export const inMemoryStepRunner: StepRunnerShape = {
   runStep: (ctx) =>
     Effect.gen(function* () {
       if (ctx.step.uses !== undefined) {
@@ -173,7 +170,18 @@ export const InMemoryStepRunnerLive: Layer.Layer<StepRunner> = Layer.succeed(Ste
 
       return { exitCode: 0, output: outputs.join("\n") };
     }),
-});
+};
+
+/**
+ * Default in-memory `StepRunner` for testing and local execution.
+ *
+ * Interprets basic shell lines (`echo`, `exit <code>`, `fail <msg>`) and
+ * logs `uses:` actions without spawning external processes.
+ */
+export const InMemoryStepRunnerLive: Layer.Layer<StepRunner> = Layer.succeed(
+  StepRunner,
+  inMemoryStepRunner,
+);
 
 export const ActionsRunWorkflowPayloadSchema = Schema.Struct({
   runId: Schema.String,
@@ -217,6 +225,7 @@ export interface TriggerEventInput {
   readonly event: string;
   readonly ref?: string | undefined;
   readonly sha?: string | undefined;
+  readonly files?: Readonly<Record<string, string>> | undefined;
   readonly async?: boolean | undefined;
 }
 
@@ -228,6 +237,7 @@ export interface DispatchWorkflowInput {
   readonly event?: string | undefined;
   readonly ref?: string | undefined;
   readonly sha?: string | undefined;
+  readonly files?: Readonly<Record<string, string>> | undefined;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
   readonly async?: boolean | undefined;
 }
@@ -240,29 +250,34 @@ export interface ActionsServiceShape {
     owner: string,
     repo: string,
   ) => Effect.Effect<ReadonlyArray<RegisteredWorkflow>>;
-  readonly triggerEvent: (input: TriggerEventInput) => Effect.Effect<ReadonlyArray<WorkflowRun>>;
+  readonly triggerEvent: (
+    input: TriggerEventInput,
+  ) => Effect.Effect<ReadonlyArray<WorkflowRun>, ActionsStorageError>;
   readonly dispatch: (
     input: DispatchWorkflowInput,
   ) => Effect.Effect<
     WorkflowRun,
-    ActionsNotFoundError | ActionsValidationError | WorkflowParseError
+    ActionsNotFoundError | ActionsValidationError | ActionsStorageError | WorkflowParseError
   >;
-  readonly listRuns: (owner: string, repo: string) => Effect.Effect<ReadonlyArray<WorkflowRun>>;
+  readonly listRuns: (
+    owner: string,
+    repo: string,
+  ) => Effect.Effect<ReadonlyArray<WorkflowRun>, ActionsStorageError>;
   readonly getRun: (
     owner: string,
     repo: string,
     runId: string,
-  ) => Effect.Effect<WorkflowRun, ActionsNotFoundError>;
+  ) => Effect.Effect<WorkflowRun, ActionsNotFoundError | ActionsStorageError>;
   readonly getRunLogs: (
     owner: string,
     repo: string,
     runId: string,
-  ) => Effect.Effect<ReadonlyArray<StepLog>, ActionsNotFoundError>;
+  ) => Effect.Effect<ReadonlyArray<StepLog>, ActionsNotFoundError | ActionsStorageError>;
   readonly streamRunLogs: (
     owner: string,
     repo: string,
     runId: string,
-  ) => Stream.Stream<StepLog, ActionsNotFoundError>;
+  ) => Stream.Stream<StepLog, ActionsNotFoundError | ActionsStorageError>;
 }
 
 export class ActionsService extends Context.Service<ActionsService, ActionsServiceShape>()(
@@ -309,6 +324,7 @@ interface MutableWorkflowRun {
 
 interface RunExecutionMeta {
   readonly definition: WorkflowDefinition;
+  readonly files?: Readonly<Record<string, string>> | undefined;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
 }
 
@@ -391,28 +407,27 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
   Effect.gen(function* () {
     const engine = yield* WorkflowEngine.WorkflowEngine;
     const stepRunner = yield* StepRunner;
+    const maybeStore = yield* Effect.serviceOption(ActionsStore);
+    const store = Option.isSome(maybeStore) ? maybeStore.value : makeInMemoryActionsStore();
 
-    let runCounter = 0;
     const workflowsByRepo = new Map<string, Array<RegisteredWorkflow>>();
     const runsById = new Map<string, MutableWorkflowRun>();
     const runMetaById = new Map<string, RunExecutionMeta>();
-    const logsByRunId = new Map<string, Array<StepLog>>();
     const logSubscribers = new Map<string, Set<(entry: StepLog | null) => void>>();
 
-    const appendLog = (runId: string, entry: StepLog): void => {
-      const list = logsByRunId.get(runId);
-      if (list) {
-        list.push(entry);
-      } else {
-        logsByRunId.set(runId, [entry]);
-      }
-      const subs = logSubscribers.get(runId);
-      if (subs) {
-        for (const sub of subs) {
-          sub(entry);
+    const persistRun = (run: MutableWorkflowRun): Effect.Effect<void> =>
+      store.saveRun(snapshotRun(run)).pipe(Effect.ignore);
+
+    const appendLog = (runId: string, entry: StepLog): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        yield* store.appendLogs(runId, [entry]).pipe(Effect.ignore);
+        const subs = logSubscribers.get(runId);
+        if (subs) {
+          for (const sub of subs) {
+            sub(entry);
+          }
         }
-      }
-    };
+      });
 
     const closeLogSubscribers = (runId: string): void => {
       const subs = logSubscribers.get(runId);
@@ -435,6 +450,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
         run.executionId = executionId;
         run.status = "running";
         run.startedAt = new Date().toISOString();
+        yield* persistRun(run);
 
         const orderedJobs = orderJobsTopologically(meta.definition.jobs);
         const jobStatusMap = new Map<string, RunStatus>();
@@ -455,7 +471,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
             for (const stepRun of jobRun.steps) {
               stepRun.status = "skipped";
             }
-            appendLog(payload.runId, {
+            yield* appendLog(payload.runId, {
               timestamp: new Date().toISOString(),
               jobId: jobDef.id,
               stepIndex: -1,
@@ -465,11 +481,13 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
             });
             jobStatusMap.set(jobDef.id, "failure");
             workflowFailed = true;
+            yield* persistRun(run);
             continue;
           }
 
           jobRun.status = "running";
           jobRun.startedAt = new Date().toISOString();
+          yield* persistRun(run);
           let jobFailed = false;
 
           for (let stepIndex = 0; stepIndex < jobDef.steps.length; stepIndex++) {
@@ -503,15 +521,13 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
                 stepRun.startedAt = new Date().toISOString();
 
                 const log = (message: string, stream: LogStream = "stdout"): Effect.Effect<void> =>
-                  Effect.sync(() => {
-                    appendLog(payload.runId, {
-                      timestamp: new Date().toISOString(),
-                      jobId: jobDef.id,
-                      stepIndex,
-                      stepName: stepRun.name,
-                      stream,
-                      message,
-                    });
+                  appendLog(payload.runId, {
+                    timestamp: new Date().toISOString(),
+                    jobId: jobDef.id,
+                    stepIndex,
+                    stepName: stepRun.name,
+                    stream,
+                    message,
                   });
 
                 const ctx: StepExecutionContext = {
@@ -525,6 +541,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
                   step: stepDef,
                   ref: payload.ref,
                   ...(run.sha !== undefined ? { sha: run.sha } : {}),
+                  ...(meta.files !== undefined ? { files: meta.files } : {}),
                   env: mergedEnv,
                   log,
                 };
@@ -566,11 +583,13 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           if (jobFailed) {
             workflowFailed = true;
           }
+          yield* persistRun(run);
         }
 
         const finalStatus = workflowFailed ? ("failure" as const) : ("success" as const);
         run.status = finalStatus;
         run.completedAt = new Date().toISOString();
+        yield* persistRun(run);
         closeLogSubscribers(payload.runId);
         return { runId: payload.runId, status: finalStatus };
       }),
@@ -584,12 +603,12 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
       readonly event: string;
       readonly ref: string;
       readonly sha?: string | undefined;
+      readonly files?: Readonly<Record<string, string>> | undefined;
       readonly inputs?: Readonly<Record<string, string>> | undefined;
       readonly async?: boolean | undefined;
-    }): Effect.Effect<WorkflowRun> =>
+    }): Effect.Effect<WorkflowRun, ActionsStorageError> =>
       Effect.gen(function* () {
-        runCounter += 1;
-        const runId = `run-${runCounter}`;
+        const runId = `run-${globalThis.crypto.randomUUID().slice(0, 12)}`;
         const orderedJobs = orderJobsTopologically(params.definition.jobs);
 
         const payload = {
@@ -632,9 +651,10 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
         runsById.set(runId, mutableRun);
         runMetaById.set(runId, {
           definition: params.definition,
+          ...(params.files !== undefined ? { files: params.files } : {}),
           ...(params.inputs !== undefined ? { inputs: params.inputs } : {}),
         });
-        logsByRunId.set(runId, []);
+        yield* store.saveRun(snapshotRun(mutableRun));
 
         if (params.async) {
           yield* ActionsRunWorkflow.execute(payload, { discard: true }).pipe(
@@ -653,13 +673,16 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
       owner: string,
       repo: string,
       runId: string,
-    ): Effect.Effect<MutableWorkflowRun, ActionsNotFoundError> => {
-      const run = runsById.get(runId);
-      if (!run || run.owner !== owner || run.repo !== repo) {
-        return Effect.fail(new ActionsNotFoundError({ entity: "WorkflowRun", key: runId }));
-      }
-      return Effect.succeed(run);
-    };
+    ): Effect.Effect<WorkflowRun, ActionsNotFoundError | ActionsStorageError> =>
+      Effect.gen(function* () {
+        const stored = yield* store.getRun(runId);
+        if (!stored || stored.owner !== owner || stored.repo !== repo) {
+          return yield* Effect.fail(
+            new ActionsNotFoundError({ entity: "WorkflowRun", key: runId }),
+          );
+        }
+        return stored;
+      });
 
     return {
       registerWorkflow: (input) =>
@@ -707,6 +730,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
               event: input.event,
               ref: input.ref ?? "refs/heads/main",
               ...(input.sha !== undefined ? { sha: input.sha } : {}),
+              ...(input.files !== undefined ? { files: input.files } : {}),
               ...(input.async !== undefined ? { async: input.async } : {}),
             });
             runs.push(run);
@@ -732,6 +756,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
               event,
               ref,
               ...(input.sha !== undefined ? { sha: input.sha } : {}),
+              ...(input.files !== undefined ? { files: input.files } : {}),
               ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
               ...(input.async !== undefined ? { async: input.async } : {}),
             });
@@ -772,32 +797,24 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
             event,
             ref,
             ...(input.sha !== undefined ? { sha: input.sha } : {}),
+            ...(input.files !== undefined ? { files: input.files } : {}),
             ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
             ...(input.async !== undefined ? { async: input.async } : {}),
           });
         }),
 
-      listRuns: (owner, repo) =>
-        Effect.sync(() => {
-          const result: Array<WorkflowRun> = [];
-          for (const run of runsById.values()) {
-            if (run.owner === owner && run.repo === repo) {
-              result.push(snapshotRun(run));
-            }
-          }
-          return result;
-        }),
+      listRuns: (owner, repo) => store.listRuns(repoKey(owner, repo)),
 
-      getRun: (owner, repo, runId) => getOwnedRun(owner, repo, runId).pipe(Effect.map(snapshotRun)),
+      getRun: (owner, repo, runId) => getOwnedRun(owner, repo, runId),
 
       getRunLogs: (owner, repo, runId) =>
-        getOwnedRun(owner, repo, runId).pipe(Effect.map(() => [...(logsByRunId.get(runId) ?? [])])),
+        getOwnedRun(owner, repo, runId).pipe(Effect.flatMap(() => store.getLogs(runId))),
 
       streamRunLogs: (owner, repo, runId) =>
-        Stream.callback<StepLog, ActionsNotFoundError>((queue) =>
+        Stream.callback<StepLog, ActionsNotFoundError | ActionsStorageError>((queue) =>
           Effect.gen(function* () {
             const run = yield* getOwnedRun(owner, repo, runId);
-            const existing = [...(logsByRunId.get(runId) ?? [])];
+            const existing = yield* store.getLogs(runId);
             for (const entry of existing) {
               Queue.offerUnsafe(queue, entry);
             }

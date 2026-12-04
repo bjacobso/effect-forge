@@ -1,21 +1,26 @@
 import * as path from "node:path";
 import {
   ActionsRoutesLive,
+  ActionsService,
   ActionsServiceLive,
-  InMemoryStepRunnerLive,
+  makeActionsGitEventDispatcher,
 } from "@effect-forge/actions";
 import {
+  makeD1ActionsStoreLayer,
   makeD1CollaborationStoreLayer,
+  makeD1CommitStatusStoreLayer,
+  makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
+  makeD1MultiTenantStoreLayer,
+  makeD1PackageIndexStoreLayer,
   makeSqlGitRefStoreLayer,
-  migrateD1CollabSchema,
-  migrateD1Schema,
+  migrateAllD1Schemas,
 } from "@effect-forge/cloudflare";
 import {
   ForgeService,
   ForgeServiceLive,
-  InMemoryMultiTenantStoreLive,
   LfsServiceLive,
+  makeMutableGitEventDispatcher,
   NoopWebhookDispatcherLive,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
@@ -24,6 +29,7 @@ import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
 import {
   makeNodeFsBlobStoreLayer,
   makeNodeFsGitObjectStoreLayer,
+  makeNodeShellStepRunnerLayer,
   makeNodeSqliteD1,
   makeNodeSqliteSqlStorage,
   startNodeForgeServer,
@@ -35,6 +41,18 @@ import { Effect, Layer } from "effect";
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number.parseInt(process.env.PORT ?? "3000", 10);
 const dataDir = path.resolve(process.env.FORGE_DATA_DIR ?? ".effect-forge");
+
+const DEMO_WORKFLOW_YAML = `name: Validate Repo
+on: [push, pull_request]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate JSON files
+        uses: effect/validate-json
+      - name: Check package.json exists
+        run: test -f package.json && echo "Checked $FORGE_REPO @ $FORGE_REF"
+`;
 
 const seedDemoData = Effect.gen(function* () {
   const forge = yield* ForgeService;
@@ -63,17 +81,13 @@ const seedDemoData = Effect.gen(function* () {
     })
     .pipe(Effect.ignore);
 
-  const repo = yield* forge.createRepo({
+  const { repo, commitOid: mainOid } = yield* forge.provisionRepo({
     owner: "ben",
     name: "effect-forge-demo",
     description: "Turnkey local Effect Forge demo repository",
     defaultBranch: "main",
-  });
-
-  const mainOid = yield* forge.commitFiles("ben", "effect-forge-demo", {
-    branch: "main",
     author,
-    message: "Initial commit: add README and sample Effect program",
+    commitMessage: "Initial commit: add README, workflow, and sample Effect program",
     files: {
       "README.md": [
         "# effect-forge-demo",
@@ -102,6 +116,7 @@ const seedDemoData = Effect.gen(function* () {
         null,
         2,
       ),
+      ".forge/workflows/validate.yml": DEMO_WORKFLOW_YAML,
     },
   });
 
@@ -140,6 +155,7 @@ const seedDemoData = Effect.gen(function* () {
         null,
         2,
       ),
+      ".forge/workflows/validate.yml": DEMO_WORKFLOW_YAML,
     },
   });
 
@@ -172,13 +188,16 @@ const start = async () => {
   const d1Handle = makeNodeSqliteD1(path.join(dataDir, "forge.db"));
   const refsHandle = makeNodeSqliteSqlStorage(path.join(dataDir, "refs.db"));
 
-  await Effect.runPromise(
-    Effect.all([migrateD1Schema(d1Handle.db), migrateD1CollabSchema(d1Handle.db)]),
-  );
+  await Effect.runPromise(migrateAllD1Schemas(d1Handle.db));
 
   const metadataLayer = makeD1MetadataStoreLayer(d1Handle.db);
   const collabLayer = makeD1CollaborationStoreLayer(d1Handle.db);
-  const multiTenantLayer = InMemoryMultiTenantStoreLive;
+  const multiTenantLayer = makeD1MultiTenantStoreLayer(d1Handle.db);
+  const commitStatusLayer = makeD1CommitStatusStoreLayer(d1Handle.db);
+  const actionsStoreLayer = makeD1ActionsStoreLayer(d1Handle.db);
+  const packageIndexLayer = makeD1PackageIndexStoreLayer(d1Handle.db);
+  const federationStoreLayer = makeD1FederationStoreLayer(d1Handle.db);
+
   const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
   const gitBackendLayer = PureTsGitBackendLive.pipe(
     Layer.provide(
@@ -190,7 +209,11 @@ const start = async () => {
   );
   const authLayer = TokenAuthServiceLive.pipe(Layer.provide(metadataLayer));
   const lfsLayer = LfsServiceLive.pipe(Layer.provide(blobLayer));
-  const actionsLayer = ActionsServiceLive.pipe(Layer.provide(InMemoryStepRunnerLive));
+  const actionsLayer = ActionsServiceLive.pipe(
+    Layer.provide(Layer.merge(makeNodeShellStepRunnerLayer(), actionsStoreLayer)),
+  );
+
+  const mutableDispatcher = makeMutableGitEventDispatcher();
 
   const forgeServiceLayer = ForgeServiceLive.pipe(
     Layer.provide(
@@ -198,6 +221,8 @@ const start = async () => {
         metadataLayer,
         collabLayer,
         multiTenantLayer,
+        commitStatusLayer,
+        mutableDispatcher.layer,
         gitBackendLayer,
         NoopWebhookDispatcherLive,
         authLayer,
@@ -208,6 +233,7 @@ const start = async () => {
 
   const appLayer = Layer.mergeAll(
     forgeServiceLayer,
+    actionsLayer,
     gitBackendLayer,
     lfsLayer,
     authLayer,
@@ -215,8 +241,16 @@ const start = async () => {
     multiTenantLayer,
   ).pipe(
     Layer.tap((ctx) =>
-      Effect.provide(seedDemoData, ctx).pipe(
-        Effect.catch((err) => Effect.sync(() => console.error("Failed to seed demo data:", err))),
+      Effect.gen(function* () {
+        const forge = yield* ForgeService;
+        const actions = yield* ActionsService;
+        mutableDispatcher.setDispatcher(makeActionsGitEventDispatcher(actions, forge));
+        yield* seedDemoData;
+      }).pipe(
+        Effect.provide(ctx),
+        Effect.catch((err) =>
+          Effect.sync(() => console.error("Failed to initialize local app:", err)),
+        ),
       ),
     ),
   );
@@ -224,8 +258,8 @@ const start = async () => {
   const extraRoutes = Layer.mergeAll(
     ForgeUiRoutesLive,
     ActionsRoutesLive.pipe(Layer.provide(actionsLayer)),
-    RegistryRoutesLive.pipe(Layer.provide(blobLayer)),
-    FederationRoutesLive,
+    RegistryRoutesLive.pipe(Layer.provide(Layer.merge(blobLayer, packageIndexLayer))),
+    FederationRoutesLive.pipe(Layer.provide(federationStoreLayer)),
   );
 
   const server = await startNodeForgeServer(appLayer, { host, port, extraRoutes });
@@ -235,6 +269,7 @@ const start = async () => {
   console.log(`  Data dir:   ${dataDir}`);
   console.log(`  Web UI:     ${server.url}`);
   console.log(`  Demo repo:  ${server.url}/ben/effect-forge-demo`);
+  console.log(`  Actions UI: ${server.url}/ben/effect-forge-demo/actions`);
   console.log(`  REST API:   ${server.url}/api/v1/version`);
   console.log(`  Git clone:  git clone ${server.url}/ben/effect-forge-demo.git`);
   console.log("");

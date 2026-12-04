@@ -792,4 +792,97 @@ describe("@effect-forge/http", () => {
     expect(downloadAssetRes.headers.get("content-disposition")).toContain("demo-v1.0.0.bin");
     expect(new Uint8Array(await downloadAssetRes.arrayBuffer())).toEqual(assetBytes);
   });
+
+  it("provisions customer repos and manages commit statuses", async () => {
+    const handler = createApp();
+
+    const provisionRes = await handler(
+      jsonRequest("/api/v1/repos/provision", {
+        method: "POST",
+        body: {
+          owner: "acme",
+          name: "sf-config",
+          description: "Customer config repo",
+          files: {
+            "config/account.json": '{"tier":"enterprise"}\n',
+            ".forge/workflows/validate.yml":
+              "name: Validate\non: [push]\njobs:\n  check:\n    runs-on: effect\n    steps:\n      - name: JSON\n        uses: effect/validate-json\n",
+          },
+          commitMessage: "Provision starter config\n",
+        },
+      }),
+    );
+    expect(provisionRes.status).toBe(201);
+    const provisioned = (await provisionRes.json()) as {
+      repo: { owner: string; name: string };
+      commitOid: string;
+    };
+    expect(provisioned.repo.owner).toBe("acme");
+    expect(provisioned.repo.name).toBe("sf-config");
+    expect(provisioned.commitOid).toMatch(/^[0-9a-f]{40}$/);
+
+    // Verify provisioned file exists in Git
+    const blobRes = await handler(
+      new Request(
+        "http://localhost/api/v1/repos/acme/sf-config/blob/main?path=config/account.json",
+      ),
+    );
+    expect(blobRes.status).toBe(200);
+    expect(await blobRes.text()).toContain('"tier":"enterprise"');
+
+    // Initially empty commit statuses
+    const emptyStatusesRes = await handler(
+      new Request(
+        `http://localhost/api/v1/repos/acme/sf-config/commits/${provisioned.commitOid}/statuses`,
+      ),
+    );
+    expect(emptyStatusesRes.status).toBe(200);
+    expect(await emptyStatusesRes.json()).toEqual([]);
+
+    // Post pending status
+    const pendingRes = await handler(
+      jsonRequest(`/api/v1/repos/acme/sf-config/commits/${provisioned.commitOid}/statuses`, {
+        method: "POST",
+        body: {
+          context: "ci/validate",
+          state: "pending",
+          description: "Running validation",
+        },
+      }),
+    );
+    expect(pendingRes.status).toBe(201);
+    const pending = (await pendingRes.json()) as { context: string; state: string };
+    expect(pending.context).toBe("ci/validate");
+    expect(pending.state).toBe("pending");
+
+    // Update same context to success with targetUrl
+    const successRes = await handler(
+      jsonRequest(`/api/v1/repos/acme/sf-config/commits/${provisioned.commitOid}/statuses`, {
+        method: "POST",
+        body: {
+          context: "ci/validate",
+          state: "success",
+          description: "All checks passed",
+          targetUrl: "/acme/sf-config/actions/runs/run-1",
+        },
+      }),
+    );
+    expect(successRes.status).toBe(201);
+
+    // List commit statuses
+    const listRes = await handler(
+      new Request(
+        `http://localhost/api/v1/repos/acme/sf-config/commits/${provisioned.commitOid}/statuses`,
+      ),
+    );
+    expect(listRes.status).toBe(200);
+    const statuses = (await listRes.json()) as Array<{
+      context: string;
+      state: string;
+      targetUrl: string | null;
+    }>;
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]?.state).toBe("success");
+    expect(statuses[0]?.targetUrl).toBe("/acme/sf-config/actions/runs/run-1");
+  });
 });

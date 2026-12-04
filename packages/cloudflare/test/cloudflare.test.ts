@@ -1,5 +1,12 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { BlobStore, CollaborationStore, MetadataStore, MultiTenantStore } from "@effect-forge/core";
+import { ActionsStore, type StepLog, type WorkflowRun } from "@effect-forge/actions";
+import {
+  BlobStore,
+  CollaborationStore,
+  CommitStatusStore,
+  MetadataStore,
+  MultiTenantStore,
+} from "@effect-forge/core";
 import { FederationStore } from "@effect-forge/federation";
 import {
   buildPack,
@@ -23,7 +30,9 @@ import {
   type D1PreparedStatementLike,
   type DurableObjectNamespaceLike,
   handleRepoDurableObjectRequest,
+  makeD1ActionsStoreLayer,
   makeD1CollaborationStoreLayer,
+  makeD1CommitStatusStoreLayer,
   makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
   makeD1MultiTenantStoreLayer,
@@ -762,6 +771,91 @@ describe("D1MultiTenantStore, D1PackageIndexStore & D1FederationStore", () => {
       expect(
         await runFed(Effect.flatMap(FederationStore, (f) => f.getActorPublicKey("ALICE"))),
       ).toContain("BEGIN PUBLIC KEY");
+
+      // 4. D1ActionsStore
+      const actionsLayer = makeD1ActionsStoreLayer(db);
+      const runActions = <A, E>(eff: Effect.Effect<A, E, ActionsStore>) =>
+        Effect.runPromise(Effect.provide(eff, actionsLayer));
+
+      const sampleRun: WorkflowRun = {
+        id: "run-1",
+        executionId: "exec-1",
+        owner: "acme",
+        repo: "sf-config",
+        workflowName: "Validate JSON",
+        workflowPath: ".forge/workflows/validate.yml",
+        event: "push",
+        ref: "refs/heads/main",
+        sha: "a".repeat(40),
+        status: "running",
+        jobs: [],
+        createdAt: "2026-12-04T00:00:00.000Z",
+      };
+      await runActions(Effect.flatMap(ActionsStore, (a) => a.saveRun(sampleRun)));
+      await runActions(
+        Effect.flatMap(ActionsStore, (a) => a.saveRun({ ...sampleRun, status: "success" })),
+      );
+      const loadedRun = await runActions(Effect.flatMap(ActionsStore, (a) => a.getRun("run-1")));
+      expect(loadedRun?.status).toBe("success");
+      const listedRuns = await runActions(
+        Effect.flatMap(ActionsStore, (a) => a.listRuns("ACME/SF-CONFIG")),
+      );
+      expect(listedRuns).toHaveLength(1);
+      expect(listedRuns[0]?.id).toBe("run-1");
+
+      const sampleLogs: ReadonlyArray<StepLog> = [
+        {
+          timestamp: "2026-12-04T00:00:01.000Z",
+          jobId: "validate",
+          stepIndex: 0,
+          stepName: "Validate JSON",
+          stream: "stdout",
+          message: "Validated 1 JSON file",
+        },
+      ];
+      await runActions(Effect.flatMap(ActionsStore, (a) => a.appendLogs("run-1", sampleLogs)));
+      const loadedLogs = await runActions(Effect.flatMap(ActionsStore, (a) => a.getLogs("run-1")));
+      expect(loadedLogs).toEqual(sampleLogs);
+
+      // 5. D1CommitStatusStore
+      const statusLayer = makeD1CommitStatusStoreLayer(db);
+      const runStatus = <A, E>(eff: Effect.Effect<A, E, CommitStatusStore>) =>
+        Effect.runPromise(Effect.provide(eff, statusLayer));
+
+      const pending = await runStatus(
+        Effect.flatMap(CommitStatusStore, (s) =>
+          s.setStatus({
+            repoId: "repo-1",
+            commitOid: "b".repeat(40),
+            context: "actions/Validate JSON",
+            state: "pending",
+            description: "Running...",
+          }),
+        ),
+      );
+      expect(pending.state).toBe("pending");
+
+      const succeeded = await runStatus(
+        Effect.flatMap(CommitStatusStore, (s) =>
+          s.setStatus({
+            repoId: "repo-1",
+            commitOid: "b".repeat(40),
+            context: "actions/Validate JSON",
+            state: "success",
+            description: "All checks passed",
+            targetUrl: "/acme/sf-config/actions/runs/run-1",
+          }),
+        ),
+      );
+      expect(succeeded.id).toBe(pending.id);
+      expect(succeeded.state).toBe("success");
+      expect(succeeded.targetUrl).toBe("/acme/sf-config/actions/runs/run-1");
+
+      const statuses = await runStatus(
+        Effect.flatMap(CommitStatusStore, (s) => s.listStatuses("repo-1", "b".repeat(40))),
+      );
+      expect(statuses).toHaveLength(1);
+      expect(statuses[0]?.state).toBe("success");
     } finally {
       close();
     }

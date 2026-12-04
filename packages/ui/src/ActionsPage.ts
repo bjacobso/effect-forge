@@ -1,0 +1,370 @@
+import { RepositorySchema } from "@effect-forge/core";
+import { Schema } from "effect";
+import { Head } from "effect/ui";
+import { Html, HtmlHead } from "effect/ui/html";
+import { pageShell } from "./Layout.js";
+
+export const RunStatusSchema = Schema.Literals(["queued", "running", "success", "failure"]);
+export const StepStatusSchema = Schema.Literals([
+  "queued",
+  "running",
+  "success",
+  "failure",
+  "skipped",
+]);
+export const LogStreamSchema = Schema.Literals(["stdout", "stderr", "system"]);
+
+export const StepLogViewSchema = Schema.Struct({
+  timestamp: Schema.String,
+  jobId: Schema.String,
+  stepIndex: Schema.Number,
+  stepName: Schema.String,
+  stream: LogStreamSchema,
+  message: Schema.String,
+});
+export type StepLogView = typeof StepLogViewSchema.Type;
+
+export const StepRunViewSchema = Schema.Struct({
+  index: Schema.Number,
+  name: Schema.String,
+  command: Schema.optional(Schema.String),
+  uses: Schema.optional(Schema.String),
+  status: StepStatusSchema,
+  exitCode: Schema.optional(Schema.Number),
+  startedAt: Schema.optional(Schema.String),
+  completedAt: Schema.optional(Schema.String),
+});
+export type StepRunView = typeof StepRunViewSchema.Type;
+
+export const JobRunViewSchema = Schema.Struct({
+  jobId: Schema.String,
+  name: Schema.String,
+  runsOn: Schema.String,
+  status: RunStatusSchema,
+  steps: Schema.Array(StepRunViewSchema),
+  startedAt: Schema.optional(Schema.String),
+  completedAt: Schema.optional(Schema.String),
+});
+export type JobRunView = typeof JobRunViewSchema.Type;
+
+export const WorkflowRunViewSchema = Schema.Struct({
+  id: Schema.String,
+  executionId: Schema.String,
+  owner: Schema.String,
+  repo: Schema.String,
+  workflowName: Schema.String,
+  workflowPath: Schema.optional(Schema.String),
+  event: Schema.String,
+  ref: Schema.String,
+  sha: Schema.optional(Schema.String),
+  status: RunStatusSchema,
+  jobs: Schema.Array(JobRunViewSchema),
+  createdAt: Schema.String,
+  startedAt: Schema.optional(Schema.String),
+  completedAt: Schema.optional(Schema.String),
+});
+export type WorkflowRunView = typeof WorkflowRunViewSchema.Type;
+
+const runStatusBadgeClass = (
+  status: "queued" | "running" | "success" | "failure" | "skipped",
+): string => {
+  switch (status) {
+    case "success":
+      return "badge badge-open";
+    case "failure":
+      return "badge badge-closed";
+    case "running":
+      return "badge badge-accent";
+    case "queued":
+      return "badge badge-warn";
+    case "skipped":
+      return "badge";
+  }
+};
+
+export const ActionsListPagePropsSchema = Schema.Struct({
+  repo: RepositorySchema,
+  runs: Schema.Array(WorkflowRunViewSchema),
+  workflows: Schema.optional(Schema.Array(Schema.String)),
+  actionsEnabled: Schema.optional(Schema.Boolean),
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type ActionsListPageProps = typeof ActionsListPagePropsSchema.Type;
+
+export const ActionsListPageComponent = Html.component({
+  name: "ActionsListPage",
+  props: ActionsListPagePropsSchema,
+  model: Schema.Struct({}),
+  message: Schema.Never,
+}).make({
+  init: () => ({}),
+  update: ($) => $.model,
+  head: ($) => [
+    Head.title(`Actions · ${$.props.repo.owner}/${$.props.repo.name} · effect-forge`),
+    HtmlHead.lang("en"),
+  ],
+  view: (h) => {
+    const { repo, runs, currentUser, error } = h.props;
+    const workflows = h.props.workflows ?? [];
+    const actionsEnabled = h.props.actionsEnabled ?? true;
+    const baseHref = `/${repo.owner}/${repo.name}/actions`;
+
+    return pageShell(h, {
+      currentUser: currentUser ?? null,
+      repo: {
+        owner: repo.owner,
+        repo: repo.name,
+        defaultBranch: repo.defaultBranch,
+        isPrivate: repo.isPrivate,
+        description: repo.description,
+        activeTab: "actions",
+      },
+      breadcrumbs: [
+        { label: "Explore", href: "/" },
+        { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
+        { label: "Actions" },
+      ],
+      content: h.div.children(
+        error ? h.div.class("form-error").children(error) : undefined,
+        !actionsEnabled
+          ? h.section
+              .class("card")
+              .children(
+                h.div.class("card-header").children("Actions Unavailable"),
+                h.div
+                  .class("empty-state")
+                  .children("ActionsService is not enabled on this server instance."),
+              )
+          : h.div.children(
+              h.section.class("card").children(
+                h.div.class("card-header").children("Dispatch Workflow"),
+                h.div.class("card-body").children(
+                  h.form
+                    .attr("method", "post")
+                    .attr("action", `${baseHref}/dispatch`)
+                    .children(
+                      h.div.class("grid-2").children(
+                        h.div.class("form-group").children(
+                          h.label
+                            .class("form-label")
+                            .attr("for", "workflow")
+                            .children("Workflow Name / Path"),
+                          h.input
+                            .class("form-input")
+                            .attr("id", "workflow")
+                            .attr("name", "workflow")
+                            .attr("type", "text")
+                            .attr("placeholder", workflows[0] ?? "validate.yml")
+                            .value(workflows[0] ?? ""),
+                        ),
+                        h.div
+                          .class("form-group")
+                          .children(
+                            h.label.class("form-label").attr("for", "ref").children("Ref / Branch"),
+                            h.input
+                              .class("form-input mono")
+                              .attr("id", "ref")
+                              .attr("name", "ref")
+                              .attr("type", "text")
+                              .value(repo.defaultBranch),
+                          ),
+                      ),
+                      h.div
+                        .class("form-actions")
+                        .children(
+                          h.button
+                            .class("btn btn-primary")
+                            .attr("type", "submit")
+                            .children("Dispatch Workflow"),
+                        ),
+                    ),
+                ),
+              ),
+              h.section.class("card").children(
+                h.div
+                  .class("card-header")
+                  .children(
+                    h.span.children("Workflow Runs"),
+                    h.span.class("badge").children(`${runs.length}`),
+                  ),
+                runs.length === 0
+                  ? h.div.class("empty-state").children("No workflow runs recorded yet.")
+                  : h.ul.class("list").children(
+                      ...runs.map((run) =>
+                        h.li.class("list-item").children(
+                          h.div.children(
+                            h.div.children(
+                              h.span.class(runStatusBadgeClass(run.status)).children(run.status),
+                              " ",
+                              h.a
+                                .attr("href", `${baseHref}/runs/${encodeURIComponent(run.id)}`)
+                                .children(run.workflowName),
+                              " ",
+                              h.span.class("badge").children(run.event),
+                              " ",
+                              h.span.class("badge badge-accent mono").children(run.ref),
+                              run.sha ? " " : undefined,
+                              run.sha
+                                ? h.span.class("badge mono").children(run.sha.slice(0, 7))
+                                : undefined,
+                            ),
+                            h.div
+                              .class("muted")
+                              .children(
+                                `Run ${run.id} · ${run.createdAt}${run.workflowPath ? ` · ${run.workflowPath}` : ""}`,
+                              ),
+                          ),
+                          h.a
+                            .class("btn")
+                            .attr("href", `${baseHref}/runs/${encodeURIComponent(run.id)}`)
+                            .children("View Logs"),
+                        ),
+                      ),
+                    ),
+              ),
+            ),
+      ),
+    });
+  },
+});
+
+export const ActionRunDetailPagePropsSchema = Schema.Struct({
+  repo: RepositorySchema,
+  run: WorkflowRunViewSchema,
+  logs: Schema.Array(StepLogViewSchema),
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
+});
+export type ActionRunDetailPageProps = typeof ActionRunDetailPagePropsSchema.Type;
+
+export const ActionRunDetailPageComponent = Html.component({
+  name: "ActionRunDetailPage",
+  props: ActionRunDetailPagePropsSchema,
+  model: Schema.Struct({}),
+  message: Schema.Never,
+}).make({
+  init: () => ({}),
+  update: ($) => $.model,
+  head: ($) => [
+    Head.title(
+      `${$.props.run.workflowName} (${$.props.run.status}) · ${$.props.repo.owner}/${$.props.repo.name} · effect-forge`,
+    ),
+    HtmlHead.lang("en"),
+  ],
+  view: (h) => {
+    const { repo, run, logs, currentUser } = h.props;
+    const actionsHref = `/${repo.owner}/${repo.name}/actions`;
+
+    return pageShell(h, {
+      currentUser: currentUser ?? null,
+      repo: {
+        owner: repo.owner,
+        repo: repo.name,
+        defaultBranch: repo.defaultBranch,
+        isPrivate: repo.isPrivate,
+        description: repo.description,
+        activeTab: "actions",
+      },
+      breadcrumbs: [
+        { label: "Explore", href: "/" },
+        { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
+        { label: "Actions", href: actionsHref },
+        { label: run.id },
+      ],
+      content: h.div.children(
+        h.div
+          .class("toolbar")
+          .children(
+            h.div.children(
+              h.h2.children(run.workflowName),
+              h.div
+                .class("branch-selector")
+                .children(
+                  h.span.class(runStatusBadgeClass(run.status)).children(run.status),
+                  h.span.class("badge").children(run.event),
+                  h.span.class("badge badge-accent mono").children(run.ref),
+                  run.sha ? h.span.class("badge mono").children(run.sha.slice(0, 7)) : undefined,
+                  h.span.class("muted").children(`Created ${run.createdAt}`),
+                ),
+            ),
+            h.a.class("btn").attr("href", actionsHref).children("Back to Actions"),
+          ),
+        ...run.jobs.map((job) =>
+          h.section
+            .class("card")
+            .children(
+              h.div
+                .class("card-header")
+                .children(
+                  h.span.children(
+                    h.span.class(runStatusBadgeClass(job.status)).children(job.status),
+                    " ",
+                    job.name,
+                  ),
+                  h.span.class("badge mono").children(job.runsOn),
+                ),
+              job.steps.length === 0
+                ? h.div.class("empty-state").children("No steps in this job.")
+                : h.ul
+                    .class("list")
+                    .children(
+                      ...job.steps.map((step) =>
+                        h.li
+                          .class("list-item")
+                          .children(
+                            h.div.children(
+                              h.div.children(
+                                h.span
+                                  .class(runStatusBadgeClass(step.status))
+                                  .children(step.status),
+                                " ",
+                                h.strong.children(`${step.index + 1}. ${step.name}`),
+                              ),
+                              step.uses
+                                ? h.div.class("muted mono").children(`uses: ${step.uses}`)
+                                : step.command
+                                  ? h.div.class("muted mono").children(`run: ${step.command}`)
+                                  : undefined,
+                            ),
+                            step.exitCode !== undefined
+                              ? h.span.class("badge mono").children(`exit ${step.exitCode}`)
+                              : undefined,
+                          ),
+                      ),
+                    ),
+            ),
+        ),
+        h.section
+          .class("card")
+          .children(
+            h.div
+              .class("card-header")
+              .children(
+                h.span.children("Step Logs"),
+                h.span.class("badge").children(`${logs.length}`),
+              ),
+            logs.length === 0
+              ? h.div.class("empty-state").children("No logs captured for this run.")
+              : h.pre
+                  .class("log-terminal")
+                  .children(
+                    ...logs.map((entry) =>
+                      h.div
+                        .class(
+                          entry.stream === "stderr"
+                            ? "log-line log-stderr"
+                            : entry.stream === "system"
+                              ? "log-line log-system"
+                              : "log-line",
+                        )
+                        .children(
+                          h.span.class("log-time").children(entry.timestamp),
+                          h.span.children(`[${entry.jobId}/${entry.stepName}] ${entry.message}`),
+                        ),
+                    ),
+                  ),
+          ),
+      ),
+    });
+  },
+});

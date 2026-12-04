@@ -5,6 +5,7 @@ import type {
   AccessTokenRecord,
   BranchProtectionRule,
   Comment,
+  CommitStatus,
   Issue,
   Organization,
   PullRequest,
@@ -23,6 +24,10 @@ import {
   type BlobStoreShape,
   CollaborationStore,
   type CollaborationStoreShape,
+  CommitStatusStore,
+  type CommitStatusStoreShape,
+  GitEventDispatcher,
+  type GitEventDispatcherShape,
   MetadataStore,
   MultiTenantStore,
   type MultiTenantStoreShape,
@@ -602,6 +607,72 @@ export const InMemoryMultiTenantStoreLive: Layer.Layer<MultiTenantStore> = Layer
   MultiTenantStore,
   makeInMemoryMultiTenantStore,
 );
+
+export const makeInMemoryCommitStatusStore = (): CommitStatusStoreShape => {
+  const statusesByCommit = new Map<string, Map<string, CommitStatus>>();
+
+  const commitKey = (repoId: string, commitOid: string): string => `${repoId}:${commitOid}`;
+
+  return {
+    setStatus: (input) =>
+      Effect.sync(() => {
+        const key = commitKey(input.repoId, input.commitOid);
+        let byContext = statusesByCommit.get(key);
+        if (!byContext) {
+          byContext = new Map();
+          statusesByCommit.set(key, byContext);
+        }
+        const existing = byContext.get(input.context);
+        const now = nowIso();
+        const status: CommitStatus = {
+          id: existing?.id ?? newId(),
+          repoId: input.repoId,
+          commitOid: input.commitOid,
+          context: input.context,
+          state: input.state,
+          description: input.description ?? existing?.description ?? "",
+          targetUrl:
+            input.targetUrl !== undefined ? input.targetUrl : (existing?.targetUrl ?? null),
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        byContext.set(input.context, status);
+        return status;
+      }),
+
+    listStatuses: (repoId, commitOid) =>
+      Effect.sync(() =>
+        Array.from(statusesByCommit.get(commitKey(repoId, commitOid))?.values() ?? []),
+      ),
+  };
+};
+
+export const InMemoryCommitStatusStoreLive: Layer.Layer<CommitStatusStore> = Layer.sync(
+  CommitStatusStore,
+  makeInMemoryCommitStatusStore,
+);
+
+export const NoopGitEventDispatcherLive: Layer.Layer<GitEventDispatcher> = Layer.succeed(
+  GitEventDispatcher,
+  {
+    emit: () => Effect.void,
+  },
+);
+
+export const makeMutableGitEventDispatcher = (): {
+  readonly layer: Layer.Layer<GitEventDispatcher>;
+  readonly setDispatcher: (dispatcher: GitEventDispatcherShape) => void;
+} => {
+  let current: GitEventDispatcherShape = { emit: () => Effect.void };
+  return {
+    layer: Layer.succeed(GitEventDispatcher, {
+      emit: (event) => Effect.suspend(() => current.emit(event)),
+    }),
+    setDispatcher: (dispatcher) => {
+      current = dispatcher;
+    },
+  };
+};
 
 export const TokenAuthServiceLive: Layer.Layer<AuthService, never, MetadataStore> = Layer.effect(
   AuthService,

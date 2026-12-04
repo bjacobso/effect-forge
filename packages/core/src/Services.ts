@@ -9,6 +9,8 @@ import type {
   AccessTokenRecord,
   BranchProtectionRule,
   Comment,
+  CommitStatus,
+  CommitStatusState,
   Issue,
   IssueState,
   Organization,
@@ -328,3 +330,55 @@ export interface MultiTenantStoreShape {
 export class MultiTenantStore extends Context.Service<MultiTenantStore, MultiTenantStoreShape>()(
   "@effect-forge/core/MultiTenantStore",
 ) {}
+
+export interface SetCommitStatusInput {
+  readonly repoId: string;
+  readonly commitOid: string;
+  readonly context: string;
+  readonly state: CommitStatusState;
+  readonly description?: string | undefined;
+  readonly targetUrl?: string | null | undefined;
+}
+
+export interface CommitStatusStoreShape {
+  readonly setStatus: (
+    input: SetCommitStatusInput,
+  ) => Effect.Effect<CommitStatus, ForgeStorageError>;
+  readonly listStatuses: (
+    repoId: string,
+    commitOid: string,
+  ) => Effect.Effect<ReadonlyArray<CommitStatus>, ForgeStorageError>;
+}
+
+export class CommitStatusStore extends Context.Service<CommitStatusStore, CommitStatusStoreShape>()(
+  "@effect-forge/core/CommitStatusStore",
+) {}
+
+export type ForgeGitEvent =
+  | {
+      readonly _tag: "Push";
+      readonly repoId: string;
+      readonly owner: string;
+      readonly name: string;
+      readonly ref: string;
+      readonly commitOid: string;
+    }
+  | {
+      readonly _tag: "PullRequest";
+      readonly repoId: string;
+      readonly owner: string;
+      readonly name: string;
+      readonly number: number;
+      readonly headRef: string;
+      readonly baseRef: string;
+      readonly commitOid: string;
+    };
+
+export interface GitEventDispatcherShape {
+  readonly emit: (event: ForgeGitEvent) => Effect.Effect<void>;
+}
+
+export class GitEventDispatcher extends Context.Service<
+  GitEventDispatcher,
+  GitEventDispatcherShape
+>()("@effect-forge/core/GitEventDispatcher") {}

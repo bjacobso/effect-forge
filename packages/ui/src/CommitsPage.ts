@@ -5,6 +5,14 @@ import type { View } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
 import { pageShell } from "./Layout.js";
 
+export const CommitStatusViewSchema = Schema.Struct({
+  context: Schema.String,
+  state: Schema.Literals(["pending", "success", "failure", "error"]),
+  description: Schema.String,
+  targetUrl: Schema.NullOr(Schema.String),
+});
+export type CommitStatusView = typeof CommitStatusViewSchema.Type;
+
 export const CommitViewSchema = Schema.Struct({
   oid: Schema.String,
   tree: Schema.String,
@@ -13,8 +21,44 @@ export const CommitViewSchema = Schema.Struct({
   authorEmail: Schema.String,
   authorTimestamp: Schema.Number,
   message: Schema.String,
+  statuses: Schema.optional(Schema.Array(CommitStatusViewSchema)),
 });
 export type CommitView = typeof CommitViewSchema.Type;
+
+const commitStatusClass = (state: CommitStatusView["state"]): string => {
+  switch (state) {
+    case "success":
+      return "status-pill status-success";
+    case "failure":
+    case "error":
+      return "status-pill status-failure";
+    case "pending":
+      return "status-pill status-pending";
+  }
+};
+
+export const renderCommitStatuses = <Msg>(
+  h: Html.H<Msg>,
+  statuses: ReadonlyArray<CommitStatusView>,
+): View.Content<Msg> | undefined => {
+  if (statuses.length === 0) return undefined;
+  return h.span.class("status-list").children(
+    ...statuses.map((st) => {
+      const label = `${st.context}: ${st.state}`;
+      const cls = commitStatusClass(st.state);
+      return st.targetUrl
+        ? h.a
+            .class(cls)
+            .attr("href", st.targetUrl)
+            .attr("title", st.description || label)
+            .children(label)
+        : h.span
+            .class(cls)
+            .attr("title", st.description || label)
+            .children(label);
+    }),
+  );
+};
 
 export const DiffFileViewSchema = Schema.Struct({
   path: Schema.String,
@@ -189,9 +233,14 @@ export const CommitsPageComponent = Html.component({
                 ...commits.map((commit) => {
                   const [subject = "(no message)", ...rest] = commit.message.trim().split("\n");
                   const body = rest.join("\n").trim();
+                  const statuses = commit.statuses ?? [];
                   return h.li.class("list-item").children(
                     h.div.children(
-                      h.div.children(h.strong.children(subject)),
+                      h.div.children(
+                        h.strong.children(subject),
+                        statuses.length > 0 ? " " : undefined,
+                        renderCommitStatuses(h, statuses),
+                      ),
                       body ? h.pre.class("muted mono").children(body) : undefined,
                       h.div
                         .class("muted")

@@ -1,13 +1,17 @@
 import {
   ActionsRoutesLive,
+  ActionsService,
   ActionsServiceLive,
-  InMemoryStepRunnerLive,
+  makeActionsGitEventDispatcher,
+  makeEffectStepRunnerLayer,
 } from "@effect-forge/actions";
 import {
   type D1DatabaseLike,
   type DurableObjectNamespaceLike,
   handleRepoDurableObjectRequest,
+  makeD1ActionsStoreLayer,
   makeD1CollaborationStoreLayer,
+  makeD1CommitStatusStoreLayer,
   makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
   makeD1MultiTenantStoreLayer,
@@ -19,9 +23,11 @@ import {
   type SqlStorageLike,
 } from "@effect-forge/cloudflare";
 import {
+  ForgeService,
   ForgeServiceLive,
   HttpWebhookDispatcherLive,
   LfsServiceLive,
+  makeMutableGitEventDispatcher,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
 import { FederationRoutesLive } from "@effect-forge/federation";
@@ -73,11 +79,14 @@ export default {
     const d1MultiTenantLayer = makeD1MultiTenantStoreLayer(env.FORGE_DB);
     const d1PackageIndexLayer = makeD1PackageIndexStoreLayer(env.FORGE_DB);
     const d1FederationLayer = makeD1FederationStoreLayer(env.FORGE_DB);
+    const d1ActionsStoreLayer = makeD1ActionsStoreLayer(env.FORGE_DB);
+    const d1CommitStatusLayer = makeD1CommitStatusStoreLayer(env.FORGE_DB);
     const r2BlobLayer = makeR2BlobStoreLayer(env.FORGE_OBJECTS);
     const gitBackendLayer = makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS);
     const authLayer = TokenAuthServiceLive.pipe(Layer.provide(d1MetadataLayer));
     const lfsLayer = LfsServiceLive.pipe(Layer.provide(r2BlobLayer));
     const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(d1MetadataLayer));
+    const gitEventBridge = makeMutableGitEventDispatcher();
 
     const forgeServiceLayer = ForgeServiceLive.pipe(
       Layer.provide(
@@ -85,15 +94,19 @@ export default {
           d1MetadataLayer,
           d1CollabLayer,
           d1MultiTenantLayer,
+          d1CommitStatusLayer,
           gitBackendLayer,
           webhookLayer,
           authLayer,
           r2BlobLayer,
+          gitEventBridge.layer,
         ),
       ),
     );
 
-    const actionsLayer = ActionsServiceLive.pipe(Layer.provide(InMemoryStepRunnerLive));
+    const actionsLayer = ActionsServiceLive.pipe(
+      Layer.provide(Layer.merge(makeEffectStepRunnerLayer(), d1ActionsStoreLayer)),
+    );
 
     const appLayer = Layer.mergeAll(
       forgeServiceLayer,
@@ -104,6 +117,17 @@ export default {
       d1PackageIndexLayer,
       d1FederationLayer,
       actionsLayer,
+    ).pipe(
+      Layer.tap((ctx) =>
+        Effect.provide(
+          Effect.gen(function* () {
+            const actions = yield* ActionsService;
+            const forge = yield* ForgeService;
+            gitEventBridge.setDispatcher(makeActionsGitEventDispatcher(actions, forge));
+          }),
+          ctx,
+        ),
+      ),
     );
 
     const allRoutes = Layer.mergeAll(

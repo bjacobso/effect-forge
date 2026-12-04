@@ -33,12 +33,15 @@ import {
 import {
   makeInMemoryBlobStore,
   makeInMemoryCollaborationStore,
+  makeInMemoryCommitStatusStore,
   makeInMemoryMultiTenantStore,
 } from "./InMemory.js";
 import type {
   AccessTokenRecord,
   BranchProtectionRule,
   Comment,
+  CommitStatus,
+  CommitStatusState,
   Issue,
   IssueState,
   MergeStrategy,
@@ -60,8 +63,11 @@ import {
   AuthService,
   BlobStore,
   CollaborationStore,
+  CommitStatusStore,
   type CreateOrganizationInput,
   type CreateUserInput,
+  type ForgeGitEvent,
+  GitEventDispatcher,
   MetadataStore,
   MultiTenantStore,
   type UpdateIssueInput,
@@ -75,6 +81,29 @@ export interface CreateForgeRepoInput {
   readonly defaultBranch?: string | undefined;
   readonly isPrivate?: boolean | undefined;
   readonly autoInit?: boolean | undefined;
+}
+
+export interface ProvisionRepoInput {
+  readonly owner: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly defaultBranch?: string | undefined;
+  readonly isPrivate?: boolean | undefined;
+  readonly files: Readonly<Record<string, string | Uint8Array>>;
+  readonly author?: GitIdentity | undefined;
+  readonly commitMessage?: string | undefined;
+}
+
+export interface ProvisionRepoResult {
+  readonly repo: Repository;
+  readonly commitOid: Oid;
+}
+
+export interface SetForgeCommitStatusInput {
+  readonly context: string;
+  readonly state: CommitStatusState;
+  readonly description?: string | undefined;
+  readonly targetUrl?: string | null | undefined;
 }
 
 export interface MergePullRequestOptions {
@@ -98,6 +127,9 @@ export interface ForgeServiceShape {
   ) => Effect.Effect<{ readonly token: string; readonly record: AccessTokenRecord }, ForgeError>;
 
   readonly createRepo: (input: CreateForgeRepoInput) => Effect.Effect<Repository, ForgeError>;
+  readonly provisionRepo: (
+    input: ProvisionRepoInput,
+  ) => Effect.Effect<ProvisionRepoResult, ForgeError>;
   readonly getRepo: (owner: string, name: string) => Effect.Effect<Repository, ForgeError>;
   readonly listReposByOwner: (
     owner: string,
@@ -125,6 +157,17 @@ export interface ForgeServiceShape {
     ref: string,
     limit?: number,
   ) => Effect.Effect<ReadonlyArray<GitCommit>, ForgeError>;
+  readonly setCommitStatus: (
+    owner: string,
+    name: string,
+    commitOid: string,
+    input: SetForgeCommitStatusInput,
+  ) => Effect.Effect<CommitStatus, ForgeError>;
+  readonly listCommitStatuses: (
+    owner: string,
+    name: string,
+    commitOid: string,
+  ) => Effect.Effect<ReadonlyArray<CommitStatus>, ForgeError>;
   readonly commitFiles: (
     owner: string,
     name: string,
@@ -512,6 +555,13 @@ export const ForgeServiceLive: Layer.Layer<
       : makeInMemoryMultiTenantStore();
     const blobStoreOpt = yield* Effect.serviceOption(BlobStore);
     const blobStore = Option.isSome(blobStoreOpt) ? blobStoreOpt.value : makeInMemoryBlobStore();
+    const commitStatusOpt = yield* Effect.serviceOption(CommitStatusStore);
+    const commitStatuses = Option.isSome(commitStatusOpt)
+      ? commitStatusOpt.value
+      : makeInMemoryCommitStatusStore();
+    const gitEventOpt = yield* Effect.serviceOption(GitEventDispatcher);
+    const emitGitEvent = (event: ForgeGitEvent): Effect.Effect<void> =>
+      Option.isSome(gitEventOpt) ? gitEventOpt.value.emit(event) : Effect.void;
     const authOpt = yield* Effect.serviceOption(AuthService);
 
     const resolveRepo = (owner: string, rawName: string) =>
@@ -679,6 +729,40 @@ export const ForgeServiceLive: Layer.Layer<
           return repo;
         }),
 
+      provisionRepo: (input) =>
+        Effect.gen(function* () {
+          const defaultBranch = input.defaultBranch ?? "main";
+          const repo = yield* metadata.createRepo({
+            owner: input.owner,
+            name: input.name,
+            description: input.description,
+            defaultBranch,
+            isPrivate: input.isPrivate,
+          });
+          yield* git.initRepo(repo.id, defaultBranch);
+          const ref = `refs/heads/${defaultBranch}`;
+          const commitOid = yield* git.createCommit(repo.id, {
+            ref,
+            files: input.files,
+            author: input.author ?? {
+              name: input.owner,
+              email: `${input.owner}@effect-forge.local`,
+              timestamp: Math.floor(Date.now() / 1000),
+              timezone: "+0000",
+            },
+            message: input.commitMessage ?? "Initial commit\n",
+          });
+          yield* emitGitEvent({
+            _tag: "Push",
+            repoId: repo.id,
+            owner: repo.owner,
+            name: repo.name,
+            ref,
+            commitOid,
+          });
+          return { repo, commitOid };
+        }),
+
       getRepo: (owner, name) => resolveRepo(owner, name),
       listReposByOwner: (owner) => metadata.listReposByOwner(owner),
 
@@ -707,15 +791,44 @@ export const ForgeServiceLive: Layer.Layer<
           return yield* git.logCommits(repo.id, ref, limit);
         }),
 
+      setCommitStatus: (owner, name, commitOid, input) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* commitStatuses.setStatus({
+            repoId: repo.id,
+            commitOid,
+            context: input.context,
+            state: input.state,
+            description: input.description,
+            targetUrl: input.targetUrl,
+          });
+        }),
+
+      listCommitStatuses: (owner, name, commitOid) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* commitStatuses.listStatuses(repo.id, commitOid);
+        }),
+
       commitFiles: (owner, name, input) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          return yield* git.createCommit(repo.id, {
-            ref: normalizeBranchRef(input.branch),
+          const ref = normalizeBranchRef(input.branch);
+          const commitOid = yield* git.createCommit(repo.id, {
+            ref,
             files: input.files,
             author: input.author,
             message: input.message,
           });
+          yield* emitGitEvent({
+            _tag: "Push",
+            repoId: repo.id,
+            owner: repo.owner,
+            name: repo.name,
+            ref,
+            commitOid,
+          });
+          return commitOid;
         }),
 
       exportArchive: (owner, name, ref, format) =>
@@ -805,7 +918,7 @@ export const ForgeServiceLive: Layer.Layer<
           const headRef = normalizeBranchRef(input.headRef);
           // Validate both refs exist
           yield* git.resolveRef(repo.id, baseRef);
-          yield* git.resolveRef(repo.id, headRef);
+          const headOid = yield* git.resolveRef(repo.id, headRef);
           const pr = yield* metadata.createPullRequest({
             repoId: repo.id,
             title: input.title,
@@ -818,6 +931,16 @@ export const ForgeServiceLive: Layer.Layer<
             event: "pull_request.opened",
             repoId: repo.id,
             payload: { repo: `${repo.owner}/${repo.name}`, number: pr.number, title: pr.title },
+          });
+          yield* emitGitEvent({
+            _tag: "PullRequest",
+            repoId: repo.id,
+            owner: repo.owner,
+            name: repo.name,
+            number: pr.number,
+            headRef,
+            baseRef,
+            commitOid: headOid,
           });
           return pr;
         }),
@@ -1106,7 +1229,22 @@ export const ForgeServiceLive: Layer.Layer<
       gitReceivePack: (owner, name, requestBody) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
+          const beforeRefs = yield* git.listRefs(repo.id);
+          const beforeByName = new Map(beforeRefs.map((r) => [r.name, r.oid]));
           const res = yield* git.receivePack(repo.id, requestBody);
+          const afterRefs = yield* git.listRefs(repo.id);
+          for (const ref of afterRefs) {
+            if (beforeByName.get(ref.name) !== ref.oid) {
+              yield* emitGitEvent({
+                _tag: "Push",
+                repoId: repo.id,
+                owner: repo.owner,
+                name: repo.name,
+                ref: ref.name,
+                commitOid: ref.oid,
+              });
+            }
+          }
           yield* webhooks.dispatch({
             event: "push",
             repoId: repo.id,
