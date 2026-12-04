@@ -24,8 +24,17 @@ import {
   createTarGzArchive,
   createZipArchive,
 } from "./Archive.js";
-import { type ForgeError, ForgeForbiddenError, ForgeValidationError } from "./Errors.js";
-import { makeInMemoryCollaborationStore } from "./InMemory.js";
+import {
+  type ForgeError,
+  ForgeForbiddenError,
+  ForgeNotFoundError,
+  ForgeValidationError,
+} from "./Errors.js";
+import {
+  makeInMemoryBlobStore,
+  makeInMemoryCollaborationStore,
+  makeInMemoryMultiTenantStore,
+} from "./InMemory.js";
 import type {
   AccessTokenRecord,
   BranchProtectionRule,
@@ -33,19 +42,28 @@ import type {
   Issue,
   IssueState,
   MergeStrategy,
+  Organization,
+  PermissionLevel,
   PullRequest,
   PullRequestReview,
   PullRequestReviewState,
   PullRequestState,
+  Release,
+  ReleaseAsset,
+  RepoCollaborator,
   Repository,
+  Team,
   User,
   Webhook,
 } from "./Schema.js";
 import {
   AuthService,
+  BlobStore,
   CollaborationStore,
+  type CreateOrganizationInput,
   type CreateUserInput,
   MetadataStore,
+  MultiTenantStore,
   type UpdateIssueInput,
   WebhookDispatcher,
 } from "./Services.js";
@@ -242,6 +260,73 @@ export interface ForgeServiceShape {
     name: string,
   ) => Effect.Effect<ReadonlyArray<Webhook>, ForgeError>;
 
+  readonly createOrg: (input: CreateOrganizationInput) => Effect.Effect<Organization, ForgeError>;
+  readonly getOrg: (name: string) => Effect.Effect<Organization, ForgeError>;
+  readonly listOrgs: () => Effect.Effect<ReadonlyArray<Organization>, ForgeError>;
+  readonly createTeam: (
+    orgName: string,
+    input: {
+      readonly name: string;
+      readonly description?: string | undefined;
+      readonly permission?: PermissionLevel | undefined;
+    },
+  ) => Effect.Effect<Team, ForgeError>;
+  readonly listTeams: (orgName: string) => Effect.Effect<ReadonlyArray<Team>, ForgeError>;
+  readonly addTeamMember: (
+    orgName: string,
+    teamName: string,
+    username: string,
+  ) => Effect.Effect<Team, ForgeError>;
+  readonly addCollaborator: (
+    owner: string,
+    name: string,
+    username: string,
+    permission?: PermissionLevel,
+  ) => Effect.Effect<RepoCollaborator, ForgeError>;
+  readonly listCollaborators: (
+    owner: string,
+    name: string,
+  ) => Effect.Effect<ReadonlyArray<RepoCollaborator>, ForgeError>;
+  readonly checkRepoAccess: (
+    owner: string,
+    name: string,
+    username: string | undefined,
+    required: PermissionLevel,
+  ) => Effect.Effect<boolean, ForgeError>;
+
+  readonly createRelease: (
+    owner: string,
+    name: string,
+    input: {
+      readonly tagName: string;
+      readonly title: string;
+      readonly body?: string | undefined;
+      readonly draft?: boolean | undefined;
+      readonly prerelease?: boolean | undefined;
+      readonly authorUsername: string;
+    },
+  ) => Effect.Effect<Release, ForgeError>;
+  readonly listReleases: (
+    owner: string,
+    name: string,
+  ) => Effect.Effect<ReadonlyArray<Release>, ForgeError>;
+  readonly uploadReleaseAsset: (
+    owner: string,
+    name: string,
+    releaseId: string,
+    input: {
+      readonly name: string;
+      readonly contentType?: string | undefined;
+      readonly data: Uint8Array;
+    },
+  ) => Effect.Effect<ReleaseAsset, ForgeError>;
+  readonly downloadReleaseAsset: (
+    owner: string,
+    name: string,
+    releaseId: string,
+    assetName: string,
+  ) => Effect.Effect<{ readonly asset: ReleaseAsset; readonly data: Uint8Array }, ForgeError>;
+
   readonly gitInfoRefs: (
     owner: string,
     name: string,
@@ -398,6 +483,17 @@ const collectArchiveEntries = (
     return files;
   });
 
+const permissionRank = (permission: PermissionLevel): number => {
+  switch (permission) {
+    case "read":
+      return 1;
+    case "write":
+      return 2;
+    case "admin":
+      return 3;
+  }
+};
+
 export const ForgeServiceLive: Layer.Layer<
   ForgeService,
   never,
@@ -410,6 +506,12 @@ export const ForgeServiceLive: Layer.Layer<
     const webhooks = yield* WebhookDispatcher;
     const collabOpt = yield* Effect.serviceOption(CollaborationStore);
     const collab = Option.isSome(collabOpt) ? collabOpt.value : makeInMemoryCollaborationStore();
+    const multiTenantOpt = yield* Effect.serviceOption(MultiTenantStore);
+    const multiTenant = Option.isSome(multiTenantOpt)
+      ? multiTenantOpt.value
+      : makeInMemoryMultiTenantStore();
+    const blobStoreOpt = yield* Effect.serviceOption(BlobStore);
+    const blobStore = Option.isSome(blobStoreOpt) ? blobStoreOpt.value : makeInMemoryBlobStore();
     const authOpt = yield* Effect.serviceOption(AuthService);
 
     const resolveRepo = (owner: string, rawName: string) =>
@@ -827,6 +929,166 @@ export const ForgeServiceLive: Layer.Layer<
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
           return yield* metadata.listWebhooks(repo.id);
+        }),
+
+      createOrg: (input) => multiTenant.createOrg(input),
+      getOrg: (name) => multiTenant.getOrgByName(name),
+      listOrgs: () => multiTenant.listOrgs(),
+
+      createTeam: (orgName, input) =>
+        Effect.gen(function* () {
+          const org = yield* multiTenant.getOrgByName(orgName);
+          return yield* multiTenant.createTeam({
+            orgId: org.id,
+            name: input.name,
+            description: input.description,
+            permission: input.permission,
+          });
+        }),
+
+      listTeams: (orgName) =>
+        Effect.gen(function* () {
+          const org = yield* multiTenant.getOrgByName(orgName);
+          return yield* multiTenant.listTeams(org.id);
+        }),
+
+      addTeamMember: (orgName, teamName, username) =>
+        Effect.gen(function* () {
+          const org = yield* multiTenant.getOrgByName(orgName);
+          return yield* multiTenant.addTeamMember(org.id, teamName, username);
+        }),
+
+      addCollaborator: (owner, name, username, permission = "write") =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* multiTenant.upsertCollaborator(repo.id, username, permission);
+        }),
+
+      listCollaborators: (owner, name) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* multiTenant.listCollaborators(repo.id);
+        }),
+
+      checkRepoAccess: (owner, name, username, required) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const neededRank = permissionRank(required);
+
+          // Public repositories grant read access to everyone
+          if (!repo.isPrivate && neededRank <= permissionRank("read")) {
+            return true;
+          }
+
+          if (!username) {
+            return false;
+          }
+
+          const lowerUser = username.toLowerCase();
+          if (repo.owner.toLowerCase() === lowerUser) {
+            return true;
+          }
+
+          // Site admins always have admin access
+          const user = yield* Effect.catch(metadata.getUserByUsername(username), () =>
+            Effect.succeed(undefined),
+          );
+          if (user?.isAdmin) {
+            return true;
+          }
+
+          let maxRank = 0;
+
+          // Direct repo collaborators
+          const collaborators = yield* multiTenant.listCollaborators(repo.id);
+          for (const entry of collaborators) {
+            if (entry.username.toLowerCase() === lowerUser) {
+              maxRank = Math.max(maxRank, permissionRank(entry.permission));
+            }
+          }
+
+          // Organization team membership (if repo.owner is an org)
+          const org = yield* Effect.catch(multiTenant.getOrgByName(repo.owner), () =>
+            Effect.succeed(undefined),
+          );
+          if (org) {
+            const teams = yield* multiTenant.listTeams(org.id);
+            for (const team of teams) {
+              if (team.members.some((m) => m.toLowerCase() === lowerUser)) {
+                maxRank = Math.max(maxRank, permissionRank(team.permission));
+              }
+            }
+          }
+
+          return maxRank >= neededRank;
+        }),
+
+      createRelease: (owner, name, input) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const release = yield* multiTenant.createRelease({
+            repoId: repo.id,
+            tagName: input.tagName,
+            title: input.title,
+            body: input.body,
+            draft: input.draft,
+            prerelease: input.prerelease,
+            authorUsername: input.authorUsername,
+          });
+          yield* webhooks.dispatch({
+            event: "release.published",
+            repoId: repo.id,
+            payload: {
+              repo: `${repo.owner}/${repo.name}`,
+              releaseId: release.id,
+              tagName: release.tagName,
+              title: release.title,
+            },
+          });
+          return release;
+        }),
+
+      listReleases: (owner, name) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* multiTenant.listReleases(repo.id);
+        }),
+
+      uploadReleaseAsset: (owner, name, releaseId, input) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          yield* multiTenant.getRelease(repo.id, releaseId);
+          const contentType = input.contentType ?? "application/octet-stream";
+          const blobKey = `releases/${repo.id}/${releaseId}/${input.name}`;
+          yield* blobStore.put(blobKey, input.data, contentType);
+          return yield* multiTenant.addReleaseAsset(repo.id, {
+            releaseId,
+            name: input.name,
+            contentType,
+            size: input.data.byteLength,
+            blobKey,
+          });
+        }),
+
+      downloadReleaseAsset: (owner, name, releaseId, assetName) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const release = yield* multiTenant.getRelease(repo.id, releaseId);
+          const asset = release.assets.find((a) => a.name === assetName);
+          if (!asset) {
+            return yield* new ForgeNotFoundError({
+              entity: "ReleaseAsset",
+              key: `${repo.id}/${releaseId}/${assetName}`,
+            });
+          }
+          const stored = yield* blobStore.get(asset.blobKey);
+          if (!stored) {
+            return yield* new ForgeNotFoundError({
+              entity: "ReleaseAssetBlob",
+              key: asset.blobKey,
+            });
+          }
+          return { asset, data: stored.data };
         }),
 
       gitInfoRefs: (owner, name, service, options) =>

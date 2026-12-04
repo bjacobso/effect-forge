@@ -7,6 +7,7 @@ import { pageShell } from "./Layout.js";
 export const HomePagePropsSchema = Schema.Struct({
   users: Schema.Array(UserSchema),
   repositories: Schema.Array(RepositorySchema),
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type HomePageProps = typeof HomePagePropsSchema.Type;
 
@@ -27,9 +28,10 @@ export const HomePageComponent = Html.component({
     }),
   ],
   view: (h) => {
-    const { users, repositories } = h.props;
+    const { users, repositories, currentUser } = h.props;
 
     return pageShell(h, {
+      currentUser: currentUser ?? null,
       breadcrumbs: [{ label: "Explore" }],
       content: h.div
         .class("grid-2")

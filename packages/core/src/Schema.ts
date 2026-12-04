@@ -120,3 +120,60 @@ export const BranchProtectionRuleSchema = Schema.Struct({
   updatedAt: Schema.String,
 });
 export type BranchProtectionRule = typeof BranchProtectionRuleSchema.Type;
+
+export const PermissionLevelSchema = Schema.Literals(["read", "write", "admin"]);
+export type PermissionLevel = typeof PermissionLevelSchema.Type;
+
+export const OrganizationSchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  displayName: Schema.String,
+  description: Schema.String,
+  createdAt: Schema.String,
+});
+export type Organization = typeof OrganizationSchema.Type;
+
+export const TeamSchema = Schema.Struct({
+  id: Schema.String,
+  orgId: Schema.String,
+  name: Schema.String,
+  description: Schema.String,
+  permission: PermissionLevelSchema,
+  members: Schema.Array(Schema.String),
+  createdAt: Schema.String,
+});
+export type Team = typeof TeamSchema.Type;
+
+export const RepoCollaboratorSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  username: Schema.String,
+  permission: PermissionLevelSchema,
+  createdAt: Schema.String,
+});
+export type RepoCollaborator = typeof RepoCollaboratorSchema.Type;
+
+export const ReleaseAssetSchema = Schema.Struct({
+  id: Schema.String,
+  releaseId: Schema.String,
+  name: Schema.String,
+  contentType: Schema.String,
+  size: Schema.Number,
+  blobKey: Schema.String,
+  createdAt: Schema.String,
+});
+export type ReleaseAsset = typeof ReleaseAssetSchema.Type;
+
+export const ReleaseSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  tagName: Schema.String,
+  title: Schema.String,
+  body: Schema.String,
+  draft: Schema.Boolean,
+  prerelease: Schema.Boolean,
+  authorUsername: Schema.String,
+  assets: Schema.Array(ReleaseAssetSchema),
+  createdAt: Schema.String,
+});
+export type Release = typeof ReleaseSchema.Type;

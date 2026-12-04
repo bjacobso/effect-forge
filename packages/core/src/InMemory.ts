@@ -6,18 +6,26 @@ import type {
   BranchProtectionRule,
   Comment,
   Issue,
+  Organization,
   PullRequest,
   PullRequestReview,
+  Release,
+  ReleaseAsset,
+  RepoCollaborator,
   Repository,
+  Team,
   User,
   Webhook,
 } from "./Schema.js";
 import {
   AuthService,
   BlobStore,
+  type BlobStoreShape,
   CollaborationStore,
   type CollaborationStoreShape,
   MetadataStore,
+  MultiTenantStore,
+  type MultiTenantStoreShape,
   type StoredBlob,
   WebhookDispatcher,
 } from "./Services.js";
@@ -312,7 +320,7 @@ export const InMemoryMetadataStoreLive: Layer.Layer<MetadataStore> = Layer.sync(
   },
 );
 
-export const InMemoryBlobStoreLive: Layer.Layer<BlobStore> = Layer.sync(BlobStore, () => {
+export const makeInMemoryBlobStore = (): BlobStoreShape => {
   const blobs = new Map<string, StoredBlob>();
   return {
     get: (key) => Effect.sync(() => blobs.get(key)),
@@ -325,7 +333,12 @@ export const InMemoryBlobStoreLive: Layer.Layer<BlobStore> = Layer.sync(BlobStor
         blobs.delete(key);
       }),
   };
-});
+};
+
+export const InMemoryBlobStoreLive: Layer.Layer<BlobStore> = Layer.sync(
+  BlobStore,
+  makeInMemoryBlobStore,
+);
 
 export const NoopWebhookDispatcherLive: Layer.Layer<WebhookDispatcher> = Layer.succeed(
   WebhookDispatcher,
@@ -392,6 +405,202 @@ export const makeInMemoryCollaborationStore = (): CollaborationStoreShape => {
 export const InMemoryCollaborationStoreLive: Layer.Layer<CollaborationStore> = Layer.sync(
   CollaborationStore,
   makeInMemoryCollaborationStore,
+);
+
+export const makeInMemoryMultiTenantStore = (): MultiTenantStoreShape => {
+  const orgsByName = new Map<string, Organization>();
+  const teamsByOrg = new Map<string, Map<string, Team>>();
+  const collaboratorsByRepo = new Map<string, Map<string, RepoCollaborator>>();
+  const releasesByRepo = new Map<string, Map<string, Release>>();
+
+  return {
+    createOrg: (input) =>
+      Effect.suspend(() => {
+        const key = input.name.toLowerCase();
+        if (orgsByName.has(key)) {
+          return Effect.fail(
+            new ForgeConflictError({
+              entity: "Organization",
+              message: `Organization "${input.name}" already exists`,
+            }),
+          );
+        }
+        const org: Organization = {
+          id: newId(),
+          name: input.name,
+          displayName: input.displayName ?? input.name,
+          description: input.description ?? "",
+          createdAt: nowIso(),
+        };
+        orgsByName.set(key, org);
+        return Effect.succeed(org);
+      }),
+
+    getOrgByName: (name) =>
+      Effect.suspend(() => {
+        const org = orgsByName.get(name.toLowerCase());
+        return org
+          ? Effect.succeed(org)
+          : Effect.fail(new ForgeNotFoundError({ entity: "Organization", key: name }));
+      }),
+
+    listOrgs: () => Effect.sync(() => Array.from(orgsByName.values())),
+
+    createTeam: (input) =>
+      Effect.suspend(() => {
+        let orgTeams = teamsByOrg.get(input.orgId);
+        if (!orgTeams) {
+          orgTeams = new Map();
+          teamsByOrg.set(input.orgId, orgTeams);
+        }
+        const key = input.name.toLowerCase();
+        if (orgTeams.has(key)) {
+          return Effect.fail(
+            new ForgeConflictError({
+              entity: "Team",
+              message: `Team "${input.name}" already exists in organization`,
+            }),
+          );
+        }
+        const team: Team = {
+          id: newId(),
+          orgId: input.orgId,
+          name: input.name,
+          description: input.description ?? "",
+          permission: input.permission ?? "read",
+          members: [],
+          createdAt: nowIso(),
+        };
+        orgTeams.set(key, team);
+        return Effect.succeed(team);
+      }),
+
+    listTeams: (orgId) => Effect.sync(() => Array.from(teamsByOrg.get(orgId)?.values() ?? [])),
+
+    addTeamMember: (orgId, teamName, username) =>
+      Effect.suspend(() => {
+        const orgTeams = teamsByOrg.get(orgId);
+        const key = teamName.toLowerCase();
+        const existing = orgTeams?.get(key);
+        if (!existing || !orgTeams) {
+          return Effect.fail(
+            new ForgeNotFoundError({ entity: "Team", key: `${orgId}/${teamName}` }),
+          );
+        }
+        const lowerUser = username.toLowerCase();
+        const alreadyMember = existing.members.some((m) => m.toLowerCase() === lowerUser);
+        if (alreadyMember) {
+          return Effect.succeed(existing);
+        }
+        const updated: Team = {
+          ...existing,
+          members: [...existing.members, username],
+        };
+        orgTeams.set(key, updated);
+        return Effect.succeed(updated);
+      }),
+
+    upsertCollaborator: (repoId, username, permission) =>
+      Effect.sync(() => {
+        let repoCollabs = collaboratorsByRepo.get(repoId);
+        if (!repoCollabs) {
+          repoCollabs = new Map();
+          collaboratorsByRepo.set(repoId, repoCollabs);
+        }
+        const key = username.toLowerCase();
+        const existing = repoCollabs.get(key);
+        const collab: RepoCollaborator = {
+          id: existing?.id ?? newId(),
+          repoId,
+          username: existing?.username ?? username,
+          permission,
+          createdAt: existing?.createdAt ?? nowIso(),
+        };
+        repoCollabs.set(key, collab);
+        return collab;
+      }),
+
+    listCollaborators: (repoId) =>
+      Effect.sync(() => Array.from(collaboratorsByRepo.get(repoId)?.values() ?? [])),
+
+    createRelease: (input) =>
+      Effect.suspend(() => {
+        let repoReleases = releasesByRepo.get(input.repoId);
+        if (!repoReleases) {
+          repoReleases = new Map();
+          releasesByRepo.set(input.repoId, repoReleases);
+        }
+        for (const existing of repoReleases.values()) {
+          if (existing.tagName === input.tagName) {
+            return Effect.fail(
+              new ForgeConflictError({
+                entity: "Release",
+                message: `Release for tag "${input.tagName}" already exists`,
+              }),
+            );
+          }
+        }
+        const release: Release = {
+          id: newId(),
+          repoId: input.repoId,
+          tagName: input.tagName,
+          title: input.title,
+          body: input.body ?? "",
+          draft: input.draft ?? false,
+          prerelease: input.prerelease ?? false,
+          authorUsername: input.authorUsername,
+          assets: [],
+          createdAt: nowIso(),
+        };
+        repoReleases.set(release.id, release);
+        return Effect.succeed(release);
+      }),
+
+    getRelease: (repoId, releaseId) =>
+      Effect.suspend(() => {
+        const release = releasesByRepo.get(repoId)?.get(releaseId);
+        return release
+          ? Effect.succeed(release)
+          : Effect.fail(
+              new ForgeNotFoundError({ entity: "Release", key: `${repoId}/${releaseId}` }),
+            );
+      }),
+
+    listReleases: (repoId) =>
+      Effect.sync(() => Array.from(releasesByRepo.get(repoId)?.values() ?? [])),
+
+    addReleaseAsset: (repoId, input) =>
+      Effect.suspend(() => {
+        const repoReleases = releasesByRepo.get(repoId);
+        const release = repoReleases?.get(input.releaseId);
+        if (!release || !repoReleases) {
+          return Effect.fail(
+            new ForgeNotFoundError({ entity: "Release", key: `${repoId}/${input.releaseId}` }),
+          );
+        }
+        const asset: ReleaseAsset = {
+          id: newId(),
+          releaseId: input.releaseId,
+          name: input.name,
+          contentType: input.contentType,
+          size: input.size,
+          blobKey: input.blobKey,
+          createdAt: nowIso(),
+        };
+        const filtered = release.assets.filter((a) => a.name !== input.name);
+        const updated: Release = {
+          ...release,
+          assets: [...filtered, asset],
+        };
+        repoReleases.set(release.id, updated);
+        return Effect.succeed(asset);
+      }),
+  };
+};
+
+export const InMemoryMultiTenantStoreLive: Layer.Layer<MultiTenantStore> = Layer.sync(
+  MultiTenantStore,
+  makeInMemoryMultiTenantStore,
 );
 
 export const TokenAuthServiceLive: Layer.Layer<AuthService, never, MetadataStore> = Layer.effect(

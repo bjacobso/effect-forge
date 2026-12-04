@@ -1,0 +1,145 @@
+import { Effect, Layer } from "effect";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { type ActionsError, ActionsService, type StepLog } from "./Engine.js";
+
+const errorToResponse = (err: ActionsError): HttpServerResponse.HttpServerResponse => {
+  switch (err._tag) {
+    case "ActionsNotFoundError":
+      return HttpServerResponse.jsonUnsafe(
+        { error: err._tag, message: `${err.entity} not found: ${err.key}` },
+        { status: 404 },
+      );
+    case "ActionsValidationError":
+    case "WorkflowParseError":
+      return HttpServerResponse.jsonUnsafe(
+        { error: err._tag, message: err.message },
+        { status: 400 },
+      );
+    case "StepExecutionError":
+      return HttpServerResponse.jsonUnsafe(
+        { error: err._tag, message: err.message },
+        { status: 500 },
+      );
+  }
+};
+
+const handleActions = <R>(
+  eff: Effect.Effect<HttpServerResponse.HttpServerResponse, ActionsError, R>,
+): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R> =>
+  Effect.catch(eff, (err) => Effect.succeed(errorToResponse(err)));
+
+const readJsonBody = <T extends Record<string, unknown>>(
+  req: HttpServerRequest.HttpServerRequest,
+): Effect.Effect<T, never> =>
+  req.json.pipe(
+    Effect.map((v) => (typeof v === "object" && v !== null ? (v as T) : ({} as T))),
+    Effect.catch(() => Effect.succeed({} as T)),
+  );
+
+const queryParam = (req: HttpServerRequest.HttpServerRequest, key: string): string | undefined => {
+  const url = new URL(req.url, "http://localhost");
+  return url.searchParams.get(key) ?? undefined;
+};
+
+const formatLogsAsText = (logs: ReadonlyArray<StepLog>): string =>
+  logs
+    .map(
+      (entry) =>
+        `${entry.timestamp} [${entry.jobId}/${entry.stepName}] (${entry.stream}) ${entry.message}`,
+    )
+    .join("\n");
+
+/**
+ * Registers Forgejo-compatible Actions API routes onto an Effect `HttpRouter`:
+ * - `GET  /api/v1/repos/:owner/:repo/actions/runs`
+ * - `POST /api/v1/repos/:owner/:repo/actions/dispatch`
+ * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId`
+ * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId/logs`
+ */
+export const ActionsRoutesLive = HttpRouter.use((router) =>
+  Effect.gen(function* () {
+    const actions = yield* ActionsService;
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/actions/runs", () =>
+      Effect.gen(function* () {
+        const params = yield* HttpRouter.params;
+        const owner = params.owner ?? "";
+        const repo = params.repo ?? "";
+        const runs = yield* actions.listRuns(owner, repo);
+        return HttpServerResponse.jsonUnsafe(runs);
+      }),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/actions/dispatch", (req) =>
+      handleActions(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repo = params.repo ?? "";
+          const body = yield* readJsonBody<{
+            workflow?: string | undefined;
+            yaml?: string | undefined;
+            event?: string | undefined;
+            ref?: string | undefined;
+            sha?: string | undefined;
+            inputs?: Record<string, string> | undefined;
+            async?: boolean | undefined;
+          }>(req);
+
+          const run = yield* actions.dispatch({
+            owner,
+            repo,
+            ...(body.workflow !== undefined ? { workflow: body.workflow } : {}),
+            ...(body.yaml !== undefined ? { yaml: body.yaml } : {}),
+            ...(body.event !== undefined ? { event: body.event } : {}),
+            ...(body.ref !== undefined ? { ref: body.ref } : {}),
+            ...(body.sha !== undefined ? { sha: body.sha } : {}),
+            ...(body.inputs !== undefined ? { inputs: body.inputs } : {}),
+            ...(body.async !== undefined ? { async: body.async } : {}),
+          });
+          return HttpServerResponse.jsonUnsafe(run, { status: 201 });
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/actions/runs/:runId", () =>
+      handleActions(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repo = params.repo ?? "";
+          const runId = params.runId ?? "";
+          const run = yield* actions.getRun(owner, repo, runId);
+          return HttpServerResponse.jsonUnsafe(run);
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/actions/runs/:runId/logs", (req) =>
+      handleActions(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repo = params.repo ?? "";
+          const runId = params.runId ?? "";
+          const logs = yield* actions.getRunLogs(owner, repo, runId);
+          const format = queryParam(req, "format");
+          const accept = req.headers["accept"] ?? "";
+          if (format === "text" || accept.includes("text/plain")) {
+            return HttpServerResponse.text(formatLogsAsText(logs), {
+              headers: { "content-type": "text/plain; charset=utf-8" },
+            });
+          }
+          return HttpServerResponse.jsonUnsafe({ runId, logs });
+        }),
+      ),
+    );
+  }),
+);
+
+/**
+ * Convenience helper to turn `ActionsRoutesLive` + an `ActionsService` layer
+ * into a standard Web `Request => Promise<Response>` handler.
+ */
+export const makeActionsWebHandler = <E>(actionsLayer: Layer.Layer<ActionsService, E>) =>
+  HttpRouter.toWebHandler(ActionsRoutesLive.pipe(Layer.provide(actionsLayer)));

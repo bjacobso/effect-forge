@@ -20,6 +20,7 @@ export const RepoPagePropsSchema = Schema.Struct({
   branches: Schema.Array(Schema.String),
   entries: Schema.Array(TreeEntrySchema),
   readme: Schema.NullOr(Schema.String),
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type RepoPageProps = typeof RepoPagePropsSchema.Type;
 
@@ -92,7 +93,7 @@ export const RepoPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, ref, subpath, branches, entries, readme } = h.props;
+    const { repo, ref, subpath, branches, entries, readme, currentUser } = h.props;
     const sortedEntries = [...entries].sort((a, b) => {
       if (a.kind === "tree" && b.kind !== "tree") return -1;
       if (a.kind !== "tree" && b.kind === "tree") return 1;
@@ -102,6 +103,7 @@ export const RepoPageComponent = Html.component({
     const parentPath = subpath.split("/").filter(Boolean).slice(0, -1).join("/");
 
     return pageShell(h, {
+      currentUser: currentUser ?? null,
       repo: {
         owner: repo.owner,
         repo: repo.name,
@@ -200,6 +202,7 @@ export const BlobPagePropsSchema = Schema.Struct({
   content: Schema.String,
   isBinary: Schema.Boolean,
   byteLength: Schema.Number,
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type BlobPageProps = typeof BlobPagePropsSchema.Type;
 
@@ -216,13 +219,14 @@ export const BlobPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, ref, filePath, branches, content, isBinary, byteLength } = h.props;
+    const { repo, ref, filePath, branches, content, isBinary, byteLength, currentUser } = h.props;
     const lines = content.length === 0 ? [] : content.replace(/\r\n/g, "\n").split("\n");
     if (lines.length > 0 && lines[lines.length - 1] === "") {
       lines.pop();
     }
 
     return pageShell(h, {
+      currentUser: currentUser ?? null,
       repo: {
         owner: repo.owner,
         repo: repo.name,
@@ -235,13 +239,24 @@ export const BlobPageComponent = Html.component({
       content: h.div.children(
         h.div.class("toolbar").children(
           renderBranchSelector(h, repo.owner, repo.name, ref, branches, "blob", filePath),
-          h.a
-            .class("btn")
-            .attr(
-              "href",
-              `/api/v1/repos/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
-            )
-            .children("Raw"),
+          h.div.class("branch-selector").children(
+            !isBinary
+              ? h.a
+                  .class("btn")
+                  .attr(
+                    "href",
+                    `/${repo.owner}/${repo.name}/edit/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
+                  )
+                  .children("Edit File")
+              : undefined,
+            h.a
+              .class("btn")
+              .attr(
+                "href",
+                `/api/v1/repos/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
+              )
+              .children("Raw"),
+          ),
         ),
         h.section.class("card").children(
           h.div

@@ -30,6 +30,7 @@ export const CommitsPagePropsSchema = Schema.Struct({
   commits: Schema.Array(CommitViewSchema),
   selectedDiffOid: Schema.NullOr(Schema.String),
   diffFiles: Schema.Array(DiffFileViewSchema),
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type CommitsPageProps = typeof CommitsPagePropsSchema.Type;
 
@@ -137,10 +138,11 @@ export const CommitsPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, ref, branches, commits, selectedDiffOid, diffFiles } = h.props;
+    const { repo, ref, branches, commits, selectedDiffOid, diffFiles, currentUser } = h.props;
     const branchList = branches.includes(ref) ? branches : [ref, ...branches];
 
     return pageShell(h, {
+      currentUser: currentUser ?? null,
       repo: {
         owner: repo.owner,
         repo: repo.name,

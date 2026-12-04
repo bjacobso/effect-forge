@@ -2,8 +2,10 @@ import {
   type ArchiveFormat,
   type ForgeError,
   ForgeService,
+  ForgeValidationError,
   LfsService,
   type MergeStrategy,
+  type PermissionLevel,
   type PullRequestReviewState,
 } from "@effect-forge/core";
 import {
@@ -189,6 +191,87 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const params = yield* HttpRouter.params;
           const repos = yield* forge.listReposByOwner(params.owner ?? "");
           return HttpServerResponse.jsonUnsafe(repos);
+        }),
+      ),
+    );
+
+    // Organizations & Teams
+    yield* router.add(
+      "GET",
+      "/api/v1/orgs",
+      handleForge(Effect.map(forge.listOrgs(), (orgs) => HttpServerResponse.jsonUnsafe(orgs))),
+    );
+
+    yield* router.add("POST", "/api/v1/orgs", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          yield* enforceWriteAuth(req, authCtx);
+          const body = yield* readJsonBody<{
+            name: string;
+            displayName?: string | undefined;
+            description?: string | undefined;
+          }>(req);
+          const org = yield* forge.createOrg({
+            name: body.name,
+            displayName: body.displayName,
+            description: body.description,
+          });
+          return HttpServerResponse.jsonUnsafe(org, { status: 201 });
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/orgs/:org", () =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const org = yield* forge.getOrg(params.org ?? "");
+          return HttpServerResponse.jsonUnsafe(org);
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/orgs/:org/teams", () =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const teams = yield* forge.listTeams(params.org ?? "");
+          return HttpServerResponse.jsonUnsafe(teams);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/orgs/:org/teams", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          yield* enforceWriteAuth(req, authCtx);
+          const params = yield* HttpRouter.params;
+          const body = yield* readJsonBody<{
+            name: string;
+            description?: string | undefined;
+            permission?: PermissionLevel | undefined;
+          }>(req);
+          const team = yield* forge.createTeam(params.org ?? "", {
+            name: body.name,
+            description: body.description,
+            permission: body.permission,
+          });
+          return HttpServerResponse.jsonUnsafe(team, { status: 201 });
+        }),
+      ),
+    );
+
+    yield* router.add("PUT", "/api/v1/orgs/:org/teams/:team/members/:username", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          yield* enforceWriteAuth(req, authCtx);
+          const params = yield* HttpRouter.params;
+          const team = yield* forge.addTeamMember(
+            params.org ?? "",
+            params.team ?? "",
+            params.username ?? "",
+          );
+          return HttpServerResponse.jsonUnsafe(team);
         }),
       ),
     );
@@ -386,6 +469,149 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           }>(req);
           const rule = yield* forge.setBranchProtection(owner, repoName, body);
           return HttpServerResponse.jsonUnsafe(rule);
+        }),
+      ),
+    );
+
+    // Repository Collaborators
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/collaborators", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const collaborators = yield* forge.listCollaborators(owner, repoName);
+          return HttpServerResponse.jsonUnsafe(collaborators);
+        }),
+      ),
+    );
+
+    yield* router.add("PUT", "/api/v1/repos/:owner/:repo/collaborators/:username", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            permission?: PermissionLevel | undefined;
+          }>(req);
+          const collaborator = yield* forge.addCollaborator(
+            owner,
+            repoName,
+            params.username ?? "",
+            body.permission,
+          );
+          return HttpServerResponse.jsonUnsafe(collaborator);
+        }),
+      ),
+    );
+
+    // Releases & Release Assets
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/releases", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const releases = yield* forge.listReleases(owner, repoName);
+          return HttpServerResponse.jsonUnsafe(releases);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/releases", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            tagName: string;
+            title: string;
+            body?: string | undefined;
+            draft?: boolean | undefined;
+            prerelease?: boolean | undefined;
+            authorUsername: string;
+          }>(req);
+          const release = yield* forge.createRelease(owner, repoName, body);
+          return HttpServerResponse.jsonUnsafe(release, { status: 201 });
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/releases/:id/assets", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const releaseId = params.id ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+
+          const assetName = queryParam(req, "name");
+          if (assetName) {
+            const data = yield* readBytesBody(req);
+            const contentType = req.headers["content-type"] ?? "application/octet-stream";
+            const asset = yield* forge.uploadReleaseAsset(owner, repoName, releaseId, {
+              name: assetName,
+              contentType,
+              data,
+            });
+            return HttpServerResponse.jsonUnsafe(asset, { status: 201 });
+          }
+
+          const body = yield* readJsonBody<{
+            name?: string | undefined;
+            contentType?: string | undefined;
+            content?: string | undefined;
+          }>(req);
+          if (!body.name) {
+            return yield* new ForgeValidationError({
+              message: "Release asset name is required (pass ?name=... query parameter)",
+            });
+          }
+          const data = new TextEncoder().encode(body.content ?? "");
+          const asset = yield* forge.uploadReleaseAsset(owner, repoName, releaseId, {
+            name: body.name,
+            contentType: body.contentType,
+            data,
+          });
+          return HttpServerResponse.jsonUnsafe(asset, { status: 201 });
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/releases/:id/assets/:name", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const releaseId = params.id ?? "";
+          const assetName = params.name ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const { asset, data } = yield* forge.downloadReleaseAsset(
+            owner,
+            repoName,
+            releaseId,
+            assetName,
+          );
+          return HttpServerResponse.uint8Array(data, {
+            contentType: asset.contentType,
+            headers: {
+              "content-disposition": `attachment; filename="${asset.name}"`,
+            },
+          });
         }),
       ),
     );

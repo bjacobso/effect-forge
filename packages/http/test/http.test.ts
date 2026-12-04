@@ -643,4 +643,153 @@ describe("@effect-forge/http", () => {
     const downloaded = new Uint8Array(await getRes.arrayBuffer());
     expect(downloaded).toEqual(payload);
   });
+
+  it("handles organizations, teams, collaborators, and releases with asset upload/download", async () => {
+    const handler = createApp();
+
+    // Seed users
+    expect(
+      (
+        await handler(
+          jsonRequest("/api/v1/users", {
+            method: "POST",
+            body: { username: "alice", email: "alice@example.com" },
+          }),
+        )
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await handler(
+          jsonRequest("/api/v1/users", {
+            method: "POST",
+            body: { username: "bob", email: "bob@example.com" },
+          }),
+        )
+      ).status,
+    ).toBe(201);
+
+    // Create, list, and fetch organization
+    const createOrgRes = await handler(
+      jsonRequest("/api/v1/orgs", {
+        method: "POST",
+        body: { name: "acme", displayName: "Acme Corp", description: "Acme engineering" },
+      }),
+    );
+    expect(createOrgRes.status).toBe(201);
+    const org = (await createOrgRes.json()) as { name: string; displayName: string };
+    expect(org.name).toBe("acme");
+    expect(org.displayName).toBe("Acme Corp");
+
+    const listOrgsRes = await handler(new Request("http://localhost/api/v1/orgs"));
+    expect(listOrgsRes.status).toBe(200);
+    const orgs = (await listOrgsRes.json()) as Array<{ name: string }>;
+    expect(orgs.some((o) => o.name === "acme")).toBe(true);
+
+    const getOrgRes = await handler(new Request("http://localhost/api/v1/orgs/acme"));
+    expect(getOrgRes.status).toBe(200);
+    expect(((await getOrgRes.json()) as { name: string }).name).toBe("acme");
+
+    // Create team, list teams, and add member
+    const createTeamRes = await handler(
+      jsonRequest("/api/v1/orgs/acme/teams", {
+        method: "POST",
+        body: { name: "maintainers", description: "Core maintainers", permission: "write" },
+      }),
+    );
+    expect(createTeamRes.status).toBe(201);
+
+    const listTeamsRes = await handler(new Request("http://localhost/api/v1/orgs/acme/teams"));
+    expect(listTeamsRes.status).toBe(200);
+    const teams = (await listTeamsRes.json()) as Array<{ name: string }>;
+    expect(teams.some((t) => t.name === "maintainers")).toBe(true);
+
+    const addMemberRes = await handler(
+      new Request("http://localhost/api/v1/orgs/acme/teams/maintainers/members/bob", {
+        method: "PUT",
+      }),
+    );
+    expect(addMemberRes.status).toBe(200);
+    const updatedTeam = (await addMemberRes.json()) as { members: Array<string> };
+    expect(updatedTeam.members).toContain("bob");
+
+    // Create repo and manage collaborators
+    expect(
+      (
+        await handler(
+          jsonRequest("/api/v1/repos", {
+            method: "POST",
+            body: { owner: "alice", name: "release-demo", autoInit: true },
+          }),
+        )
+      ).status,
+    ).toBe(201);
+
+    const addCollabRes = await handler(
+      jsonRequest("/api/v1/repos/alice/release-demo/collaborators/bob", {
+        method: "PUT",
+        body: { permission: "write" },
+      }),
+    );
+    expect(addCollabRes.status).toBe(200);
+    const collab = (await addCollabRes.json()) as { username: string; permission: string };
+    expect(collab.username).toBe("bob");
+    expect(collab.permission).toBe("write");
+
+    const listCollabsRes = await handler(
+      new Request("http://localhost/api/v1/repos/alice/release-demo/collaborators"),
+    );
+    expect(listCollabsRes.status).toBe(200);
+    const collabs = (await listCollabsRes.json()) as Array<{ username: string }>;
+    expect(collabs.some((c) => c.username === "bob")).toBe(true);
+
+    // Create and list releases
+    const createReleaseRes = await handler(
+      jsonRequest("/api/v1/repos/alice/release-demo/releases", {
+        method: "POST",
+        body: {
+          tagName: "v1.0.0",
+          title: "Version 1.0.0",
+          body: "Initial release notes",
+          authorUsername: "alice",
+        },
+      }),
+    );
+    expect(createReleaseRes.status).toBe(201);
+    const release = (await createReleaseRes.json()) as { id: string; tagName: string };
+    expect(release.tagName).toBe("v1.0.0");
+
+    const listReleasesRes = await handler(
+      new Request("http://localhost/api/v1/repos/alice/release-demo/releases"),
+    );
+    expect(listReleasesRes.status).toBe(200);
+    const releases = (await listReleasesRes.json()) as Array<{ tagName: string }>;
+    expect(releases.some((r) => r.tagName === "v1.0.0")).toBe(true);
+
+    // Upload and download binary release asset
+    const assetBytes = new TextEncoder().encode("release-binary-artifact-v1.0.0");
+    const uploadAssetRes = await handler(
+      new Request(
+        `http://localhost/api/v1/repos/alice/release-demo/releases/${release.id}/assets?name=demo-v1.0.0.bin`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/octet-stream" },
+          body: assetBytes,
+        },
+      ),
+    );
+    expect(uploadAssetRes.status).toBe(201);
+    const uploadedAsset = (await uploadAssetRes.json()) as { name: string; size: number };
+    expect(uploadedAsset.name).toBe("demo-v1.0.0.bin");
+    expect(uploadedAsset.size).toBe(assetBytes.byteLength);
+
+    const downloadAssetRes = await handler(
+      new Request(
+        `http://localhost/api/v1/repos/alice/release-demo/releases/${release.id}/assets/demo-v1.0.0.bin`,
+      ),
+    );
+    expect(downloadAssetRes.status).toBe(200);
+    expect(downloadAssetRes.headers.get("content-disposition")).toContain("demo-v1.0.0.bin");
+    expect(new Uint8Array(await downloadAssetRes.arrayBuffer())).toEqual(assetBytes);
+  });
 });

@@ -11,11 +11,17 @@ import type {
   Comment,
   Issue,
   IssueState,
+  Organization,
+  PermissionLevel,
   PullRequest,
   PullRequestReview,
   PullRequestReviewState,
   PullRequestState,
+  Release,
+  ReleaseAsset,
+  RepoCollaborator,
   Repository,
+  Team,
   User,
   Webhook,
 } from "./Schema.js";
@@ -243,3 +249,82 @@ export class CollaborationStore extends Context.Service<
   CollaborationStore,
   CollaborationStoreShape
 >()("@effect-forge/core/CollaborationStore") {}
+
+export interface CreateOrganizationInput {
+  readonly name: string;
+  readonly displayName?: string | undefined;
+  readonly description?: string | undefined;
+}
+
+export interface CreateTeamInput {
+  readonly orgId: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly permission?: PermissionLevel | undefined;
+}
+
+export interface CreateReleaseInput {
+  readonly repoId: string;
+  readonly tagName: string;
+  readonly title: string;
+  readonly body?: string | undefined;
+  readonly draft?: boolean | undefined;
+  readonly prerelease?: boolean | undefined;
+  readonly authorUsername: string;
+}
+
+export interface CreateReleaseAssetInput {
+  readonly releaseId: string;
+  readonly name: string;
+  readonly contentType: string;
+  readonly size: number;
+  readonly blobKey: string;
+}
+
+export interface MultiTenantStoreShape {
+  readonly createOrg: (
+    input: CreateOrganizationInput,
+  ) => Effect.Effect<Organization, ForgeConflictError | ForgeStorageError>;
+  readonly getOrgByName: (
+    name: string,
+  ) => Effect.Effect<Organization, ForgeNotFoundError | ForgeStorageError>;
+  readonly listOrgs: () => Effect.Effect<ReadonlyArray<Organization>, ForgeStorageError>;
+
+  readonly createTeam: (
+    input: CreateTeamInput,
+  ) => Effect.Effect<Team, ForgeConflictError | ForgeStorageError>;
+  readonly listTeams: (orgId: string) => Effect.Effect<ReadonlyArray<Team>, ForgeStorageError>;
+  readonly addTeamMember: (
+    orgId: string,
+    teamName: string,
+    username: string,
+  ) => Effect.Effect<Team, ForgeNotFoundError | ForgeStorageError>;
+
+  readonly upsertCollaborator: (
+    repoId: string,
+    username: string,
+    permission: PermissionLevel,
+  ) => Effect.Effect<RepoCollaborator, ForgeStorageError>;
+  readonly listCollaborators: (
+    repoId: string,
+  ) => Effect.Effect<ReadonlyArray<RepoCollaborator>, ForgeStorageError>;
+
+  readonly createRelease: (
+    input: CreateReleaseInput,
+  ) => Effect.Effect<Release, ForgeConflictError | ForgeStorageError>;
+  readonly getRelease: (
+    repoId: string,
+    releaseId: string,
+  ) => Effect.Effect<Release, ForgeNotFoundError | ForgeStorageError>;
+  readonly listReleases: (
+    repoId: string,
+  ) => Effect.Effect<ReadonlyArray<Release>, ForgeStorageError>;
+  readonly addReleaseAsset: (
+    repoId: string,
+    input: CreateReleaseAssetInput,
+  ) => Effect.Effect<ReleaseAsset, ForgeNotFoundError | ForgeStorageError>;
+}
+
+export class MultiTenantStore extends Context.Service<MultiTenantStore, MultiTenantStoreShape>()(
+  "@effect-forge/core/MultiTenantStore",
+) {}

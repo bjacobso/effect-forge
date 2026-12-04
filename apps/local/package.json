@@ -1,0 +1,20 @@
+{
+  "name": "@effect-forge/local-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npx tsx src/dev.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@effect-forge/core": "workspace:*",
+    "@effect-forge/git": "workspace:*",
+    "@effect-forge/http": "workspace:*",
+    "@effect-forge/node": "workspace:*",
+    "@effect-forge/ui": "workspace:*"
+  },
+  "peerDependencies": {
+    "effect": "^4.2.0"
+  }
+}

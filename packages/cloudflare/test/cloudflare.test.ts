@@ -1,5 +1,5 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { BlobStore, MetadataStore } from "@effect-forge/core";
+import { BlobStore, CollaborationStore, MetadataStore } from "@effect-forge/core";
 import {
   buildPack,
   concatBytes,
@@ -21,11 +21,13 @@ import {
   type D1PreparedStatementLike,
   type DurableObjectNamespaceLike,
   handleRepoDurableObjectRequest,
+  makeD1CollaborationStoreLayer,
   makeD1MetadataStoreLayer,
   makeDurableObjectGitBackendLayer,
   makeR2BlobStoreLayer,
   makeR2GitObjectStoreLayer,
   makeSqlGitRefStoreLayer,
+  migrateD1CollabSchema,
   migrateD1Schema,
   type R2BucketLike,
   type SqlStorageLike,
@@ -471,6 +473,111 @@ describe("D1MetadataStore", () => {
       const hooks = await run(Effect.flatMap(MetadataStore, (s) => s.listWebhooks(repo.id)));
       expect(hooks).toHaveLength(1);
       expect(hooks[0]?.url).toBe("https://hooks.example.com/forge");
+    } finally {
+      close();
+    }
+  });
+});
+
+describe("D1CollaborationStore", () => {
+  it("migrates collab schema and manages PR reviews and branch protection rules", async () => {
+    const { db, close } = createMockD1();
+    try {
+      await Effect.runPromise(migrateD1CollabSchema(db));
+      // Idempotent second migration
+      await Effect.runPromise(migrateD1CollabSchema(db));
+
+      const layer = makeD1CollaborationStoreLayer(db);
+      const run = <A, E>(eff: Effect.Effect<A, E, CollaborationStore>) =>
+        Effect.runPromise(Effect.provide(eff, layer));
+
+      // PR reviews
+      const r1 = await run(
+        Effect.flatMap(CollaborationStore, (c) =>
+          c.addPullRequestReview({
+            repoId: "repo-1",
+            pullNumber: 7,
+            authorUsername: "alice",
+            state: "commented",
+            body: "Nice start",
+          }),
+        ),
+      );
+      expect(r1.state).toBe("commented");
+      expect(r1.body).toBe("Nice start");
+
+      const r2 = await run(
+        Effect.flatMap(CollaborationStore, (c) =>
+          c.addPullRequestReview({
+            repoId: "repo-1",
+            pullNumber: 7,
+            authorUsername: "bob",
+            state: "approved",
+          }),
+        ),
+      );
+      expect(r2.state).toBe("approved");
+      expect(r2.body).toBe("");
+
+      const reviews = await run(
+        Effect.flatMap(CollaborationStore, (c) => c.listPullRequestReviews("repo-1", 7)),
+      );
+      expect(reviews.map((r) => [r.authorUsername, r.state])).toEqual([
+        ["alice", "commented"],
+        ["bob", "approved"],
+      ]);
+
+      // Branch protections: insert, upsert preserving id/createdAt, list, delete
+      const rule1 = await run(
+        Effect.flatMap(CollaborationStore, (c) =>
+          c.upsertBranchProtection({
+            repoId: "repo-1",
+            branchPattern: "main",
+            requireApprovals: 1,
+            allowForcePush: false,
+          }),
+        ),
+      );
+      expect(rule1.requireApprovals).toBe(1);
+      expect(rule1.allowForcePush).toBe(false);
+
+      const rule1Updated = await run(
+        Effect.flatMap(CollaborationStore, (c) =>
+          c.upsertBranchProtection({
+            repoId: "repo-1",
+            branchPattern: "main",
+            requireApprovals: 2,
+          }),
+        ),
+      );
+      expect(rule1Updated.id).toBe(rule1.id);
+      expect(rule1Updated.createdAt).toBe(rule1.createdAt);
+      expect(rule1Updated.requireApprovals).toBe(2);
+      expect(rule1Updated.allowForcePush).toBe(false);
+
+      await run(
+        Effect.flatMap(CollaborationStore, (c) =>
+          c.upsertBranchProtection({
+            repoId: "repo-1",
+            branchPattern: "release/*",
+            requireApprovals: 1,
+            allowForcePush: true,
+          }),
+        ),
+      );
+
+      const rules = await run(
+        Effect.flatMap(CollaborationStore, (c) => c.listBranchProtections("repo-1")),
+      );
+      expect(rules.map((r) => r.branchPattern)).toEqual(["main", "release/*"]);
+
+      await run(
+        Effect.flatMap(CollaborationStore, (c) => c.deleteBranchProtection("repo-1", "release/*")),
+      );
+      const remaining = await run(
+        Effect.flatMap(CollaborationStore, (c) => c.listBranchProtections("repo-1")),
+      );
+      expect(remaining.map((r) => r.branchPattern)).toEqual(["main"]);
     } finally {
       close();
     }

@@ -584,6 +584,87 @@ a:hover {
   color: var(--fg-muted);
 }
 
+.form-group {
+  margin-bottom: 14px;
+}
+
+.form-label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 4px;
+  font-size: 13px;
+}
+
+.form-input,
+.form-textarea,
+.form-select {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: 13px;
+}
+
+.form-textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.form-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.form-error {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--danger-bg);
+  color: var(--danger);
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+
+.inline-form {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+}
+
+.nav-user {
+  color: var(--nav-fg);
+  font-weight: 600;
+}
+
+.nav-btn {
+  background: transparent;
+  border: 1px solid var(--nav-muted);
+  color: var(--nav-fg);
+  border-radius: var(--radius);
+  padding: 3px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.nav-btn:hover {
+  border-color: var(--nav-fg);
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+.btn-danger:hover {
+  opacity: 0.92;
+  color: #ffffff;
+}
+
 .footer {
   max-width: 1200px;
   margin: 24px auto 32px;
@@ -608,32 +689,41 @@ export const pageShell = <Msg>(
   options: {
     readonly breadcrumbs?: ReadonlyArray<Breadcrumb> | undefined;
     readonly repo?: RepoNavContext | undefined;
+    readonly currentUser?: string | null | undefined;
     readonly content: View.Content<Msg>;
   },
 ): View.Content<Msg> => {
   const crumbs = options.breadcrumbs ?? [];
   const repo = options.repo;
+  const currentUser = options.currentUser ?? null;
 
   return h.div.class("page").children(
-    h.header
-      .class("topbar")
-      .children(
-        h.div
-          .class("topbar-inner")
+    h.header.class("topbar").children(
+      h.div.class("topbar-inner").children(
+        h.a
+          .class("brand")
+          .attr("href", "/")
+          .children(h.span.class("brand-mark").children("ef"), h.span.children("effect-forge")),
+        h.nav
+          .class("nav-links")
+          .attr("aria-label", "Primary")
           .children(
-            h.a
-              .class("brand")
-              .attr("href", "/")
-              .children(h.span.class("brand-mark").children("ef"), h.span.children("effect-forge")),
-            h.nav
-              .class("nav-links")
-              .attr("aria-label", "Primary")
-              .children(
-                h.a.attr("href", "/").children("Explore"),
-                h.a.attr("href", "/api/v1/version").children("API"),
-              ),
+            h.a.attr("href", "/").children("Explore"),
+            h.a.attr("href", "/new").children("New Repo"),
+            h.a.attr("href", "/api/v1/version").children("API"),
+            currentUser
+              ? h.span.class("nav-user mono").children(`@${currentUser}`)
+              : h.a.attr("href", "/login").children("Sign In"),
+            currentUser
+              ? h.form
+                  .class("inline-form")
+                  .attr("method", "post")
+                  .attr("action", "/logout")
+                  .children(h.button.class("nav-btn").attr("type", "submit").children("Sign Out"))
+              : undefined,
           ),
       ),
+    ),
     repo
       ? h.section.class("repo-header").children(
           h.div.class("repo-header-inner").children(

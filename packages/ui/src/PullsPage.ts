@@ -1,4 +1,9 @@
-import { CommentSchema, PullRequestSchema, RepositorySchema } from "@effect-forge/core";
+import {
+  CommentSchema,
+  PullRequestReviewSchema,
+  PullRequestSchema,
+  RepositorySchema,
+} from "@effect-forge/core";
 import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
@@ -23,6 +28,7 @@ export const PullsListPagePropsSchema = Schema.Struct({
   repo: RepositorySchema,
   stateFilter: Schema.NullOr(Schema.Literals(["open", "closed", "merged"])),
   pulls: Schema.Array(PullRequestSchema),
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type PullsListPageProps = typeof PullsListPagePropsSchema.Type;
 
@@ -39,10 +45,11 @@ export const PullsListPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, stateFilter, pulls } = h.props;
+    const { repo, stateFilter, pulls, currentUser } = h.props;
     const baseHref = `/${repo.owner}/${repo.name}/pulls`;
 
     return pageShell(h, {
+      currentUser: currentUser ?? null,
       repo: {
         owner: repo.owner,
         repo: repo.name,
@@ -121,6 +128,8 @@ export const PullDetailPagePropsSchema = Schema.Struct({
   pull: PullRequestSchema,
   comments: Schema.Array(CommentSchema),
   diffFiles: Schema.Array(DiffFileViewSchema),
+  reviews: Schema.optional(Schema.Array(PullRequestReviewSchema)),
+  currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type PullDetailPageProps = typeof PullDetailPagePropsSchema.Type;
 
@@ -139,10 +148,13 @@ export const PullDetailPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, pull, comments, diffFiles } = h.props;
-    const mergeAction = `/${repo.owner}/${repo.name}/pulls/${pull.number}/merge`;
+    const { repo, pull, comments, diffFiles, currentUser } = h.props;
+    const reviews = h.props.reviews ?? [];
+    const pullHref = `/${repo.owner}/${repo.name}/pulls/${pull.number}`;
+    const mergeAction = `${pullHref}/merge`;
 
     return pageShell(h, {
+      currentUser: currentUser ?? null,
       repo: {
         owner: repo.owner,
         repo: repo.name,
@@ -232,6 +244,86 @@ export const PullDetailPageComponent = Html.component({
               renderUnifiedDiffView(h, diffFiles),
             )
           : undefined,
+        h.section.children(
+          h.h3.children(`Reviews (${reviews.length})`),
+          reviews.length === 0
+            ? h.div.class("card").children(h.div.class("empty-state").children("No reviews yet."))
+            : h.div.children(
+                ...reviews.map((review) =>
+                  h.article
+                    .class("comment-card")
+                    .children(
+                      h.div
+                        .class("comment-header")
+                        .children(
+                          h.span.children(
+                            h.strong.children(`@${review.authorUsername}`),
+                            " ",
+                            h.span
+                              .class(
+                                review.state === "approved"
+                                  ? "badge badge-open"
+                                  : review.state === "changes_requested"
+                                    ? "badge badge-closed"
+                                    : "badge",
+                              )
+                              .children(review.state),
+                          ),
+                          h.span.class("muted").children(review.createdAt),
+                        ),
+                      review.body.trim().length > 0
+                        ? h.div.class("comment-body").children(renderMarkdown(h, review.body))
+                        : undefined,
+                    ),
+                ),
+              ),
+          h.div.class("card").children(
+            h.div.class("card-header").children("Submit Review"),
+            h.div.class("card-body").children(
+              h.form
+                .attr("method", "post")
+                .attr("action", `${pullHref}/reviews`)
+                .children(
+                  h.div
+                    .class("form-group")
+                    .children(
+                      h.label.class("form-label").attr("for", "review-state").children("Decision"),
+                      h.select
+                        .class("form-select")
+                        .attr("id", "review-state")
+                        .attr("name", "state")
+                        .children(
+                          h.option.attr("value", "approved").children("Approve"),
+                          h.option.attr("value", "commented").children("Comment"),
+                          h.option.attr("value", "changes_requested").children("Request Changes"),
+                        ),
+                    ),
+                  h.div
+                    .class("form-group")
+                    .children(
+                      h.label
+                        .class("form-label")
+                        .attr("for", "review-body")
+                        .children("Review Comment"),
+                      h.textarea
+                        .class("form-textarea")
+                        .attr("id", "review-body")
+                        .attr("name", "body")
+                        .attr("rows", "3")
+                        .attr("placeholder", "Leave a review comment..."),
+                    ),
+                  h.div
+                    .class("form-actions")
+                    .children(
+                      h.button
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .children("Submit Review"),
+                    ),
+                ),
+            ),
+          ),
+        ),
         h.section.children(
           h.h3.children(`Comments (${comments.length})`),
           comments.length === 0

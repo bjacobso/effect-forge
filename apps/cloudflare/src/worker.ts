@@ -2,14 +2,23 @@ import {
   type D1DatabaseLike,
   type DurableObjectNamespaceLike,
   handleRepoDurableObjectRequest,
+  makeD1CollaborationStoreLayer,
   makeD1MetadataStoreLayer,
   makeDurableObjectGitBackendLayer,
+  makeR2BlobStoreLayer,
+  migrateD1CollabSchema,
   migrateD1Schema,
   type R2BucketLike,
   type SqlStorageLike,
 } from "@effect-forge/cloudflare";
-import { ForgeServiceLive, NoopWebhookDispatcherLive } from "@effect-forge/core";
+import {
+  ForgeServiceLive,
+  HttpWebhookDispatcherLive,
+  LfsServiceLive,
+  TokenAuthServiceLive,
+} from "@effect-forge/core";
 import { makeForgeWebHandler } from "@effect-forge/http";
+import { ForgeUiRoutesLive } from "@effect-forge/ui";
 import { Effect, Layer } from "effect";
 
 export interface ForgeWorkerEnv {
@@ -45,21 +54,42 @@ let migrated = false;
 export default {
   async fetch(request: Request, env: ForgeWorkerEnv): Promise<Response> {
     if (!migrated) {
-      await Effect.runPromise(migrateD1Schema(env.FORGE_DB));
+      await Effect.runPromise(
+        Effect.all([migrateD1Schema(env.FORGE_DB), migrateD1CollabSchema(env.FORGE_DB)]),
+      );
       migrated = true;
     }
 
-    const forgeLayer = ForgeServiceLive.pipe(
+    const d1MetadataLayer = makeD1MetadataStoreLayer(env.FORGE_DB);
+    const d1CollabLayer = makeD1CollaborationStoreLayer(env.FORGE_DB);
+    const r2BlobLayer = makeR2BlobStoreLayer(env.FORGE_OBJECTS);
+    const gitBackendLayer = makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS);
+    const authLayer = TokenAuthServiceLive.pipe(Layer.provide(d1MetadataLayer));
+    const lfsLayer = LfsServiceLive.pipe(Layer.provide(r2BlobLayer));
+    const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(d1MetadataLayer));
+
+    const forgeServiceLayer = ForgeServiceLive.pipe(
       Layer.provide(
         Layer.mergeAll(
-          makeD1MetadataStoreLayer(env.FORGE_DB),
-          makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS),
-          NoopWebhookDispatcherLive,
+          d1MetadataLayer,
+          d1CollabLayer,
+          gitBackendLayer,
+          webhookLayer,
+          authLayer,
+          r2BlobLayer,
         ),
       ),
     );
 
-    const web = makeForgeWebHandler(forgeLayer);
+    const appLayer = Layer.mergeAll(
+      forgeServiceLayer,
+      gitBackendLayer,
+      lfsLayer,
+      authLayer,
+      r2BlobLayer,
+    );
+
+    const web = makeForgeWebHandler(appLayer, ForgeUiRoutesLive);
     try {
       return await web.handler(request);
     } finally {
