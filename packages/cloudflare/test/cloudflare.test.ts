@@ -1,0 +1,766 @@
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { BlobStore, MetadataStore } from "@effect-forge/core";
+import {
+  buildPack,
+  concatBytes,
+  encodeCommit,
+  encodePktLine,
+  encodeTree,
+  FLUSH_PKT,
+  GitBackend,
+  GitObjectStore,
+  GitRefStore,
+  hashGitObject,
+  parsePktLines,
+  ZERO_OID,
+} from "@effect-forge/git";
+import { Effect, Exit } from "effect";
+import { describe, expect, it } from "vitest";
+import {
+  type D1DatabaseLike,
+  type D1PreparedStatementLike,
+  type DurableObjectNamespaceLike,
+  handleRepoDurableObjectRequest,
+  makeD1MetadataStoreLayer,
+  makeDurableObjectGitBackendLayer,
+  makeR2BlobStoreLayer,
+  makeR2GitObjectStoreLayer,
+  makeSqlGitRefStoreLayer,
+  migrateD1Schema,
+  type R2BucketLike,
+  type SqlStorageLike,
+} from "../src/index.js";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+const toSqlParams = (values: ReadonlyArray<unknown>): Array<SQLInputValue> =>
+  values.map((v) => (v === undefined ? null : (v as SQLInputValue)));
+
+const createMockD1 = (): { readonly db: D1DatabaseLike; readonly close: () => void } => {
+  const sqlite = new DatabaseSync(":memory:");
+
+  const makeStmt = (query: string, bound: ReadonlyArray<unknown>): D1PreparedStatementLike => ({
+    bind: (...values) => makeStmt(query, values),
+    first: async <T = Record<string, unknown>>(colName?: string): Promise<T | null> => {
+      const row = sqlite.prepare(query).get(...toSqlParams(bound)) as
+        | Record<string, unknown>
+        | undefined;
+      if (row === undefined) return null;
+      if (colName !== undefined) return (row[colName] ?? null) as T | null;
+      return row as T;
+    },
+    all: async <T = Record<string, unknown>>() => {
+      const rows = sqlite.prepare(query).all(...toSqlParams(bound)) as Array<T>;
+      return { results: rows };
+    },
+    run: async () => {
+      sqlite.prepare(query).run(...toSqlParams(bound));
+      return { success: true };
+    },
+  });
+
+  return {
+    db: {
+      prepare: (query) => makeStmt(query, []),
+      exec: async (query) => {
+        sqlite.exec(query);
+      },
+    },
+    close: () => {
+      sqlite.close();
+    },
+  };
+};
+
+interface StoredR2Entry {
+  readonly data: Uint8Array;
+  readonly httpMetadata?: { readonly contentType?: string | undefined } | undefined;
+  readonly customMetadata?: Readonly<Record<string, string>> | undefined;
+}
+
+const createMockR2Bucket = (): R2BucketLike => {
+  const store = new Map<string, StoredR2Entry>();
+
+  return {
+    get: async (key) => {
+      const entry = store.get(key);
+      if (!entry) return null;
+      return {
+        arrayBuffer: async () => entry.data.slice().buffer,
+        httpMetadata: entry.httpMetadata,
+        customMetadata: entry.customMetadata,
+      };
+    },
+    head: async (key) => (store.has(key) ? { key } : null),
+    put: async (key, value, options) => {
+      const data =
+        typeof value === "string"
+          ? encoder.encode(value)
+          : value instanceof Uint8Array
+            ? new Uint8Array(value)
+            : new Uint8Array(value);
+      store.set(key, {
+        data,
+        httpMetadata: options?.httpMetadata,
+        customMetadata: options?.customMetadata,
+      });
+    },
+    delete: async (key) => {
+      store.delete(key);
+    },
+  };
+};
+
+const createMockSqlStorage = (): { readonly sql: SqlStorageLike; readonly close: () => void } => {
+  const sqlite = new DatabaseSync(":memory:");
+
+  return {
+    sql: {
+      exec: <T = Record<string, unknown>>(query: string, ...bindings: ReadonlyArray<unknown>) => {
+        const trimmed = query.trim();
+        if (bindings.length === 0 && !/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+          sqlite.exec(query);
+          return { toArray: () => [] as Array<T> };
+        }
+        const stmt = sqlite.prepare(query);
+        if (/^(SELECT|PRAGMA|WITH)\b/i.test(trimmed)) {
+          const rows = stmt.all(...toSqlParams(bindings)) as Array<T>;
+          return { toArray: () => rows };
+        }
+        stmt.run(...toSqlParams(bindings));
+        return { toArray: () => [] as Array<T> };
+      },
+    },
+    close: () => {
+      sqlite.close();
+    },
+  };
+};
+
+const createMockDurableObjectNamespace = (
+  bucket: R2BucketLike,
+): { readonly ns: DurableObjectNamespaceLike; readonly closeAll: () => void } => {
+  const instances = new Map<string, ReturnType<typeof createMockSqlStorage>>();
+
+  const getInstance = (name: string) => {
+    let instance = instances.get(name);
+    if (!instance) {
+      instance = createMockSqlStorage();
+      instances.set(name, instance);
+    }
+    return instance;
+  };
+
+  return {
+    ns: {
+      idFromName: (name) => name,
+      get: (id) => {
+        const name = String(id);
+        return {
+          fetch: (input, init) => {
+            const request = input instanceof Request ? input : new Request(input, init);
+            return handleRepoDurableObjectRequest(getInstance(name).sql, bucket, request);
+          },
+        };
+      },
+    },
+    closeAll: () => {
+      for (const inst of instances.values()) {
+        inst.close();
+      }
+      instances.clear();
+    },
+  };
+};
+
+describe("D1MetadataStore", () => {
+  it("migrates schema and supports full CRUD for users, repos, issues, PRs, comments, tokens, and webhooks", async () => {
+    const { db, close } = createMockD1();
+    try {
+      await Effect.runPromise(migrateD1Schema(db));
+      // Running migration a second time should be idempotent
+      await Effect.runPromise(migrateD1Schema(db));
+
+      const layer = makeD1MetadataStoreLayer(db);
+      const run = <A, E>(eff: Effect.Effect<A, E, MetadataStore>) =>
+        Effect.runPromise(Effect.provide(eff, layer));
+      const runExit = <A, E>(eff: Effect.Effect<A, E, MetadataStore>) =>
+        Effect.runPromiseExit(Effect.provide(eff, layer));
+
+      // Users
+      const alice = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createUser({
+            username: "Alice",
+            email: "alice@example.com",
+            displayName: "Alice Dev",
+            isAdmin: true,
+          }),
+        ),
+      );
+      expect(alice.username).toBe("Alice");
+      expect(alice.displayName).toBe("Alice Dev");
+      expect(alice.isAdmin).toBe(true);
+
+      const aliceByName = await run(
+        Effect.flatMap(MetadataStore, (s) => s.getUserByUsername("alice")),
+      );
+      expect(aliceByName.id).toBe(alice.id);
+
+      const aliceById = await run(Effect.flatMap(MetadataStore, (s) => s.getUserById(alice.id)));
+      expect(aliceById.email).toBe("alice@example.com");
+
+      const bob = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createUser({ username: "bob", email: "bob@example.com" }),
+        ),
+      );
+      expect(bob.displayName).toBe("bob");
+      expect(bob.isAdmin).toBe(false);
+
+      const allUsers = await run(Effect.flatMap(MetadataStore, (s) => s.listUsers()));
+      expect(allUsers.map((u) => u.username)).toEqual(["Alice", "bob"]);
+
+      // Duplicate user conflict (case-insensitive)
+      const dupUserExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createUser({ username: "ALICE", email: "other@example.com" }),
+        ),
+      );
+      expect(Exit.isFailure(dupUserExit)).toBe(true);
+      if (Exit.isFailure(dupUserExit)) {
+        expect(String(dupUserExit.cause)).toContain("ForgeConflictError");
+      }
+
+      // Missing user not-found
+      const missingUserExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) => s.getUserByUsername("nobody")),
+      );
+      expect(Exit.isFailure(missingUserExit)).toBe(true);
+      if (Exit.isFailure(missingUserExit)) {
+        expect(String(missingUserExit.cause)).toContain("ForgeNotFoundError");
+      }
+
+      const missingUserIdExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) => s.getUserById("nonexistent-id")),
+      );
+      expect(Exit.isFailure(missingUserIdExit)).toBe(true);
+
+      // Repositories
+      const repo = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createRepo({
+            owner: "Alice",
+            name: "Effect-Forge",
+            description: "Git forge on Effect",
+            defaultBranch: "main",
+            isPrivate: true,
+          }),
+        ),
+      );
+      expect(repo.isPrivate).toBe(true);
+      expect(repo.defaultBranch).toBe("main");
+
+      const fetchedRepo = await run(
+        Effect.flatMap(MetadataStore, (s) => s.getRepo("alice", "effect-forge")),
+      );
+      expect(fetchedRepo.id).toBe(repo.id);
+
+      const repos = await run(Effect.flatMap(MetadataStore, (s) => s.listReposByOwner("alice")));
+      expect(repos).toHaveLength(1);
+      expect(repos[0]?.name).toBe("Effect-Forge");
+
+      // Duplicate repo conflict
+      const dupRepoExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createRepo({ owner: "alice", name: "effect-forge" }),
+        ),
+      );
+      expect(Exit.isFailure(dupRepoExit)).toBe(true);
+      if (Exit.isFailure(dupRepoExit)) {
+        expect(String(dupRepoExit.cause)).toContain("ForgeConflictError");
+      }
+
+      // Missing repo not-found
+      const missingRepoExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) => s.getRepo("alice", "missing")),
+      );
+      expect(Exit.isFailure(missingRepoExit)).toBe(true);
+      if (Exit.isFailure(missingRepoExit)) {
+        expect(String(missingRepoExit.cause)).toContain("ForgeNotFoundError");
+      }
+
+      // Issues (counter #1, #2)
+      const issue1 = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createIssue({
+            repoId: repo.id,
+            title: "First issue",
+            body: "Details here",
+            authorUsername: "Alice",
+            labels: ["bug", "d1"],
+          }),
+        ),
+      );
+      expect(issue1.number).toBe(1);
+      expect(issue1.state).toBe("open");
+      expect(issue1.labels).toEqual(["bug", "d1"]);
+
+      const issue2 = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createIssue({
+            repoId: repo.id,
+            title: "Second issue",
+            authorUsername: "bob",
+          }),
+        ),
+      );
+      expect(issue2.number).toBe(2);
+
+      const updatedIssue1 = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.updateIssue(repo.id, 1, {
+            title: "First issue (fixed)",
+            state: "closed",
+            labels: ["resolved"],
+          }),
+        ),
+      );
+      expect(updatedIssue1.title).toBe("First issue (fixed)");
+      expect(updatedIssue1.state).toBe("closed");
+      expect(updatedIssue1.labels).toEqual(["resolved"]);
+
+      const openIssues = await run(
+        Effect.flatMap(MetadataStore, (s) => s.listIssues(repo.id, "open")),
+      );
+      expect(openIssues.map((i) => i.number)).toEqual([2]);
+
+      const allIssues = await run(Effect.flatMap(MetadataStore, (s) => s.listIssues(repo.id)));
+      expect(allIssues.map((i) => i.number)).toEqual([2, 1]);
+
+      const fetchedIssue = await run(Effect.flatMap(MetadataStore, (s) => s.getIssue(repo.id, 1)));
+      expect(fetchedIssue.state).toBe("closed");
+
+      const missingIssueExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) => s.getIssue(repo.id, 999)),
+      );
+      expect(Exit.isFailure(missingIssueExit)).toBe(true);
+
+      const missingIssueUpdateExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) => s.updateIssue(repo.id, 999, { state: "closed" })),
+      );
+      expect(Exit.isFailure(missingIssueUpdateExit)).toBe(true);
+
+      // Pull requests (shares repo counter -> #3)
+      const pr = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createPullRequest({
+            repoId: repo.id,
+            title: "Add feature",
+            body: "Implements feature X",
+            authorUsername: "bob",
+            headRef: "feature-x",
+            baseRef: "main",
+          }),
+        ),
+      );
+      expect(pr.number).toBe(3);
+      expect(pr.state).toBe("open");
+      expect(pr.mergeCommitOid).toBeNull();
+
+      const mergedPr = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.updatePullRequest(repo.id, 3, {
+            state: "merged",
+            mergeCommitOid: "a".repeat(40),
+          }),
+        ),
+      );
+      expect(mergedPr.state).toBe("merged");
+      expect(mergedPr.mergeCommitOid).toBe("a".repeat(40));
+
+      const fetchedPr = await run(
+        Effect.flatMap(MetadataStore, (s) => s.getPullRequest(repo.id, 3)),
+      );
+      expect(fetchedPr.mergeCommitOid).toBe("a".repeat(40));
+
+      const mergedPrs = await run(
+        Effect.flatMap(MetadataStore, (s) => s.listPullRequests(repo.id, "merged")),
+      );
+      expect(mergedPrs).toHaveLength(1);
+
+      const openPrs = await run(
+        Effect.flatMap(MetadataStore, (s) => s.listPullRequests(repo.id, "open")),
+      );
+      expect(openPrs).toHaveLength(0);
+
+      const missingPrExit = await runExit(
+        Effect.flatMap(MetadataStore, (s) => s.getPullRequest(repo.id, 42)),
+      );
+      expect(Exit.isFailure(missingPrExit)).toBe(true);
+
+      // Comments
+      const c1 = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.addComment({
+            repoId: repo.id,
+            targetType: "issue",
+            targetNumber: 1,
+            authorUsername: "bob",
+            body: "Looks good!",
+          }),
+        ),
+      );
+      expect(c1.body).toBe("Looks good!");
+
+      await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.addComment({
+            repoId: repo.id,
+            targetType: "pull",
+            targetNumber: 3,
+            authorUsername: "Alice",
+            body: "Ship it!",
+          }),
+        ),
+      );
+
+      const issueComments = await run(
+        Effect.flatMap(MetadataStore, (s) => s.listComments(repo.id, "issue", 1)),
+      );
+      expect(issueComments).toHaveLength(1);
+      expect(issueComments[0]?.authorUsername).toBe("bob");
+
+      const prComments = await run(
+        Effect.flatMap(MetadataStore, (s) => s.listComments(repo.id, "pull", 3)),
+      );
+      expect(prComments).toHaveLength(1);
+      expect(prComments[0]?.body).toBe("Ship it!");
+
+      // Access tokens
+      const tokenRecord = {
+        id: "tok-1",
+        userId: alice.id,
+        name: "ci-token",
+        tokenHash: "sha256-deadbeef",
+        scopes: ["repo", "write:user"],
+        createdAt: new Date().toISOString(),
+      };
+      await run(Effect.flatMap(MetadataStore, (s) => s.saveAccessToken(tokenRecord)));
+
+      const foundToken = await run(
+        Effect.flatMap(MetadataStore, (s) => s.findAccessTokenByHash("sha256-deadbeef")),
+      );
+      expect(foundToken).toEqual(tokenRecord);
+
+      const missingToken = await run(
+        Effect.flatMap(MetadataStore, (s) => s.findAccessTokenByHash("unknown-hash")),
+      );
+      expect(missingToken).toBeUndefined();
+
+      // Webhooks
+      const hook = await run(
+        Effect.flatMap(MetadataStore, (s) =>
+          s.createWebhook(repo.id, "https://hooks.example.com/forge", ["push", "pull_request"]),
+        ),
+      );
+      expect(hook.active).toBe(true);
+      expect(hook.events).toEqual(["push", "pull_request"]);
+
+      const hooks = await run(Effect.flatMap(MetadataStore, (s) => s.listWebhooks(repo.id)));
+      expect(hooks).toHaveLength(1);
+      expect(hooks[0]?.url).toBe("https://hooks.example.com/forge");
+    } finally {
+      close();
+    }
+  });
+});
+
+describe("R2Storage", () => {
+  it("stores, reads, and deletes blobs via makeR2BlobStoreLayer", async () => {
+    const bucket = createMockR2Bucket();
+    const layer = makeR2BlobStoreLayer(bucket, "custom-blobs");
+    const run = <A, E>(eff: Effect.Effect<A, E, BlobStore>) =>
+      Effect.runPromise(Effect.provide(eff, layer));
+
+    const payload = encoder.encode("hello r2 blob");
+    await run(Effect.flatMap(BlobStore, (b) => b.put("dir/file.txt", payload, "text/plain")));
+
+    const loaded = await run(Effect.flatMap(BlobStore, (b) => b.get("dir/file.txt")));
+    expect(loaded).toBeDefined();
+    expect(loaded?.contentType).toBe("text/plain");
+    expect(decoder.decode(loaded?.data)).toBe("hello r2 blob");
+
+    // Default content type
+    await run(Effect.flatMap(BlobStore, (b) => b.put("raw.bin", new Uint8Array([1, 2, 3]))));
+    const loadedRaw = await run(Effect.flatMap(BlobStore, (b) => b.get("raw.bin")));
+    expect(loadedRaw?.contentType).toBe("application/octet-stream");
+    expect(Array.from(loadedRaw?.data ?? [])).toEqual([1, 2, 3]);
+
+    // Delete and verify missing returns undefined
+    await run(Effect.flatMap(BlobStore, (b) => b.delete("dir/file.txt")));
+    const afterDelete = await run(Effect.flatMap(BlobStore, (b) => b.get("dir/file.txt")));
+    expect(afterDelete).toBeUndefined();
+  });
+
+  it("stores and retrieves content-addressed Git objects via makeR2GitObjectStoreLayer", async () => {
+    const bucket = createMockR2Bucket();
+    const layer = makeR2GitObjectStoreLayer(bucket, "git-repos");
+    const run = <A, E>(eff: Effect.Effect<A, E, GitObjectStore>) =>
+      Effect.runPromise(Effect.provide(eff, layer));
+    const runExit = <A, E>(eff: Effect.Effect<A, E, GitObjectStore>) =>
+      Effect.runPromiseExit(Effect.provide(eff, layer));
+
+    const obj = await Effect.runPromise(hashGitObject("blob", encoder.encode("git content\n")));
+
+    const existsBefore = await run(Effect.flatMap(GitObjectStore, (s) => s.has("repo-1", obj.oid)));
+    expect(existsBefore).toBe(false);
+
+    await run(Effect.flatMap(GitObjectStore, (s) => s.put("repo-1", obj)));
+
+    const existsAfter = await run(Effect.flatMap(GitObjectStore, (s) => s.has("repo-1", obj.oid)));
+    expect(existsAfter).toBe(true);
+
+    const fetched = await run(Effect.flatMap(GitObjectStore, (s) => s.get("repo-1", obj.oid)));
+    expect(fetched.oid).toBe(obj.oid);
+    expect(fetched.type).toBe("blob");
+    expect(decoder.decode(fetched.content)).toBe("git content\n");
+
+    const missingExit = await runExit(
+      Effect.flatMap(GitObjectStore, (s) => s.get("repo-1", "f".repeat(40))),
+    );
+    expect(Exit.isFailure(missingExit)).toBe(true);
+    if (Exit.isFailure(missingExit)) {
+      expect(String(missingExit.cause)).toContain("GitObjectNotFoundError");
+    }
+  });
+});
+
+describe("SqlGitRefStore", () => {
+  it("enforces atomic CAS create, update, delete, and GitRefConflictError", async () => {
+    const { sql, close } = createMockSqlStorage();
+    try {
+      const layer = makeSqlGitRefStoreLayer(sql);
+      const run = <A, E>(eff: Effect.Effect<A, E, GitRefStore>) =>
+        Effect.runPromise(Effect.provide(eff, layer));
+      const runExit = <A, E>(eff: Effect.Effect<A, E, GitRefStore>) =>
+        Effect.runPromiseExit(Effect.provide(eff, layer));
+
+      // Default HEAD
+      expect(await run(Effect.flatMap(GitRefStore, (r) => r.getHead("repo-1")))).toBe(
+        "refs/heads/main",
+      );
+      await run(Effect.flatMap(GitRefStore, (r) => r.setHead("repo-1", "refs/heads/trunk")));
+      expect(await run(Effect.flatMap(GitRefStore, (r) => r.getHead("repo-1")))).toBe(
+        "refs/heads/trunk",
+      );
+
+      const oid1 = "1".repeat(40);
+      const oid2 = "2".repeat(40);
+
+      // Create ref via CAS from ZERO_OID
+      await run(
+        Effect.flatMap(GitRefStore, (r) =>
+          r.compareAndSwapRef("repo-1", "refs/heads/trunk", ZERO_OID, oid1),
+        ),
+      );
+      expect(
+        await run(Effect.flatMap(GitRefStore, (r) => r.getRef("repo-1", "refs/heads/trunk"))),
+      ).toBe(oid1);
+
+      // Conflicting CAS with stale expected OID must fail with GitRefConflictError
+      const conflictExit = await runExit(
+        Effect.flatMap(GitRefStore, (r) =>
+          r.compareAndSwapRef("repo-1", "refs/heads/trunk", ZERO_OID, oid2),
+        ),
+      );
+      expect(Exit.isFailure(conflictExit)).toBe(true);
+      if (Exit.isFailure(conflictExit)) {
+        expect(String(conflictExit.cause)).toContain("GitRefConflictError");
+      }
+
+      // Valid update from oid1 -> oid2
+      await run(
+        Effect.flatMap(GitRefStore, (r) =>
+          r.compareAndSwapRef("repo-1", "refs/heads/trunk", oid1, oid2),
+        ),
+      );
+      const refs = await run(Effect.flatMap(GitRefStore, (r) => r.listRefs("repo-1")));
+      expect(refs).toEqual([{ name: "refs/heads/trunk", oid: oid2 }]);
+
+      // Delete ref via CAS to ZERO_OID
+      await run(
+        Effect.flatMap(GitRefStore, (r) =>
+          r.compareAndSwapRef("repo-1", "refs/heads/trunk", oid2, ZERO_OID),
+        ),
+      );
+      expect(
+        await run(Effect.flatMap(GitRefStore, (r) => r.getRef("repo-1", "refs/heads/trunk"))),
+      ).toBeUndefined();
+      expect(await run(Effect.flatMap(GitRefStore, (r) => r.listRefs("repo-1")))).toEqual([]);
+    } finally {
+      close();
+    }
+  });
+});
+
+describe("RepoDurableObject & DurableObjectGitBackend", () => {
+  it("supports initRepo, createCommit, listTree, readBlob, infoRefs, uploadPack, and receivePack end-to-end", async () => {
+    const bucket = createMockR2Bucket();
+    const { ns, closeAll } = createMockDurableObjectNamespace(bucket);
+    try {
+      const layer = makeDurableObjectGitBackendLayer(ns, bucket);
+      const run = <A, E>(eff: Effect.Effect<A, E, GitBackend>) =>
+        Effect.runPromise(Effect.provide(eff, layer));
+
+      const repoId = "repo-do-e2e";
+      const author = {
+        name: "Alice",
+        email: "alice@example.com",
+        timestamp: 1_700_000_000,
+        timezone: "+0000",
+      };
+
+      // 1. initRepo + getHead
+      await run(Effect.flatMap(GitBackend, (g) => g.initRepo(repoId, "main")));
+      expect(await run(Effect.flatMap(GitBackend, (g) => g.getHead(repoId)))).toBe(
+        "refs/heads/main",
+      );
+
+      // 2. createCommit + listTree + readBlob + logCommits
+      const commit1Oid = await run(
+        Effect.flatMap(GitBackend, (g) =>
+          g.createCommit(repoId, {
+            ref: "refs/heads/main",
+            files: {
+              "README.md": "# Effect Forge on Cloudflare\n",
+              "src/index.ts": "export const hello = 'world';\n",
+            },
+            author,
+            message: "Initial commit",
+          }),
+        ),
+      );
+      expect(commit1Oid).toMatch(/^[0-9a-f]{40}$/);
+
+      const resolvedMain = await run(
+        Effect.flatMap(GitBackend, (g) => g.resolveRef(repoId, "refs/heads/main")),
+      );
+      expect(resolvedMain).toBe(commit1Oid);
+
+      const rootTree = await run(Effect.flatMap(GitBackend, (g) => g.listTree(repoId, "main")));
+      expect(rootTree.map((e) => e.name).sort()).toEqual(["README.md", "src"]);
+
+      const srcTree = await run(
+        Effect.flatMap(GitBackend, (g) => g.listTree(repoId, "main", "src")),
+      );
+      expect(srcTree.map((e) => e.name)).toEqual(["index.ts"]);
+
+      const readmeBytes = await run(
+        Effect.flatMap(GitBackend, (g) => g.readBlob(repoId, "main", "README.md")),
+      );
+      expect(decoder.decode(readmeBytes)).toBe("# Effect Forge on Cloudflare\n");
+
+      const commits = await run(Effect.flatMap(GitBackend, (g) => g.logCommits(repoId, "main", 5)));
+      expect(commits).toHaveLength(1);
+      expect(commits[0]?.message).toBe("Initial commit");
+
+      // Direct object read via R2
+      const commitObj = await run(
+        Effect.flatMap(GitBackend, (g) => g.getObject(repoId, commit1Oid)),
+      );
+      expect(commitObj.type).toBe("commit");
+
+      // 3. Smart HTTP infoRefs
+      const uploadInfoRefs = await run(
+        Effect.flatMap(GitBackend, (g) => g.infoRefs(repoId, "git-upload-pack")),
+      );
+      expect(uploadInfoRefs.contentType).toBe("application/x-git-upload-pack-advertisement");
+      const infoRefsText = decoder.decode(uploadInfoRefs.body);
+      expect(infoRefsText).toContain("# service=git-upload-pack");
+      expect(infoRefsText).toContain(`${commit1Oid} HEAD`);
+      expect(infoRefsText).toContain(`${commit1Oid} refs/heads/main`);
+
+      // 4. Smart HTTP uploadPack (clone/fetch)
+      const uploadReq = concatBytes([
+        encodePktLine(`want ${commit1Oid} multi_ack_detailed side-band-64k\n`),
+        FLUSH_PKT,
+        encodePktLine("done\n"),
+      ]);
+      const uploadRes = await run(
+        Effect.flatMap(GitBackend, (g) => g.uploadPack(repoId, uploadReq)),
+      );
+      expect(uploadRes.contentType).toBe("application/x-git-upload-pack-result");
+      const uploadParsed = await Effect.runPromise(parsePktLines(uploadRes.body));
+      const packChunks = uploadParsed.lines
+        .filter((l) => l._tag === "Data" && l.raw[0] === 1)
+        .map((l) => (l._tag === "Data" ? l.raw.subarray(1) : new Uint8Array()));
+      const packBytes = concatBytes(packChunks);
+      expect(decoder.decode(packBytes.subarray(0, 4))).toBe("PACK");
+
+      // 5. Smart HTTP receivePack (push a new branch with a fresh commit & packfile)
+      const newBlob = await Effect.runPromise(
+        hashGitObject("blob", encoder.encode("pushed via receive-pack\n")),
+      );
+      const newTree = await Effect.runPromise(
+        hashGitObject(
+          "tree",
+          encodeTree([{ mode: "100644", name: "pushed.txt", oid: newBlob.oid }]),
+        ),
+      );
+      const newCommit = await Effect.runPromise(
+        hashGitObject(
+          "commit",
+          encodeCommit({
+            tree: newTree.oid,
+            parents: [commit1Oid],
+            author: { ...author, timestamp: 1_700_000_100 },
+            committer: { ...author, timestamp: 1_700_000_100 },
+            message: "Push over DO receive-pack\n",
+          }),
+        ),
+      );
+      const pushPack = await Effect.runPromise(buildPack([newBlob, newTree, newCommit]));
+      const receiveReq = concatBytes([
+        encodePktLine(`${ZERO_OID} ${newCommit.oid} refs/heads/pushed\0report-status\n`),
+        FLUSH_PKT,
+        pushPack,
+      ]);
+      const receiveRes = await run(
+        Effect.flatMap(GitBackend, (g) => g.receivePack(repoId, receiveReq)),
+      );
+      expect(receiveRes.contentType).toBe("application/x-git-receive-pack-result");
+      const receiveText = decoder.decode(receiveRes.body);
+      expect(receiveText).toContain("unpack ok");
+      expect(receiveText).toContain("ok refs/heads/pushed");
+
+      // Verify the pushed branch & file are readable from DO SQLite + R2
+      const pushedRefOid = await run(
+        Effect.flatMap(GitBackend, (g) => g.resolveRef(repoId, "refs/heads/pushed")),
+      );
+      expect(pushedRefOid).toBe(newCommit.oid);
+
+      const pushedBlobBytes = await run(
+        Effect.flatMap(GitBackend, (g) => g.readBlob(repoId, "refs/heads/pushed", "pushed.txt")),
+      );
+      expect(decoder.decode(pushedBlobBytes)).toBe("pushed via receive-pack\n");
+
+      // 6. Direct DO error handling (404 on unknown route, 500 on unknown RPC method)
+      const stub = ns.get(ns.idFromName(repoId));
+      const notFoundRes = await stub.fetch("https://repo-do/unknown-op", {
+        headers: { "x-repo-id": repoId },
+      });
+      expect(notFoundRes.status).toBe(404);
+
+      const badRpcRes = await stub.fetch("https://repo-do/rpc", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-repo-id": repoId },
+        body: JSON.stringify({ method: "doesNotExist", args: [] }),
+      });
+      expect(badRpcRes.status).toBe(500);
+    } finally {
+      closeAll();
+    }
+  });
+});

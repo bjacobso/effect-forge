@@ -3,9 +3,11 @@ import { Effect, Layer } from "effect";
 import { ForgeConflictError, ForgeNotFoundError, ForgeUnauthorizedError } from "./Errors.js";
 import type {
   AccessTokenRecord,
+  BranchProtectionRule,
   Comment,
   Issue,
   PullRequest,
+  PullRequestReview,
   Repository,
   User,
   Webhook,
@@ -13,6 +15,8 @@ import type {
 import {
   AuthService,
   BlobStore,
+  CollaborationStore,
+  type CollaborationStoreShape,
   MetadataStore,
   type StoredBlob,
   WebhookDispatcher,
@@ -328,6 +332,66 @@ export const NoopWebhookDispatcherLive: Layer.Layer<WebhookDispatcher> = Layer.s
   {
     dispatch: () => Effect.void,
   },
+);
+
+export const makeInMemoryCollaborationStore = (): CollaborationStoreShape => {
+  const reviews: Array<PullRequestReview> = [];
+  const rulesByRepo = new Map<string, Map<string, BranchProtectionRule>>();
+
+  return {
+    addPullRequestReview: (input) =>
+      Effect.sync(() => {
+        const review: PullRequestReview = {
+          id: newId(),
+          repoId: input.repoId,
+          pullNumber: input.pullNumber,
+          authorUsername: input.authorUsername,
+          state: input.state,
+          body: input.body ?? "",
+          createdAt: nowIso(),
+        };
+        reviews.push(review);
+        return review;
+      }),
+
+    listPullRequestReviews: (repoId, pullNumber) =>
+      Effect.sync(() => reviews.filter((r) => r.repoId === repoId && r.pullNumber === pullNumber)),
+
+    upsertBranchProtection: (input) =>
+      Effect.sync(() => {
+        let map = rulesByRepo.get(input.repoId);
+        if (!map) {
+          map = new Map();
+          rulesByRepo.set(input.repoId, map);
+        }
+        const existing = map.get(input.branchPattern);
+        const now = nowIso();
+        const rule: BranchProtectionRule = {
+          id: existing?.id ?? newId(),
+          repoId: input.repoId,
+          branchPattern: input.branchPattern,
+          requireApprovals: input.requireApprovals ?? existing?.requireApprovals ?? 0,
+          allowForcePush: input.allowForcePush ?? existing?.allowForcePush ?? false,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        map.set(input.branchPattern, rule);
+        return rule;
+      }),
+
+    listBranchProtections: (repoId) =>
+      Effect.sync(() => Array.from(rulesByRepo.get(repoId)?.values() ?? [])),
+
+    deleteBranchProtection: (repoId, branchPattern) =>
+      Effect.sync(() => {
+        rulesByRepo.get(repoId)?.delete(branchPattern);
+      }),
+  };
+};
+
+export const InMemoryCollaborationStoreLive: Layer.Layer<CollaborationStore> = Layer.sync(
+  CollaborationStore,
+  makeInMemoryCollaborationStore,
 );
 
 export const TokenAuthServiceLive: Layer.Layer<AuthService, never, MetadataStore> = Layer.effect(

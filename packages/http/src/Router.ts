@@ -1,7 +1,27 @@
-import { type ForgeError, ForgeService } from "@effect-forge/core";
-import type { GitSmartService } from "@effect-forge/git";
-import { Effect, Layer } from "effect";
+import {
+  type ArchiveFormat,
+  type ForgeError,
+  ForgeService,
+  LfsService,
+  type MergeStrategy,
+  type PullRequestReviewState,
+} from "@effect-forge/core";
+import {
+  diffCommit,
+  diffTrees,
+  GitBackend,
+  type GitSmartService,
+  parseGitProtocolHeader,
+} from "@effect-forge/git";
+import { Effect, Layer, Option } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  authenticateRequest,
+  enforceRepoReadAuth,
+  enforceRepoWriteAuth,
+  enforceWriteAuth,
+  resolveAuthContext,
+} from "./AuthMiddleware.js";
 
 const errorToResponse = (err: ForgeError): HttpServerResponse.HttpServerResponse => {
   switch (err._tag) {
@@ -21,7 +41,10 @@ const errorToResponse = (err: ForgeError): HttpServerResponse.HttpServerResponse
     case "ForgeUnauthorizedError":
       return HttpServerResponse.jsonUnsafe(
         { error: err._tag, message: err.message },
-        { status: 401 },
+        {
+          status: 401,
+          headers: { "www-authenticate": 'Basic realm="effect-forge"' },
+        },
       );
     case "ForgeForbiddenError":
       return HttpServerResponse.jsonUnsafe(
@@ -68,13 +91,26 @@ const queryParam = (req: HttpServerRequest.HttpServerRequest, key: string): stri
   return url.searchParams.get(key) ?? undefined;
 };
 
+const requestOrigin = (req: HttpServerRequest.HttpServerRequest): string => {
+  const host = req.headers["host"] ?? "localhost";
+  const proto = req.headers["x-forwarded-proto"] ?? "http";
+  try {
+    return new URL(req.url, `${proto}://${host}`).origin;
+  } catch {
+    return `${proto}://${host}`;
+  }
+};
+
 /**
- * Registers all Forgejo-compatible REST API routes and Git Smart HTTP routes
- * onto an Effect `HttpRouter`.
+ * Registers all Forgejo-compatible REST API routes, Git Smart HTTP (v1 & v2) routes,
+ * and Git LFS Batch API routes onto an Effect `HttpRouter`.
  */
 export const ForgeRoutesLive = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const forge = yield* ForgeService;
+    const authCtx = yield* resolveAuthContext;
+    const maybeGit = yield* Effect.serviceOption(GitBackend);
+    const maybeLfs = yield* Effect.serviceOption(LfsService);
 
     // Health & Version
     yield* router.add(
@@ -93,11 +129,12 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
     yield* router.add("POST", "/api/v1/users", (req) =>
       handleForge(
         Effect.gen(function* () {
+          yield* enforceWriteAuth(req, authCtx);
           const body = yield* readJsonBody<{
             username: string;
             email: string;
-            displayName?: string;
-            isAdmin?: boolean;
+            displayName?: string | undefined;
+            isAdmin?: boolean | undefined;
           }>(req);
           const user = yield* forge.createUser({
             username: body.username,
@@ -120,6 +157,32 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       ),
     );
 
+    yield* router.add("POST", "/api/v1/users/:username/tokens", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          if (Option.isNone(authCtx.auth)) {
+            return HttpServerResponse.jsonUnsafe(
+              { error: "AuthNotConfigured", message: "AuthService is not configured" },
+              { status: 501 },
+            );
+          }
+          yield* authenticateRequest(req, false, authCtx);
+          const params = yield* HttpRouter.params;
+          const user = yield* forge.getUser(params.username ?? "");
+          const body = yield* readJsonBody<{
+            name?: string | undefined;
+            scopes?: ReadonlyArray<string> | undefined;
+          }>(req);
+          const minted = yield* authCtx.auth.value.createToken(
+            user.id,
+            body.name ?? "api-token",
+            body.scopes,
+          );
+          return HttpServerResponse.jsonUnsafe(minted, { status: 201 });
+        }),
+      ),
+    );
+
     yield* router.add("GET", "/api/v1/users/:owner/repos", () =>
       handleForge(
         Effect.gen(function* () {
@@ -134,13 +197,14 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
     yield* router.add("POST", "/api/v1/repos", (req) =>
       handleForge(
         Effect.gen(function* () {
+          yield* enforceWriteAuth(req, authCtx);
           const body = yield* readJsonBody<{
             owner: string;
             name: string;
-            description?: string;
-            defaultBranch?: string;
-            isPrivate?: boolean;
-            autoInit?: boolean;
+            description?: string | undefined;
+            defaultBranch?: string | undefined;
+            isPrivate?: boolean | undefined;
+            autoInit?: boolean | undefined;
           }>(req);
           const repo = yield* forge.createRepo(body);
           return HttpServerResponse.jsonUnsafe(repo, { status: 201 });
@@ -148,22 +212,49 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       ),
     );
 
-    yield* router.add("GET", "/api/v1/repos/:owner/:repo", () =>
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo", (req) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
           const repo = yield* forge.getRepo(params.owner ?? "", params.repo ?? "");
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           return HttpServerResponse.jsonUnsafe(repo);
         }),
       ),
     );
 
-    yield* router.add("GET", "/api/v1/repos/:owner/:repo/branches", () =>
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/branches", (req) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
-          const branches = yield* forge.listBranches(params.owner ?? "", params.repo ?? "");
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const branches = yield* forge.listBranches(owner, repoName);
           return HttpServerResponse.jsonUnsafe(branches);
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/commits/:oid/diff", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          if (Option.isNone(maybeGit)) {
+            return HttpServerResponse.jsonUnsafe(
+              { error: "GitBackendNotConfigured", message: "GitBackend is required for diffs" },
+              { status: 501 },
+            );
+          }
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const diffs = yield* diffCommit(repo.id, params.oid ?? "HEAD").pipe(
+            Effect.provideService(GitBackend, maybeGit.value),
+          );
+          return HttpServerResponse.jsonUnsafe(diffs);
         }),
       ),
     );
@@ -172,11 +263,15 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const limitRaw = queryParam(req, "limit");
           const limit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
           const commits = yield* forge.listCommits(
-            params.owner ?? "",
-            params.repo ?? "",
+            owner,
+            repoName,
             params.ref ?? "HEAD",
             Number.isNaN(limit) ? 50 : limit,
           );
@@ -189,13 +284,12 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const subpath = queryParam(req, "path");
-          const entries = yield* forge.listTree(
-            params.owner ?? "",
-            params.repo ?? "",
-            params.ref ?? "HEAD",
-            subpath,
-          );
+          const entries = yield* forge.listTree(owner, repoName, params.ref ?? "HEAD", subpath);
           return HttpServerResponse.jsonUnsafe(entries);
         }),
       ),
@@ -205,16 +299,93 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const filePath = queryParam(req, "path") ?? "";
-          const data = yield* forge.readFile(
-            params.owner ?? "",
-            params.repo ?? "",
-            params.ref ?? "HEAD",
-            filePath,
-          );
+          const data = yield* forge.readFile(owner, repoName, params.ref ?? "HEAD", filePath);
           return HttpServerResponse.uint8Array(data, {
             contentType: "application/octet-stream",
           });
+        }),
+      ),
+    );
+
+    // Source Archive Download
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/archive/:ref", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+
+          const rawRef = params.ref ?? "HEAD";
+          const formatParam = queryParam(req, "format");
+          let ref = rawRef;
+          let format: ArchiveFormat = "tar.gz";
+
+          if (rawRef.endsWith(".tar.gz")) {
+            ref = rawRef.slice(0, -".tar.gz".length);
+            format = "tar.gz";
+          } else if (rawRef.endsWith(".zip")) {
+            ref = rawRef.slice(0, -".zip".length);
+            format = "zip";
+          } else if (formatParam === "tar.gz" || formatParam === "zip") {
+            format = formatParam;
+          } else if (formatParam !== undefined) {
+            return HttpServerResponse.jsonUnsafe(
+              {
+                error: "ForgeValidationError",
+                message: `Unsupported archive format "${formatParam}"`,
+              },
+              { status: 400 },
+            );
+          }
+
+          const archive = yield* forge.exportArchive(owner, repoName, ref, format);
+          return HttpServerResponse.uint8Array(archive.data, {
+            contentType: archive.contentType,
+            headers: {
+              "content-disposition": `attachment; filename="${archive.filename}"`,
+            },
+          });
+        }),
+      ),
+    );
+
+    // Branch Protections
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/branch_protections", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const rules = yield* forge.listBranchProtections(owner, repoName);
+          return HttpServerResponse.jsonUnsafe(rules);
+        }),
+      ),
+    );
+
+    yield* router.add("PUT", "/api/v1/repos/:owner/:repo/branch_protections", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            branchPattern: string;
+            requireApprovals?: number | undefined;
+            allowForcePush?: boolean | undefined;
+          }>(req);
+          const rule = yield* forge.setBranchProtection(owner, repoName, body);
+          return HttpServerResponse.jsonUnsafe(rule);
         }),
       ),
     );
@@ -224,8 +395,12 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const state = queryParam(req, "state") as "open" | "closed" | undefined;
-          const issues = yield* forge.listIssues(params.owner ?? "", params.repo ?? "", state);
+          const issues = yield* forge.listIssues(owner, repoName, state);
           return HttpServerResponse.jsonUnsafe(issues);
         }),
       ),
@@ -235,25 +410,33 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
           const body = yield* readJsonBody<{
             title: string;
-            body?: string;
+            body?: string | undefined;
             authorUsername: string;
-            labels?: ReadonlyArray<string>;
+            labels?: ReadonlyArray<string> | undefined;
           }>(req);
-          const issue = yield* forge.createIssue(params.owner ?? "", params.repo ?? "", body);
+          const issue = yield* forge.createIssue(owner, repoName, body);
           return HttpServerResponse.jsonUnsafe(issue, { status: 201 });
         }),
       ),
     );
 
-    yield* router.add("GET", "/api/v1/repos/:owner/:repo/issues/:number", () =>
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/issues/:number", (req) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const issue = yield* forge.getIssue(
-            params.owner ?? "",
-            params.repo ?? "",
+            owner,
+            repoName,
             Number.parseInt(params.number ?? "0", 10),
           );
           return HttpServerResponse.jsonUnsafe(issue);
@@ -265,15 +448,19 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
           const body = yield* readJsonBody<{
-            title?: string;
-            body?: string;
-            state?: "open" | "closed";
-            labels?: ReadonlyArray<string>;
+            title?: string | undefined;
+            body?: string | undefined;
+            state?: "open" | "closed" | undefined;
+            labels?: ReadonlyArray<string> | undefined;
           }>(req);
           const issue = yield* forge.updateIssue(
-            params.owner ?? "",
-            params.repo ?? "",
+            owner,
+            repoName,
             Number.parseInt(params.number ?? "0", 10),
             body,
           );
@@ -282,13 +469,17 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       ),
     );
 
-    yield* router.add("GET", "/api/v1/repos/:owner/:repo/issues/:number/comments", () =>
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/issues/:number/comments", (req) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const comments = yield* forge.listComments(
-            params.owner ?? "",
-            params.repo ?? "",
+            owner,
+            repoName,
             "issue",
             Number.parseInt(params.number ?? "0", 10),
           );
@@ -301,10 +492,14 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
           const body = yield* readJsonBody<{ authorUsername: string; body: string }>(req);
           const comment = yield* forge.addComment(
-            params.owner ?? "",
-            params.repo ?? "",
+            owner,
+            repoName,
             "issue",
             Number.parseInt(params.number ?? "0", 10),
             body.authorUsername,
@@ -320,8 +515,12 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const state = queryParam(req, "state") as "open" | "closed" | "merged" | undefined;
-          const pulls = yield* forge.listPullRequests(params.owner ?? "", params.repo ?? "", state);
+          const pulls = yield* forge.listPullRequests(owner, repoName, state);
           return HttpServerResponse.jsonUnsafe(pulls);
         }),
       ),
@@ -331,15 +530,106 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
           const body = yield* readJsonBody<{
             title: string;
-            body?: string;
+            body?: string | undefined;
             authorUsername: string;
             headRef: string;
-            baseRef?: string;
+            baseRef?: string | undefined;
           }>(req);
-          const pr = yield* forge.createPullRequest(params.owner ?? "", params.repo ?? "", body);
+          const pr = yield* forge.createPullRequest(owner, repoName, body);
           return HttpServerResponse.jsonUnsafe(pr, { status: 201 });
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/pulls/:number", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const pr = yield* forge.getPullRequest(
+            owner,
+            repoName,
+            Number.parseInt(params.number ?? "0", 10),
+          );
+          return HttpServerResponse.jsonUnsafe(pr);
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/pulls/:number/diff", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          if (Option.isNone(maybeGit)) {
+            return HttpServerResponse.jsonUnsafe(
+              { error: "GitBackendNotConfigured", message: "GitBackend is required for diffs" },
+              { status: 501 },
+            );
+          }
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const pr = yield* forge.getPullRequest(
+            owner,
+            repoName,
+            Number.parseInt(params.number ?? "0", 10),
+          );
+          const diffs = yield* diffTrees(repo.id, pr.baseRef, pr.headRef).pipe(
+            Effect.provideService(GitBackend, maybeGit.value),
+          );
+          return HttpServerResponse.jsonUnsafe(diffs);
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/pulls/:number/reviews", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const reviews = yield* forge.listPullRequestReviews(
+            owner,
+            repoName,
+            Number.parseInt(params.number ?? "0", 10),
+          );
+          return HttpServerResponse.jsonUnsafe(reviews);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/pulls/:number/reviews", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            authorUsername: string;
+            state: PullRequestReviewState;
+            body?: string | undefined;
+          }>(req);
+          const review = yield* forge.addPullRequestReview(
+            owner,
+            repoName,
+            Number.parseInt(params.number ?? "0", 10),
+            body,
+          );
+          return HttpServerResponse.jsonUnsafe(review, { status: 201 });
         }),
       ),
     );
@@ -348,10 +638,18 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
-          const body = yield* readJsonBody<{ name?: string; email?: string }>(req);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            name?: string | undefined;
+            email?: string | undefined;
+            strategy?: MergeStrategy | undefined;
+          }>(req);
           const result = yield* forge.mergePullRequest(
-            params.owner ?? "",
-            params.repo ?? "",
+            owner,
+            repoName,
             Number.parseInt(params.number ?? "0", 10),
             {
               name: body.name ?? "effect-forge",
@@ -359,26 +657,114 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
               timestamp: Math.floor(Date.now() / 1000),
               timezone: "+0000",
             },
+            body.strategy ? { strategy: body.strategy } : undefined,
           );
           return HttpServerResponse.jsonUnsafe(result);
         }),
       ),
     );
 
-    // Git Smart HTTP Protocol
+    // Git LFS Batch API
+    yield* router.add("POST", "/:owner/:repo/info/lfs/objects/batch", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          if (Option.isNone(maybeLfs)) {
+            return HttpServerResponse.jsonUnsafe(
+              { error: "LfsNotConfigured", message: "LfsService is not configured" },
+              { status: 501 },
+            );
+          }
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          const body = yield* readJsonBody<{
+            operation: "download" | "upload";
+            objects?: ReadonlyArray<{ oid: string; size: number }> | undefined;
+          }>(req);
+          if (body.operation === "upload") {
+            yield* enforceRepoWriteAuth(req, repo, authCtx);
+          } else {
+            yield* enforceRepoReadAuth(req, repo, authCtx);
+          }
+          const baseUrl = `${requestOrigin(req)}/${owner}/${repoName}/info/lfs/objects`;
+          const batchRes = yield* maybeLfs.value.batch({
+            repoId: repo.id,
+            operation: body.operation,
+            objects: body.objects ?? [],
+            baseUrl,
+          });
+          return HttpServerResponse.jsonUnsafe(batchRes, {
+            contentType: "application/vnd.git-lfs+json",
+          });
+        }),
+      ),
+    );
+
+    yield* router.add("PUT", "/:owner/:repo/info/lfs/objects/:oid", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          if (Option.isNone(maybeLfs)) {
+            return HttpServerResponse.jsonUnsafe(
+              { error: "LfsNotConfigured", message: "LfsService is not configured" },
+              { status: 501 },
+            );
+          }
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const bytes = yield* readBytesBody(req);
+          yield* maybeLfs.value.putObject(repo.id, params.oid ?? "", bytes);
+          return HttpServerResponse.empty({ status: 200 });
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/:owner/:repo/info/lfs/objects/:oid", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          if (Option.isNone(maybeLfs)) {
+            return HttpServerResponse.jsonUnsafe(
+              { error: "LfsNotConfigured", message: "LfsService is not configured" },
+              { status: 501 },
+            );
+          }
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const bytes = yield* maybeLfs.value.getObject(repo.id, params.oid ?? "");
+          return HttpServerResponse.uint8Array(bytes, {
+            contentType: "application/octet-stream",
+          });
+        }),
+      ),
+    );
+
+    // Git Smart HTTP Protocol (v1 & v2)
     yield* router.add("GET", "/:owner/:repo/info/refs", (req) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
           const service = queryParam(req, "service");
           if (service !== "git-upload-pack" && service !== "git-receive-pack") {
             return HttpServerResponse.text("Unsupported or missing git service", { status: 400 });
           }
-          const res = yield* forge.gitInfoRefs(
-            params.owner ?? "",
-            params.repo ?? "",
-            service as GitSmartService,
-          );
+          const repo = yield* forge.getRepo(owner, repoName);
+          if (service === "git-receive-pack") {
+            yield* enforceRepoWriteAuth(req, repo, authCtx);
+          } else {
+            yield* enforceRepoReadAuth(req, repo, authCtx);
+          }
+          const protocolVersion = parseGitProtocolHeader(req.headers["git-protocol"]);
+          const res = yield* forge.gitInfoRefs(owner, repoName, service as GitSmartService, {
+            protocolVersion,
+          });
           return HttpServerResponse.uint8Array(res.body, {
             contentType: res.contentType,
             headers: { "cache-control": "no-cache" },
@@ -391,8 +777,13 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
           const body = yield* readBytesBody(req);
-          const res = yield* forge.gitUploadPack(params.owner ?? "", params.repo ?? "", body);
+          const protocolVersion = parseGitProtocolHeader(req.headers["git-protocol"]);
+          const res = yield* forge.gitUploadPack(owner, repoName, body, { protocolVersion });
           return HttpServerResponse.uint8Array(res.body, {
             contentType: res.contentType,
             headers: { "cache-control": "no-cache" },
@@ -405,8 +796,12 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
           const body = yield* readBytesBody(req);
-          const res = yield* forge.gitReceivePack(params.owner ?? "", params.repo ?? "", body);
+          const res = yield* forge.gitReceivePack(owner, repoName, body);
           return HttpServerResponse.uint8Array(res.body, {
             contentType: res.contentType,
             headers: { "cache-control": "no-cache" },
@@ -417,5 +812,10 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
   }),
 );
 
-export const makeForgeWebHandler = <E>(forgeLayer: Layer.Layer<ForgeService, E>) =>
-  HttpRouter.toWebHandler(ForgeRoutesLive.pipe(Layer.provide(forgeLayer)));
+export const makeForgeWebHandler = <E>(
+  forgeLayer: Layer.Layer<ForgeService, E>,
+  extraRoutes?: Layer.Layer<never, E, HttpRouter.HttpRouter | ForgeService>,
+) => {
+  const routes = extraRoutes ? Layer.merge(ForgeRoutesLive, extraRoutes) : ForgeRoutesLive;
+  return HttpRouter.toWebHandler(routes.pipe(Layer.provide(forgeLayer)));
+};

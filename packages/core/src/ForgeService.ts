@@ -1,26 +1,49 @@
 import {
+  bytesToHex,
+  encodeCommit,
+  encodeTree,
   GitBackend,
+  type GitBackendShape,
   type GitCommit,
+  type GitError,
   type GitIdentity,
+  type GitProtocolOptions,
   type GitRef,
   type GitSmartService,
   type GitTreeEntry,
   type MergeResult,
   type Oid,
+  parseCommit,
+  parseTree,
   type SmartHttpResponse,
 } from "@effect-forge/git";
-import { Context, Effect, Layer } from "effect";
-import { type ForgeError, ForgeValidationError } from "./Errors.js";
+import { Context, Effect, Layer, Option } from "effect";
+import {
+  type ArchiveFileEntry,
+  type ArchiveFormat,
+  createTarGzArchive,
+  createZipArchive,
+} from "./Archive.js";
+import { type ForgeError, ForgeForbiddenError, ForgeValidationError } from "./Errors.js";
+import { makeInMemoryCollaborationStore } from "./InMemory.js";
 import type {
+  AccessTokenRecord,
+  BranchProtectionRule,
   Comment,
   Issue,
   IssueState,
+  MergeStrategy,
   PullRequest,
+  PullRequestReview,
+  PullRequestReviewState,
   PullRequestState,
   Repository,
   User,
+  Webhook,
 } from "./Schema.js";
 import {
+  AuthService,
+  CollaborationStore,
   type CreateUserInput,
   MetadataStore,
   type UpdateIssueInput,
@@ -36,10 +59,25 @@ export interface CreateForgeRepoInput {
   readonly autoInit?: boolean | undefined;
 }
 
+export interface MergePullRequestOptions {
+  readonly strategy?: MergeStrategy | undefined;
+}
+
+export interface ExportArchiveResult {
+  readonly data: Uint8Array;
+  readonly contentType: string;
+  readonly filename: string;
+}
+
 export interface ForgeServiceShape {
   readonly createUser: (input: CreateUserInput) => Effect.Effect<User, ForgeError>;
   readonly getUser: (username: string) => Effect.Effect<User, ForgeError>;
   readonly listUsers: () => Effect.Effect<ReadonlyArray<User>, ForgeError>;
+  readonly createAccessToken: (
+    username: string,
+    name: string,
+    scopes?: ReadonlyArray<string>,
+  ) => Effect.Effect<{ readonly token: string; readonly record: AccessTokenRecord }, ForgeError>;
 
   readonly createRepo: (input: CreateForgeRepoInput) => Effect.Effect<Repository, ForgeError>;
   readonly getRepo: (owner: string, name: string) => Effect.Effect<Repository, ForgeError>;
@@ -79,6 +117,12 @@ export interface ForgeServiceShape {
       readonly message: string;
     },
   ) => Effect.Effect<Oid, ForgeError>;
+  readonly exportArchive: (
+    owner: string,
+    name: string,
+    ref: string,
+    format: ArchiveFormat,
+  ) => Effect.Effect<ExportArchiveResult, ForgeError>;
 
   readonly createIssue: (
     owner: string,
@@ -142,25 +186,73 @@ export interface ForgeServiceShape {
     name: string,
     number: number,
   ) => Effect.Effect<PullRequest, ForgeError>;
+  readonly addPullRequestReview: (
+    owner: string,
+    name: string,
+    number: number,
+    input: {
+      readonly authorUsername: string;
+      readonly state: PullRequestReviewState;
+      readonly body?: string | undefined;
+    },
+  ) => Effect.Effect<PullRequestReview, ForgeError>;
+  readonly listPullRequestReviews: (
+    owner: string,
+    name: string,
+    number: number,
+  ) => Effect.Effect<ReadonlyArray<PullRequestReview>, ForgeError>;
   readonly mergePullRequest: (
     owner: string,
     name: string,
     number: number,
     author: GitIdentity,
+    options?: MergePullRequestOptions,
   ) => Effect.Effect<
     { readonly pullRequest: PullRequest; readonly merge: MergeResult },
     ForgeError
   >;
 
+  readonly setBranchProtection: (
+    owner: string,
+    name: string,
+    input: {
+      readonly branchPattern: string;
+      readonly requireApprovals?: number | undefined;
+      readonly allowForcePush?: boolean | undefined;
+    },
+  ) => Effect.Effect<BranchProtectionRule, ForgeError>;
+  readonly listBranchProtections: (
+    owner: string,
+    name: string,
+  ) => Effect.Effect<ReadonlyArray<BranchProtectionRule>, ForgeError>;
+  readonly deleteBranchProtection: (
+    owner: string,
+    name: string,
+    branchPattern: string,
+  ) => Effect.Effect<void, ForgeError>;
+
+  readonly createWebhook: (
+    owner: string,
+    name: string,
+    url: string,
+    events: ReadonlyArray<string>,
+  ) => Effect.Effect<Webhook, ForgeError>;
+  readonly listWebhooks: (
+    owner: string,
+    name: string,
+  ) => Effect.Effect<ReadonlyArray<Webhook>, ForgeError>;
+
   readonly gitInfoRefs: (
     owner: string,
     name: string,
     service: GitSmartService,
+    options?: GitProtocolOptions,
   ) => Effect.Effect<SmartHttpResponse, ForgeError>;
   readonly gitUploadPack: (
     owner: string,
     name: string,
     requestBody: Uint8Array,
+    options?: GitProtocolOptions,
   ) => Effect.Effect<SmartHttpResponse, ForgeError>;
   readonly gitReceivePack: (
     owner: string,
@@ -178,6 +270,134 @@ const stripGitSuffix = (name: string): string => (name.endsWith(".git") ? name.s
 const normalizeBranchRef = (branch: string): string =>
   branch.startsWith("refs/") ? branch : `refs/heads/${branch}`;
 
+const stripBranchPrefix = (ref: string): string =>
+  ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+
+const matchesBranchPattern = (pattern: string, branchName: string): boolean => {
+  if (pattern === "*" || pattern === branchName) return true;
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`).test(branchName);
+};
+
+const sha256Hex = (input: string): Effect.Effect<string> =>
+  Effect.promise(async () => {
+    const encoded = new TextEncoder().encode(input);
+    const bytes = new Uint8Array(encoded.byteLength);
+    bytes.set(encoded);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    return bytesToHex(new Uint8Array(digest));
+  });
+
+interface TreeNode {
+  readonly files: Map<string, { readonly mode: string; readonly oid: Oid }>;
+  readonly dirs: Map<string, TreeNode>;
+}
+
+const emptyTreeNode = (): TreeNode => ({ files: new Map(), dirs: new Map() });
+
+const flattenTreeOid = (
+  git: GitBackendShape,
+  repoId: string,
+  treeOid: Oid,
+  prefix = "",
+): Effect.Effect<Map<string, { readonly mode: string; readonly oid: Oid }>, GitError> =>
+  Effect.gen(function* () {
+    const result = new Map<string, { readonly mode: string; readonly oid: Oid }>();
+    const treeObj = yield* git.getObject(repoId, treeOid);
+    const entries = yield* parseTree(treeObj.content);
+    for (const entry of entries) {
+      const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === "tree") {
+        const sub = yield* flattenTreeOid(git, repoId, entry.oid, fullPath);
+        for (const [k, v] of sub) result.set(k, v);
+      } else {
+        result.set(fullPath, { mode: entry.mode, oid: entry.oid });
+      }
+    }
+    return result;
+  });
+
+const writeTreeFromFlatMap = (
+  git: GitBackendShape,
+  repoId: string,
+  files: ReadonlyMap<string, { readonly mode: string; readonly oid: Oid }>,
+): Effect.Effect<Oid, GitError> => {
+  const root = emptyTreeNode();
+  for (const [filePath, entry] of files) {
+    const parts = filePath.split("/").filter((s) => s.length > 0);
+    if (parts.length === 0) continue;
+    let node = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i]!;
+      let child = node.dirs.get(seg);
+      if (!child) {
+        child = emptyTreeNode();
+        node.dirs.set(seg, child);
+      }
+      node = child;
+    }
+    node.files.set(parts[parts.length - 1]!, entry);
+  }
+
+  const writeNode = (node: TreeNode): Effect.Effect<Oid, GitError> =>
+    Effect.gen(function* () {
+      const entries: Array<Pick<GitTreeEntry, "mode" | "name" | "oid">> = [];
+      for (const [name, file] of node.files) {
+        entries.push({ mode: file.mode, name, oid: file.oid });
+      }
+      for (const [name, child] of node.dirs) {
+        const childOid = yield* writeNode(child);
+        entries.push({ mode: "040000", name, oid: childOid });
+      }
+      return yield* git.putObject(repoId, "tree", encodeTree(entries));
+    });
+
+  return writeNode(root);
+};
+
+const overlayTreeOids = (
+  git: GitBackendShape,
+  repoId: string,
+  baseTreeOid: Oid,
+  overlayTreeOid: Oid,
+): Effect.Effect<Oid, GitError> =>
+  Effect.gen(function* () {
+    const merged = yield* flattenTreeOid(git, repoId, baseTreeOid);
+    const headFiles = yield* flattenTreeOid(git, repoId, overlayTreeOid);
+    for (const [path, entry] of headFiles) {
+      merged.set(path, entry);
+    }
+    return yield* writeTreeFromFlatMap(git, repoId, merged);
+  });
+
+const collectArchiveEntries = (
+  git: GitBackendShape,
+  repoId: string,
+  ref: string,
+  archivePrefix: string,
+  subpath = "",
+): Effect.Effect<Array<ArchiveFileEntry>, GitError> =>
+  Effect.gen(function* () {
+    const entries = yield* git.listTree(repoId, ref, subpath || undefined);
+    const files: Array<ArchiveFileEntry> = [];
+    for (const entry of entries) {
+      const relPath = subpath ? `${subpath}/${entry.name}` : entry.name;
+      if (entry.kind === "tree") {
+        const nested = yield* collectArchiveEntries(git, repoId, ref, archivePrefix, relPath);
+        files.push(...nested);
+      } else if (entry.kind === "blob" || entry.kind === "symlink") {
+        const content = yield* git.readBlob(repoId, ref, relPath);
+        const mode = Number.parseInt(entry.mode, 8);
+        files.push({
+          path: `${archivePrefix}/${relPath}`,
+          content,
+          mode: Number.isNaN(mode) ? 0o644 : mode & 0o777,
+        });
+      }
+    }
+    return files;
+  });
+
 export const ForgeServiceLive: Layer.Layer<
   ForgeService,
   never,
@@ -188,14 +408,148 @@ export const ForgeServiceLive: Layer.Layer<
     const metadata = yield* MetadataStore;
     const git = yield* GitBackend;
     const webhooks = yield* WebhookDispatcher;
+    const collabOpt = yield* Effect.serviceOption(CollaborationStore);
+    const collab = Option.isSome(collabOpt) ? collabOpt.value : makeInMemoryCollaborationStore();
+    const authOpt = yield* Effect.serviceOption(AuthService);
 
     const resolveRepo = (owner: string, rawName: string) =>
       metadata.getRepo(owner, stripGitSuffix(rawName));
+
+    const enforceBranchProtection = (repoId: string, baseRef: string, pullNumber: number) =>
+      Effect.gen(function* () {
+        const branchName = stripBranchPrefix(baseRef);
+        const rules = yield* collab.listBranchProtections(repoId);
+        const matching = rules.filter((r) => matchesBranchPattern(r.branchPattern, branchName));
+        if (matching.length === 0) return;
+
+        const requiredApprovals = matching.reduce((max, r) => Math.max(max, r.requireApprovals), 0);
+        const reviews = yield* collab.listPullRequestReviews(repoId, pullNumber);
+
+        // Keep the latest review state per reviewer
+        const latestByReviewer = new Map<string, PullRequestReviewState>();
+        for (const review of reviews) {
+          latestByReviewer.set(review.authorUsername.toLowerCase(), review.state);
+        }
+
+        let approvals = 0;
+        for (const state of latestByReviewer.values()) {
+          if (state === "changes_requested") {
+            return yield* new ForgeForbiddenError({
+              message: `Branch "${branchName}" is protected: pull request #${pullNumber} has requested changes`,
+            });
+          }
+          if (state === "approved") {
+            approvals += 1;
+          }
+        }
+
+        if (approvals < requiredApprovals) {
+          return yield* new ForgeForbiddenError({
+            message: `Branch "${branchName}" requires at least ${requiredApprovals} approval(s), found ${approvals}`,
+          });
+        }
+      });
+
+    const executeMerge = (
+      repoId: string,
+      pr: PullRequest,
+      author: GitIdentity,
+      strategy: MergeStrategy,
+    ): Effect.Effect<MergeResult, GitError> =>
+      Effect.gen(function* () {
+        if (strategy === "merge") {
+          return yield* git.mergeRefs(repoId, {
+            baseRef: pr.baseRef,
+            headRef: pr.headRef,
+            author,
+            message: `Merge pull request #${pr.number}: ${pr.title}\n`,
+          });
+        }
+
+        const baseOid = yield* git.resolveRef(repoId, pr.baseRef);
+        const headOid = yield* git.resolveRef(repoId, pr.headRef);
+        const baseObj = yield* git.getObject(repoId, baseOid);
+        const baseCommit = yield* parseCommit(baseOid, baseObj.content);
+        const headObj = yield* git.getObject(repoId, headOid);
+        const headCommit = yield* parseCommit(headOid, headObj.content);
+
+        if (strategy === "squash") {
+          const mergedTree = yield* overlayTreeOids(git, repoId, baseCommit.tree, headCommit.tree);
+          const squashBytes = encodeCommit({
+            tree: mergedTree,
+            parents: [baseOid],
+            author,
+            committer: author,
+            message: `${pr.title} (#${pr.number})\n`,
+          });
+          const squashOid = yield* git.putObject(repoId, "commit", squashBytes);
+          yield* git.updateRef(repoId, pr.baseRef, baseOid, squashOid);
+          return { commitOid: squashOid, fastForward: false };
+        }
+
+        // strategy === "rebase"
+        const baseHistory = yield* git.logCommits(repoId, baseOid, 1000);
+        const baseAncestors = new Set<Oid>(baseHistory.map((c) => c.oid));
+
+        const commitsToReplay: Array<GitCommit> = [];
+        let cursor: Oid | undefined = headOid;
+        while (cursor && !baseAncestors.has(cursor)) {
+          const obj = yield* git.getObject(repoId, cursor);
+          const commit: GitCommit = yield* parseCommit(cursor, obj.content);
+          commitsToReplay.push(commit);
+          cursor = commit.parents[0];
+        }
+        commitsToReplay.reverse();
+
+        if (commitsToReplay.length === 0) {
+          return { commitOid: baseOid, fastForward: true };
+        }
+
+        let currentParent = baseOid;
+        let currentTree = baseCommit.tree;
+        for (const commit of commitsToReplay) {
+          const replayedTree = yield* overlayTreeOids(git, repoId, currentTree, commit.tree);
+          const replayedBytes = encodeCommit({
+            tree: replayedTree,
+            parents: [currentParent],
+            author: commit.author,
+            committer: author,
+            message: commit.message,
+          });
+          currentParent = yield* git.putObject(repoId, "commit", replayedBytes);
+          currentTree = replayedTree;
+        }
+
+        yield* git.updateRef(repoId, pr.baseRef, baseOid, currentParent);
+        return { commitOid: currentParent, fastForward: false };
+      });
 
     return {
       createUser: (input) => metadata.createUser(input),
       getUser: (username) => metadata.getUserByUsername(username),
       listUsers: () => metadata.listUsers(),
+
+      createAccessToken: (username, name, scopes = ["repo", "user"]) =>
+        Effect.gen(function* () {
+          const user = yield* metadata.getUserByUsername(username);
+          if (Option.isSome(authOpt)) {
+            return yield* authOpt.value.createToken(user.id, name, scopes);
+          }
+          const rawBytes = new Uint8Array(24);
+          globalThis.crypto.getRandomValues(rawBytes);
+          const token = `ef_${bytesToHex(rawBytes)}`;
+          const tokenHash = yield* sha256Hex(token);
+          const record: AccessTokenRecord = {
+            id: globalThis.crypto.randomUUID(),
+            userId: user.id,
+            name,
+            tokenHash,
+            scopes: [...scopes],
+            createdAt: new Date().toISOString(),
+          };
+          yield* metadata.saveAccessToken(record);
+          return { token, record };
+        }),
 
       createRepo: (input) =>
         Effect.gen(function* () {
@@ -260,6 +614,34 @@ export const ForgeServiceLive: Layer.Layer<
             author: input.author,
             message: input.message,
           });
+        }),
+
+      exportArchive: (owner, name, ref, format) =>
+        Effect.gen(function* () {
+          if (format !== "tar.gz" && format !== "zip") {
+            return yield* new ForgeValidationError({
+              message: `Unsupported archive format: ${String(format)}`,
+            });
+          }
+          const repo = yield* resolveRepo(owner, name);
+          const safeRef = ref.replace(/[^a-zA-Z0-9._-]/g, "-");
+          const prefix = `${repo.name}-${safeRef}`;
+          const files = yield* collectArchiveEntries(git, repo.id, ref, prefix);
+
+          if (format === "tar.gz") {
+            const data = yield* createTarGzArchive(files);
+            return {
+              data,
+              contentType: "application/gzip",
+              filename: `${prefix}.tar.gz`,
+            };
+          }
+          const data = createZipArchive(files);
+          return {
+            data,
+            contentType: "application/zip",
+            filename: `${prefix}.zip`,
+          };
         }),
 
       createIssue: (owner, name, input) =>
@@ -350,7 +732,39 @@ export const ForgeServiceLive: Layer.Layer<
           return yield* metadata.getPullRequest(repo.id, number);
         }),
 
-      mergePullRequest: (owner, name, number, author) =>
+      addPullRequestReview: (owner, name, number, input) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          // Ensure PR exists
+          yield* metadata.getPullRequest(repo.id, number);
+          const review = yield* collab.addPullRequestReview({
+            repoId: repo.id,
+            pullNumber: number,
+            authorUsername: input.authorUsername,
+            state: input.state,
+            body: input.body,
+          });
+          yield* webhooks.dispatch({
+            event: "pull_request_review.submitted",
+            repoId: repo.id,
+            payload: {
+              repo: `${repo.owner}/${repo.name}`,
+              number,
+              reviewer: review.authorUsername,
+              state: review.state,
+            },
+          });
+          return review;
+        }),
+
+      listPullRequestReviews: (owner, name, number) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          yield* metadata.getPullRequest(repo.id, number);
+          return yield* collab.listPullRequestReviews(repo.id, number);
+        }),
+
+      mergePullRequest: (owner, name, number, author, options) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
           const pr = yield* metadata.getPullRequest(repo.id, number);
@@ -359,12 +773,10 @@ export const ForgeServiceLive: Layer.Layer<
               message: `Pull request #${number} is already ${pr.state}`,
             });
           }
-          const merge = yield* git.mergeRefs(repo.id, {
-            baseRef: pr.baseRef,
-            headRef: pr.headRef,
-            author,
-            message: `Merge pull request #${pr.number}: ${pr.title}\n`,
-          });
+          yield* enforceBranchProtection(repo.id, pr.baseRef, number);
+
+          const strategy: MergeStrategy = options?.strategy ?? "merge";
+          const merge = yield* executeMerge(repo.id, pr, author, strategy);
           const updated = yield* metadata.updatePullRequest(repo.id, number, {
             state: "merged",
             mergeCommitOid: merge.commitOid,
@@ -376,21 +788,57 @@ export const ForgeServiceLive: Layer.Layer<
               repo: `${repo.owner}/${repo.name}`,
               number: updated.number,
               commitOid: merge.commitOid,
+              strategy,
             },
           });
           return { pullRequest: updated, merge };
         }),
 
-      gitInfoRefs: (owner, name, service) =>
+      setBranchProtection: (owner, name, input) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          return yield* git.infoRefs(repo.id, service);
+          return yield* collab.upsertBranchProtection({
+            repoId: repo.id,
+            branchPattern: input.branchPattern,
+            requireApprovals: input.requireApprovals,
+            allowForcePush: input.allowForcePush,
+          });
         }),
 
-      gitUploadPack: (owner, name, requestBody) =>
+      listBranchProtections: (owner, name) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          return yield* git.uploadPack(repo.id, requestBody);
+          return yield* collab.listBranchProtections(repo.id);
+        }),
+
+      deleteBranchProtection: (owner, name, branchPattern) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* collab.deleteBranchProtection(repo.id, branchPattern);
+        }),
+
+      createWebhook: (owner, name, url, events) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* metadata.createWebhook(repo.id, url, events);
+        }),
+
+      listWebhooks: (owner, name) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* metadata.listWebhooks(repo.id);
+        }),
+
+      gitInfoRefs: (owner, name, service, options) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* git.infoRefs(repo.id, service, options);
+        }),
+
+      gitUploadPack: (owner, name, requestBody, options) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* git.uploadPack(repo.id, requestBody, options);
         }),
 
       gitReceivePack: (owner, name, requestBody) =>

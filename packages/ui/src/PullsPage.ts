@@ -1,0 +1,258 @@
+import { CommentSchema, PullRequestSchema, RepositorySchema } from "@effect-forge/core";
+import { Schema } from "effect";
+import { Head } from "effect/ui";
+import { Html, HtmlHead } from "effect/ui/html";
+import { DiffFileViewSchema, renderUnifiedDiffView } from "./CommitsPage.js";
+import { pageShell, renderMarkdown } from "./Layout.js";
+
+const prStateBadgeClass = (state: "open" | "closed" | "merged"): string => {
+  switch (state) {
+    case "open":
+      return "badge badge-open";
+    case "merged":
+      return "badge badge-merged";
+    case "closed":
+      return "badge badge-closed";
+  }
+};
+
+const shortRef = (ref: string): string =>
+  ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+
+export const PullsListPagePropsSchema = Schema.Struct({
+  repo: RepositorySchema,
+  stateFilter: Schema.NullOr(Schema.Literals(["open", "closed", "merged"])),
+  pulls: Schema.Array(PullRequestSchema),
+});
+export type PullsListPageProps = typeof PullsListPagePropsSchema.Type;
+
+export const PullsListPageComponent = Html.component({
+  name: "PullsListPage",
+  props: PullsListPagePropsSchema,
+  model: Schema.Struct({}),
+  message: Schema.Never,
+}).make({
+  init: () => ({}),
+  update: ($) => $.model,
+  head: ($) => [
+    Head.title(`Pull Requests · ${$.props.repo.owner}/${$.props.repo.name} · effect-forge`),
+    HtmlHead.lang("en"),
+  ],
+  view: (h) => {
+    const { repo, stateFilter, pulls } = h.props;
+    const baseHref = `/${repo.owner}/${repo.name}/pulls`;
+
+    return pageShell(h, {
+      repo: {
+        owner: repo.owner,
+        repo: repo.name,
+        defaultBranch: repo.defaultBranch,
+        isPrivate: repo.isPrivate,
+        description: repo.description,
+        activeTab: "pulls",
+      },
+      breadcrumbs: [
+        { label: "Explore", href: "/" },
+        { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
+        { label: "Pull Requests" },
+      ],
+      content: h.div.children(
+        h.div.class("toolbar").children(
+          h.div.class("branch-selector").children(
+            h.a
+              .class(stateFilter === null ? "branch-pill active" : "branch-pill")
+              .attr("href", baseHref)
+              .children("All"),
+            h.a
+              .class(stateFilter === "open" ? "branch-pill active" : "branch-pill")
+              .attr("href", `${baseHref}?state=open`)
+              .children("Open"),
+            h.a
+              .class(stateFilter === "merged" ? "branch-pill active" : "branch-pill")
+              .attr("href", `${baseHref}?state=merged`)
+              .children("Merged"),
+            h.a
+              .class(stateFilter === "closed" ? "branch-pill active" : "branch-pill")
+              .attr("href", `${baseHref}?state=closed`)
+              .children("Closed"),
+          ),
+          h.span.class("muted").children(`${pulls.length} pull requests`),
+        ),
+        h.section
+          .class("card")
+          .children(
+            h.div.class("card-header").children("Pull Requests"),
+            pulls.length === 0
+              ? h.div.class("empty-state").children("No pull requests match this filter.")
+              : h.ul
+                  .class("list")
+                  .children(
+                    ...pulls.map((pr) =>
+                      h.li
+                        .class("list-item")
+                        .children(
+                          h.div.children(
+                            h.div.children(
+                              h.span.class(prStateBadgeClass(pr.state)).children(pr.state),
+                              " ",
+                              h.a
+                                .attr("href", `${baseHref}/${pr.number}`)
+                                .children(`#${pr.number} ${pr.title}`),
+                              " ",
+                              h.span
+                                .class("badge mono")
+                                .children(`${shortRef(pr.headRef)} -> ${shortRef(pr.baseRef)}`),
+                            ),
+                            h.div
+                              .class("muted")
+                              .children(`Opened by @${pr.authorUsername} · ${pr.createdAt}`),
+                          ),
+                        ),
+                    ),
+                  ),
+          ),
+      ),
+    });
+  },
+});
+
+export const PullDetailPagePropsSchema = Schema.Struct({
+  repo: RepositorySchema,
+  pull: PullRequestSchema,
+  comments: Schema.Array(CommentSchema),
+  diffFiles: Schema.Array(DiffFileViewSchema),
+});
+export type PullDetailPageProps = typeof PullDetailPagePropsSchema.Type;
+
+export const PullDetailPageComponent = Html.component({
+  name: "PullDetailPage",
+  props: PullDetailPagePropsSchema,
+  model: Schema.Struct({}),
+  message: Schema.Never,
+}).make({
+  init: () => ({}),
+  update: ($) => $.model,
+  head: ($) => [
+    Head.title(
+      `PR #${$.props.pull.number} ${$.props.pull.title} · ${$.props.repo.owner}/${$.props.repo.name} · effect-forge`,
+    ),
+    HtmlHead.lang("en"),
+  ],
+  view: (h) => {
+    const { repo, pull, comments, diffFiles } = h.props;
+    const mergeAction = `/${repo.owner}/${repo.name}/pulls/${pull.number}/merge`;
+
+    return pageShell(h, {
+      repo: {
+        owner: repo.owner,
+        repo: repo.name,
+        defaultBranch: repo.defaultBranch,
+        isPrivate: repo.isPrivate,
+        description: repo.description,
+        activeTab: "pulls",
+      },
+      breadcrumbs: [
+        { label: "Explore", href: "/" },
+        { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
+        { label: "Pull Requests", href: `/${repo.owner}/${repo.name}/pulls` },
+        { label: `#${pull.number}` },
+      ],
+      content: h.div.children(
+        h.div
+          .class("toolbar")
+          .children(
+            h.div.children(
+              h.h2.children(`#${pull.number} ${pull.title}`),
+              h.div
+                .class("branch-selector")
+                .children(
+                  h.span.class(prStateBadgeClass(pull.state)).children(pull.state),
+                  h.span
+                    .class("badge mono")
+                    .children(`${shortRef(pull.headRef)} -> ${shortRef(pull.baseRef)}`),
+                  h.span
+                    .class("muted")
+                    .children(`Opened by @${pull.authorUsername} on ${pull.createdAt}`),
+                ),
+            ),
+          ),
+        h.article
+          .class("comment-card")
+          .children(
+            h.div
+              .class("comment-header")
+              .children(
+                h.strong.children(`@${pull.authorUsername}`),
+                h.span.class("muted").children(pull.createdAt),
+              ),
+            h.div
+              .class("comment-body")
+              .children(
+                pull.body.trim().length > 0
+                  ? renderMarkdown(h, pull.body)
+                  : h.p.class("muted").children("No description provided."),
+              ),
+          ),
+        pull.state === "open"
+          ? h.section.class("card").children(
+              h.div.class("card-header").children("Merge Pull Request"),
+              h.div.class("card-body").children(
+                h.form
+                  .attr("method", "post")
+                  .attr("action", mergeAction)
+                  .children(
+                    h.p
+                      .class("muted")
+                      .children(`Merge ${shortRef(pull.headRef)} into ${shortRef(pull.baseRef)}.`),
+                    h.button
+                      .class("btn btn-primary")
+                      .attr("type", "submit")
+                      .children("Merge Pull Request"),
+                  ),
+              ),
+            )
+          : pull.mergeCommitOid
+            ? h.section
+                .class("card")
+                .children(
+                  h.div
+                    .class("card-body")
+                    .children(
+                      h.span.class("badge badge-merged").children("Merged"),
+                      " ",
+                      h.span
+                        .class("mono muted")
+                        .children(`Merge commit: ${pull.mergeCommitOid.slice(0, 12)}`),
+                    ),
+                )
+            : undefined,
+        diffFiles.length > 0
+          ? h.section.children(
+              h.h3.children(`Files Changed (${diffFiles.length})`),
+              renderUnifiedDiffView(h, diffFiles),
+            )
+          : undefined,
+        h.section.children(
+          h.h3.children(`Comments (${comments.length})`),
+          comments.length === 0
+            ? h.div.class("card").children(h.div.class("empty-state").children("No comments yet."))
+            : h.div.children(
+                ...comments.map((comment) =>
+                  h.article
+                    .class("comment-card")
+                    .children(
+                      h.div
+                        .class("comment-header")
+                        .children(
+                          h.strong.children(`@${comment.authorUsername}`),
+                          h.span.class("muted").children(comment.createdAt),
+                        ),
+                      h.div.class("comment-body").children(renderMarkdown(h, comment.body)),
+                    ),
+                ),
+              ),
+        ),
+      ),
+    });
+  },
+});

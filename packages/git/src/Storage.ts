@@ -47,6 +47,22 @@ export class GitRefStore extends Context.Service<GitRefStore, GitRefStoreShape>(
   "@effect-forge/git/GitRefStore",
 ) {}
 
+export interface GitPackCacheShape {
+  readonly get: (
+    repoId: string,
+    cacheKey: string,
+  ) => Effect.Effect<Uint8Array | undefined, GitStorageError>;
+  readonly put: (
+    repoId: string,
+    cacheKey: string,
+    pack: Uint8Array,
+  ) => Effect.Effect<void, GitStorageError>;
+}
+
+export class GitPackCache extends Context.Service<GitPackCache, GitPackCacheShape>()(
+  "@effect-forge/git/GitPackCache",
+) {}
+
 export const InMemoryGitObjectStoreLive: Layer.Layer<GitObjectStore> = Layer.sync(
   GitObjectStore,
   () => {
@@ -123,6 +139,26 @@ export const InMemoryGitRefStoreLive: Layer.Layer<GitRefStore> = Layer.sync(GitR
           refs.set(name, newOid);
         }
         return Effect.void;
+      }),
+  };
+});
+
+export const InMemoryGitPackCacheLive: Layer.Layer<GitPackCache> = Layer.sync(GitPackCache, () => {
+  const repos = new Map<string, Map<string, Uint8Array>>();
+  const getRepo = (repoId: string) => {
+    let map = repos.get(repoId);
+    if (!map) {
+      map = new Map();
+      repos.set(repoId, map);
+    }
+    return map;
+  };
+
+  return {
+    get: (repoId, cacheKey) => Effect.sync(() => getRepo(repoId).get(cacheKey)),
+    put: (repoId, cacheKey, pack) =>
+      Effect.sync(() => {
+        getRepo(repoId).set(cacheKey, pack);
       }),
   };
 });

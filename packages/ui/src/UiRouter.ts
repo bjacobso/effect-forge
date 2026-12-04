@@ -1,0 +1,498 @@
+import { type ForgeError, ForgeService, type ForgeServiceShape } from "@effect-forge/core";
+import { Effect } from "effect";
+import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
+import {
+  CommitsPageComponent,
+  type CommitView,
+  computeUnifiedDiff,
+  type DiffFileView,
+} from "./CommitsPage.js";
+import { HomePageComponent } from "./HomePage.js";
+import { IssueDetailPageComponent, IssuesListPageComponent } from "./IssuesPage.js";
+import { ErrorPageComponent, renderPage } from "./Layout.js";
+import { PullDetailPageComponent, PullsListPageComponent } from "./PullsPage.js";
+import { BlobPageComponent, RepoPageComponent } from "./RepoPage.js";
+
+const textDecoder = new TextDecoder("utf-8", { fatal: false });
+
+const queryParam = (req: HttpServerRequest.HttpServerRequest, key: string): string | undefined => {
+  const url = new URL(req.url, "http://localhost");
+  return url.searchParams.get(key) ?? undefined;
+};
+
+const htmlResponse = (html: string, status = 200): HttpServerResponse.HttpServerResponse =>
+  HttpServerResponse.text(html, { status, contentType: "text/html; charset=utf-8" });
+
+const isBinaryBytes = (bytes: Uint8Array): boolean => {
+  const limit = Math.min(bytes.byteLength, 8192);
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] === 0) return true;
+  }
+  return false;
+};
+
+const shortBranchName = (refName: string): string =>
+  refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : refName;
+
+const errorStatus = (err: ForgeError): { readonly status: number; readonly title: string } => {
+  switch (err._tag) {
+    case "ForgeNotFoundError":
+    case "GitObjectNotFoundError":
+    case "GitRefNotFoundError":
+      return { status: 404, title: "Not Found" };
+    case "ForgeConflictError":
+    case "GitRefConflictError":
+      return { status: 409, title: "Conflict" };
+    case "ForgeUnauthorizedError":
+      return { status: 401, title: "Unauthorized" };
+    case "ForgeForbiddenError":
+      return { status: 403, title: "Forbidden" };
+    case "ForgeValidationError":
+    case "GitProtocolError":
+      return { status: 400, title: "Bad Request" };
+    default:
+      return { status: 500, title: "Internal Server Error" };
+  }
+};
+
+const errorMessage = (err: ForgeError): string => {
+  if ("message" in err && typeof err.message === "string") {
+    return err.message;
+  }
+  return err._tag;
+};
+
+const handleUi = <R>(
+  eff: Effect.Effect<HttpServerResponse.HttpServerResponse, ForgeError, R>,
+): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R> =>
+  Effect.catch(eff, (err) => {
+    const { status, title } = errorStatus(err);
+    return renderPage(ErrorPageComponent, {
+      status,
+      title,
+      message: errorMessage(err),
+    }).pipe(Effect.map((html) => htmlResponse(html, status)));
+  });
+
+const collectTreeFiles = (
+  forge: ForgeServiceShape,
+  owner: string,
+  repo: string,
+  ref: string,
+  prefix = "",
+): Effect.Effect<Map<string, Uint8Array>, ForgeError> =>
+  Effect.gen(function* () {
+    const entries = yield* forge.listTree(owner, repo, ref, prefix || undefined);
+    const files = new Map<string, Uint8Array>();
+    for (const entry of entries) {
+      const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === "tree") {
+        const sub = yield* collectTreeFiles(forge, owner, repo, ref, fullPath);
+        for (const [k, v] of sub) files.set(k, v);
+      } else if (entry.kind === "blob") {
+        const data = yield* forge.readFile(owner, repo, ref, fullPath);
+        files.set(fullPath, data);
+      }
+    }
+    return files;
+  });
+
+const diffRefs = (
+  forge: ForgeServiceShape,
+  owner: string,
+  repo: string,
+  baseRef: string | undefined,
+  headRef: string,
+): Effect.Effect<Array<DiffFileView>> =>
+  Effect.gen(function* () {
+    const baseFiles = baseRef
+      ? yield* collectTreeFiles(forge, owner, repo, baseRef).pipe(
+          Effect.catch(() => Effect.succeed(new Map<string, Uint8Array>())),
+        )
+      : new Map<string, Uint8Array>();
+    const headFiles = yield* collectTreeFiles(forge, owner, repo, headRef).pipe(
+      Effect.catch(() => Effect.succeed(new Map<string, Uint8Array>())),
+    );
+
+    const allPaths = Array.from(new Set([...baseFiles.keys(), ...headFiles.keys()])).sort();
+    const diffs: Array<DiffFileView> = [];
+
+    for (const filePath of allPaths) {
+      const beforeBytes = baseFiles.get(filePath);
+      const afterBytes = headFiles.get(filePath);
+
+      if (!beforeBytes && afterBytes) {
+        const afterText = isBinaryBytes(afterBytes) ? "" : textDecoder.decode(afterBytes);
+        diffs.push({
+          path: filePath,
+          status: "added",
+          unifiedDiff: isBinaryBytes(afterBytes) ? "" : computeUnifiedDiff(filePath, "", afterText),
+        });
+      } else if (beforeBytes && !afterBytes) {
+        const beforeText = isBinaryBytes(beforeBytes) ? "" : textDecoder.decode(beforeBytes);
+        diffs.push({
+          path: filePath,
+          status: "deleted",
+          unifiedDiff: isBinaryBytes(beforeBytes)
+            ? ""
+            : computeUnifiedDiff(filePath, beforeText, ""),
+        });
+      } else if (beforeBytes && afterBytes) {
+        const beforeText = isBinaryBytes(beforeBytes) ? "" : textDecoder.decode(beforeBytes);
+        const afterText = isBinaryBytes(afterBytes) ? "" : textDecoder.decode(afterBytes);
+        if (beforeText !== afterText) {
+          diffs.push({
+            path: filePath,
+            status: "modified",
+            unifiedDiff: computeUnifiedDiff(filePath, beforeText, afterText),
+          });
+        }
+      }
+    }
+
+    return diffs;
+  });
+
+const renderRepoTree = (
+  forge: ForgeServiceShape,
+  owner: string,
+  repoName: string,
+  requestedRef: string | undefined,
+  subpath: string,
+): Effect.Effect<HttpServerResponse.HttpServerResponse, ForgeError> =>
+  Effect.gen(function* () {
+    const repo = yield* forge.getRepo(owner, repoName);
+    const ref = requestedRef ?? repo.defaultBranch;
+    const rawBranches = yield* forge.listBranches(owner, repoName);
+    const branches = rawBranches.map((b) => shortBranchName(b.name));
+
+    const entries = yield* forge.listTree(owner, repoName, ref, subpath || undefined).pipe(
+      Effect.catchIf(
+        (err) => err._tag === "GitRefNotFoundError" && subpath === "" && requestedRef === undefined,
+        () => Effect.succeed([]),
+      ),
+    );
+
+    const readmeEntry = entries.find(
+      (entry) => entry.kind === "blob" && entry.name.toLowerCase() === "readme.md",
+    );
+    let readme: string | null = null;
+    if (readmeEntry) {
+      const readmePath = subpath ? `${subpath}/${readmeEntry.name}` : readmeEntry.name;
+      const bytes = yield* forge
+        .readFile(owner, repoName, ref, readmePath)
+        .pipe(Effect.catch(() => Effect.succeed(undefined)));
+      if (bytes && !isBinaryBytes(bytes)) {
+        readme = textDecoder.decode(bytes);
+      }
+    }
+
+    const html = yield* renderPage(RepoPageComponent, {
+      repo,
+      ref,
+      subpath,
+      branches,
+      entries: [...entries],
+      readme,
+    });
+    return htmlResponse(html);
+  });
+
+/**
+ * Registers all Forgejo-inspired SSR HTML UI routes (rendered via `effect/ui`)
+ * onto an Effect `HttpRouter`.
+ *
+ * Mounts:
+ * - `GET /`
+ * - `GET /:owner/:repo`
+ * - `GET /:owner/:repo/tree/:ref`
+ * - `GET /:owner/:repo/blob/:ref`
+ * - `GET /:owner/:repo/commits/:ref`
+ * - `GET /:owner/:repo/issues` & `GET /:owner/:repo/issues/:number`
+ * - `GET /:owner/:repo/pulls`, `GET /:owner/:repo/pulls/:number` & `POST /:owner/:repo/pulls/:number/merge`
+ *
+ * Does not shadow `/api/v1/*`, `/:owner/:repo/info/refs`,
+ * `/:owner/:repo/git-upload-pack`, or `/:owner/:repo/git-receive-pack`.
+ */
+export const ForgeUiRoutesLive = HttpRouter.use((router) =>
+  Effect.gen(function* () {
+    const forge = yield* ForgeService;
+
+    // Home / Explore
+    yield* router.add("GET", "/", () =>
+      handleUi(
+        Effect.gen(function* () {
+          const users = yield* forge.listUsers();
+          const repoGroups = yield* Effect.forEach(users, (user) =>
+            forge.listReposByOwner(user.username),
+          );
+          const repositories = repoGroups.flat();
+          const html = yield* renderPage(HomePageComponent, {
+            users: [...users],
+            repositories,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Repo Overview (root tree + README)
+    yield* router.add("GET", "/:owner/:repo", () =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          return yield* renderRepoTree(forge, params.owner ?? "", params.repo ?? "", undefined, "");
+        }),
+      ),
+    );
+
+    // Tree Browser
+    yield* router.add("GET", "/:owner/:repo/tree/:ref", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const subpath = queryParam(req, "path") ?? "";
+          return yield* renderRepoTree(
+            forge,
+            params.owner ?? "",
+            params.repo ?? "",
+            params.ref ?? "HEAD",
+            subpath,
+          );
+        }),
+      ),
+    );
+
+    // Blob / File Viewer
+    yield* router.add("GET", "/:owner/:repo/blob/:ref", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const ref = params.ref ?? "HEAD";
+          const filePath = queryParam(req, "path") ?? "";
+
+          if (!filePath) {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 400,
+              title: "Bad Request",
+              message: "Missing required ?path= query parameter.",
+            });
+            return htmlResponse(html, 400);
+          }
+
+          const repo = yield* forge.getRepo(owner, repoName);
+          const rawBranches = yield* forge.listBranches(owner, repoName);
+          const branches = rawBranches.map((b) => shortBranchName(b.name));
+          const bytes = yield* forge.readFile(owner, repoName, ref, filePath);
+          const binary = isBinaryBytes(bytes);
+          const content = binary ? "" : textDecoder.decode(bytes);
+
+          const html = yield* renderPage(BlobPageComponent, {
+            repo,
+            ref,
+            filePath,
+            branches,
+            content,
+            isBinary: binary,
+            byteLength: bytes.byteLength,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Commits & Optional Unified Diff
+    yield* router.add("GET", "/:owner/:repo/commits/:ref", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const ref = params.ref ?? "HEAD";
+          const limitRaw = queryParam(req, "limit");
+          const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+          const limit = Number.isNaN(parsedLimit) ? 50 : parsedLimit;
+          const selectedDiffOid = queryParam(req, "diff") ?? null;
+
+          const repo = yield* forge.getRepo(owner, repoName);
+          const rawBranches = yield* forge.listBranches(owner, repoName);
+          const branches = rawBranches.map((b) => shortBranchName(b.name));
+          const rawCommits = yield* forge.listCommits(owner, repoName, ref, limit);
+
+          const commits: Array<CommitView> = rawCommits.map((c) => ({
+            oid: c.oid,
+            tree: c.tree,
+            parents: [...c.parents],
+            authorName: c.author.name,
+            authorEmail: c.author.email,
+            authorTimestamp: c.author.timestamp,
+            message: c.message,
+          }));
+
+          let diffFiles: Array<DiffFileView> = [];
+          if (selectedDiffOid) {
+            const targetCommit = commits.find((c) => c.oid === selectedDiffOid);
+            const parentOid = targetCommit?.parents[0];
+            diffFiles = yield* diffRefs(forge, owner, repoName, parentOid, selectedDiffOid);
+          }
+
+          const html = yield* renderPage(CommitsPageComponent, {
+            repo,
+            ref,
+            branches,
+            commits,
+            selectedDiffOid,
+            diffFiles,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Issues List
+    yield* router.add("GET", "/:owner/:repo/issues", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const stateRaw = queryParam(req, "state");
+          const stateFilter: "open" | "closed" | null =
+            stateRaw === "open" || stateRaw === "closed" ? stateRaw : null;
+
+          const repo = yield* forge.getRepo(owner, repoName);
+          const issues = yield* forge.listIssues(owner, repoName, stateFilter ?? undefined);
+          const html = yield* renderPage(IssuesListPageComponent, {
+            repo,
+            stateFilter,
+            issues: [...issues],
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Issue Detail
+    yield* router.add("GET", "/:owner/:repo/issues/:number", () =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const num = Number.parseInt(params.number ?? "", 10);
+
+          if (Number.isNaN(num)) {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 400,
+              title: "Bad Request",
+              message: "Invalid issue number.",
+            });
+            return htmlResponse(html, 400);
+          }
+
+          const repo = yield* forge.getRepo(owner, repoName);
+          const issue = yield* forge.getIssue(owner, repoName, num);
+          const comments = yield* forge.listComments(owner, repoName, "issue", num);
+          const html = yield* renderPage(IssueDetailPageComponent, {
+            repo,
+            issue,
+            comments: [...comments],
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Pull Requests List
+    yield* router.add("GET", "/:owner/:repo/pulls", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const stateRaw = queryParam(req, "state");
+          const stateFilter: "open" | "closed" | "merged" | null =
+            stateRaw === "open" || stateRaw === "closed" || stateRaw === "merged" ? stateRaw : null;
+
+          const repo = yield* forge.getRepo(owner, repoName);
+          const pulls = yield* forge.listPullRequests(owner, repoName, stateFilter ?? undefined);
+          const html = yield* renderPage(PullsListPageComponent, {
+            repo,
+            stateFilter,
+            pulls: [...pulls],
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Pull Request Detail
+    yield* router.add("GET", "/:owner/:repo/pulls/:number", () =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const num = Number.parseInt(params.number ?? "", 10);
+
+          if (Number.isNaN(num)) {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 400,
+              title: "Bad Request",
+              message: "Invalid pull request number.",
+            });
+            return htmlResponse(html, 400);
+          }
+
+          const repo = yield* forge.getRepo(owner, repoName);
+          const pull = yield* forge.getPullRequest(owner, repoName, num);
+          const comments = yield* forge.listComments(owner, repoName, "pull", num);
+          const diffFiles = yield* diffRefs(forge, owner, repoName, pull.baseRef, pull.headRef);
+
+          const html = yield* renderPage(PullDetailPageComponent, {
+            repo,
+            pull,
+            comments: [...comments],
+            diffFiles,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Pull Request Merge Form Action
+    yield* router.add("POST", "/:owner/:repo/pulls/:number/merge", () =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const num = Number.parseInt(params.number ?? "", 10);
+
+          if (Number.isNaN(num)) {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 400,
+              title: "Bad Request",
+              message: "Invalid pull request number.",
+            });
+            return htmlResponse(html, 400);
+          }
+
+          yield* forge.mergePullRequest(owner, repoName, num, {
+            name: "effect-forge",
+            email: "merge@effect-forge.local",
+            timestamp: Math.floor(Date.now() / 1000),
+            timezone: "+0000",
+          });
+
+          return HttpServerResponse.empty({
+            status: 303,
+            headers: { location: `/${owner}/${repoName}/pulls/${num}` },
+          });
+        }),
+      ),
+    );
+  }),
+);

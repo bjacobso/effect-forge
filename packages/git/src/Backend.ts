@@ -1,5 +1,5 @@
-import { Context, Effect, Layer } from "effect";
-import { concatBytes } from "./Crypto.js";
+import { Context, Effect, Layer, Option } from "effect";
+import { concatBytes, sha1Hex } from "./Crypto.js";
 import {
   GitCorruptObjectError,
   type GitError,
@@ -22,7 +22,13 @@ import {
 } from "./Object.js";
 import { buildPack, parsePack } from "./Pack.js";
 import { encodePktLine, encodeSidebandPktLine, FLUSH_PKT, parsePktLines } from "./PktLine.js";
-import { GitObjectStore, type GitRef, GitRefStore } from "./Storage.js";
+import {
+  encodeProtocolV2InfoRefs,
+  executeProtocolV2,
+  type GitProtocolOptions,
+  parseTagObjectTarget,
+} from "./ProtocolV2.js";
+import { GitObjectStore, GitPackCache, type GitRef, GitRefStore } from "./Storage.js";
 
 export type GitSmartService = "git-upload-pack" | "git-receive-pack";
 
@@ -92,15 +98,24 @@ export interface GitBackendShape {
   readonly infoRefs: (
     repoId: string,
     service: GitSmartService,
+    options?: GitProtocolOptions,
   ) => Effect.Effect<SmartHttpResponse, GitError>;
   readonly uploadPack: (
     repoId: string,
     requestBody: Uint8Array,
+    options?: GitProtocolOptions,
   ) => Effect.Effect<SmartHttpResponse, GitError>;
   readonly receivePack: (
     repoId: string,
     requestBody: Uint8Array,
   ) => Effect.Effect<SmartHttpResponse, GitError>;
+  readonly handleProtocolV2?:
+    | ((
+        repoId: string,
+        service: GitSmartService,
+        requestBody: Uint8Array,
+      ) => Effect.Effect<SmartHttpResponse, GitError>)
+    | undefined;
 }
 
 export class GitBackend extends Context.Service<GitBackend, GitBackendShape>()(
@@ -146,6 +161,7 @@ export const PureTsGitBackendLive: Layer.Layer<GitBackend, never, GitObjectStore
     Effect.gen(function* () {
       const objects = yield* GitObjectStore;
       const refs = yield* GitRefStore;
+      const packCacheOption = yield* Effect.serviceOption(GitPackCache);
 
       const putObject = (
         repoId: string,
@@ -445,11 +461,88 @@ export const PureTsGitBackendLive: Layer.Layer<GitBackend, never, GitObjectStore
           return { commitOid: mergeOid, fastForward: false };
         });
 
+      const buildOrGetCachedPack = (
+        repoId: string,
+        wants: ReadonlyArray<Oid>,
+        haves: ReadonlySet<Oid>,
+      ): Effect.Effect<Uint8Array, GitError> =>
+        Effect.gen(function* () {
+          const sortedWants = [...new Set(wants)].sort();
+          const sortedHaves = [...haves].sort();
+          const cacheKey = yield* sha1Hex(
+            textEncoder.encode(`wants:${sortedWants.join(",")}|haves:${sortedHaves.join(",")}`),
+          );
+
+          if (Option.isSome(packCacheOption)) {
+            const cached = yield* packCacheOption.value
+              .get(repoId, cacheKey)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (cached) {
+              return cached;
+            }
+          }
+
+          const reachable = yield* collectReachable(repoId, wants, haves);
+          const pack = yield* buildPack(reachable);
+
+          if (Option.isSome(packCacheOption)) {
+            yield* packCacheOption.value.put(repoId, cacheKey, pack).pipe(Effect.ignore);
+          }
+
+          return pack;
+        });
+
+      const peelTag = (repoId: string, oid: Oid): Effect.Effect<Oid | undefined, GitError> =>
+        Effect.gen(function* () {
+          let currentOid = oid;
+          const visited = new Set<Oid>();
+          let peeled: Oid | undefined;
+
+          while (!visited.has(currentOid)) {
+            visited.add(currentOid);
+            const obj = yield* objects
+              .get(repoId, currentOid)
+              .pipe(Effect.orElseSucceed(() => undefined));
+            if (!obj || obj.type !== "tag") {
+              break;
+            }
+            const target = parseTagObjectTarget(obj.content);
+            if (!target) break;
+            peeled = target;
+            currentOid = target;
+          }
+
+          return peeled;
+        });
+
+      const handleProtocolV2 = (
+        repoId: string,
+        service: GitSmartService,
+        requestBody: Uint8Array,
+      ): Effect.Effect<SmartHttpResponse, GitError> =>
+        executeProtocolV2(
+          {
+            listRefs: (id) => refs.listRefs(id),
+            getHead: (id) => refs.getHead(id),
+            hasObject: (id, oid) => objects.has(id, oid),
+            peelTag,
+            buildPackForWants: buildOrGetCachedPack,
+          },
+          repoId,
+          service,
+          requestBody,
+        );
+
       const infoRefs = (
         repoId: string,
         service: GitSmartService,
+        options?: GitProtocolOptions,
       ): Effect.Effect<SmartHttpResponse, GitError> =>
         Effect.gen(function* () {
+          if (options?.protocolVersion === 2 && service === "git-upload-pack") {
+            return encodeProtocolV2InfoRefs(service);
+          }
+
           const allRefs = yield* refs.listRefs(repoId);
           const headRef = yield* refs.getHead(repoId);
           const headOid = allRefs.find((r) => r.name === headRef)?.oid;
@@ -503,8 +596,13 @@ export const PureTsGitBackendLive: Layer.Layer<GitBackend, never, GitObjectStore
       const uploadPack = (
         repoId: string,
         requestBody: Uint8Array,
+        options?: GitProtocolOptions,
       ): Effect.Effect<SmartHttpResponse, GitError> =>
         Effect.gen(function* () {
+          if (options?.protocolVersion === 2) {
+            return yield* handleProtocolV2(repoId, "git-upload-pack", requestBody);
+          }
+
           const { lines } = yield* parsePktLines(requestBody);
           const wants: Array<Oid> = [];
           const haves = new Set<Oid>();
@@ -533,8 +631,7 @@ export const PureTsGitBackendLive: Layer.Layer<GitBackend, never, GitObjectStore
             };
           }
 
-          const reachable = yield* collectReachable(repoId, wants, haves);
-          const pack = yield* buildPack(reachable);
+          const pack = yield* buildOrGetCachedPack(repoId, wants, haves);
 
           const chunks: Array<Uint8Array> = [encodePktLine("NAK\n")];
           if (useSideband64k) {
@@ -659,6 +756,7 @@ export const PureTsGitBackendLive: Layer.Layer<GitBackend, never, GitObjectStore
         infoRefs,
         uploadPack,
         receivePack,
+        handleProtocolV2,
       };
     }),
   );

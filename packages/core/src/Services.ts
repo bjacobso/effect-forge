@@ -7,10 +7,13 @@ import type {
 } from "./Errors.js";
 import type {
   AccessTokenRecord,
+  BranchProtectionRule,
   Comment,
   Issue,
   IssueState,
   PullRequest,
+  PullRequestReview,
+  PullRequestReviewState,
   PullRequestState,
   Repository,
   User,
@@ -200,3 +203,43 @@ export interface WebhookDispatcherShape {
 export class WebhookDispatcher extends Context.Service<WebhookDispatcher, WebhookDispatcherShape>()(
   "@effect-forge/core/WebhookDispatcher",
 ) {}
+
+export interface CreatePullRequestReviewInput {
+  readonly repoId: string;
+  readonly pullNumber: number;
+  readonly authorUsername: string;
+  readonly state: PullRequestReviewState;
+  readonly body?: string | undefined;
+}
+
+export interface UpsertBranchProtectionInput {
+  readonly repoId: string;
+  readonly branchPattern: string;
+  readonly requireApprovals?: number | undefined;
+  readonly allowForcePush?: boolean | undefined;
+}
+
+export interface CollaborationStoreShape {
+  readonly addPullRequestReview: (
+    input: CreatePullRequestReviewInput,
+  ) => Effect.Effect<PullRequestReview, ForgeStorageError>;
+  readonly listPullRequestReviews: (
+    repoId: string,
+    pullNumber: number,
+  ) => Effect.Effect<ReadonlyArray<PullRequestReview>, ForgeStorageError>;
+  readonly upsertBranchProtection: (
+    input: UpsertBranchProtectionInput,
+  ) => Effect.Effect<BranchProtectionRule, ForgeStorageError>;
+  readonly listBranchProtections: (
+    repoId: string,
+  ) => Effect.Effect<ReadonlyArray<BranchProtectionRule>, ForgeStorageError>;
+  readonly deleteBranchProtection: (
+    repoId: string,
+    branchPattern: string,
+  ) => Effect.Effect<void, ForgeStorageError>;
+}
+
+export class CollaborationStore extends Context.Service<
+  CollaborationStore,
+  CollaborationStoreShape
+>()("@effect-forge/core/CollaborationStore") {}

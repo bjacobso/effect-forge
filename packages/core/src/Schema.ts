@@ -88,3 +88,35 @@ export const WebhookSchema = Schema.Struct({
   createdAt: Schema.String,
 });
 export type Webhook = typeof WebhookSchema.Type;
+
+export const PullRequestReviewStateSchema = Schema.Literals([
+  "approved",
+  "changes_requested",
+  "commented",
+]);
+export type PullRequestReviewState = typeof PullRequestReviewStateSchema.Type;
+
+export const PullRequestReviewSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  pullNumber: Schema.Number,
+  authorUsername: Schema.String,
+  state: PullRequestReviewStateSchema,
+  body: Schema.String,
+  createdAt: Schema.String,
+});
+export type PullRequestReview = typeof PullRequestReviewSchema.Type;
+
+export const MergeStrategySchema = Schema.Literals(["merge", "squash", "rebase"]);
+export type MergeStrategy = typeof MergeStrategySchema.Type;
+
+export const BranchProtectionRuleSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  branchPattern: Schema.String,
+  requireApprovals: Schema.Number,
+  allowForcePush: Schema.Boolean,
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type BranchProtectionRule = typeof BranchProtectionRuleSchema.Type;
