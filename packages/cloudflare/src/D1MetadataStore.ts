@@ -14,7 +14,7 @@ import {
   type Webhook,
 } from "@effect-forge/core";
 import { Effect, Layer } from "effect";
-import type { D1DatabaseLike } from "./Bindings.js";
+import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
 
 export const D1_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS users (
@@ -168,9 +168,7 @@ const mapComment = (row: Record<string, unknown>): Comment => ({
 
 export const migrateD1Schema = (db: D1DatabaseLike): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: async () => {
-      await db.exec(D1_SCHEMA_SQL);
-    },
+    try: () => execD1Statements(db, D1_SCHEMA_SQL),
     catch: (cause) => new ForgeStorageError({ message: "Failed to migrate D1 schema", cause }),
   });
 

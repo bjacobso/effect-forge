@@ -16,6 +16,21 @@ export interface D1DatabaseLike {
   exec(query: string): Promise<unknown>;
 }
 
+/**
+ * Executes a multi-statement DDL script against Cloudflare D1 (and Miniflare D1)
+ * by preparing and running each semicolon-delimited statement individually.
+ * This avoids Miniflare/D1 `db.exec()` quirks with multi-line SQL statements.
+ */
+export const execD1Statements = async (db: D1DatabaseLike, sql: string): Promise<void> => {
+  const statements = sql
+    .split(";")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const stmt of statements) {
+    await db.prepare(stmt).run();
+  }
+};
+
 export interface R2ObjectBodyLike {
   readonly arrayBuffer: () => Promise<ArrayBuffer>;
   readonly httpMetadata?: { readonly contentType?: string | undefined } | undefined;

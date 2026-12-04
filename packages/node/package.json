@@ -14,9 +14,13 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@effect-forge/cloudflare": "workspace:*",
     "@effect-forge/core": "workspace:*",
     "@effect-forge/git": "workspace:*",
     "@effect-forge/http": "workspace:*"
+  },
+  "devDependencies": {
+    "@effect-forge/ui": "workspace:*"
   },
   "peerDependencies": {
     "effect": "^4.2.0"

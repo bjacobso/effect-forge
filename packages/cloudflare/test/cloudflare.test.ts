@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { BlobStore, CollaborationStore, MetadataStore } from "@effect-forge/core";
+import { BlobStore, CollaborationStore, MetadataStore, MultiTenantStore } from "@effect-forge/core";
+import { FederationStore } from "@effect-forge/federation";
 import {
   buildPack,
   concatBytes,
@@ -14,6 +15,7 @@ import {
   parsePktLines,
   ZERO_OID,
 } from "@effect-forge/git";
+import { PackageIndexStore } from "@effect-forge/registry";
 import { Effect, Exit } from "effect";
 import { describe, expect, it } from "vitest";
 import {
@@ -22,11 +24,15 @@ import {
   type DurableObjectNamespaceLike,
   handleRepoDurableObjectRequest,
   makeD1CollaborationStoreLayer,
+  makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
+  makeD1MultiTenantStoreLayer,
+  makeD1PackageIndexStoreLayer,
   makeDurableObjectGitBackendLayer,
   makeR2BlobStoreLayer,
   makeR2GitObjectStoreLayer,
   makeSqlGitRefStoreLayer,
+  migrateAllD1Schemas,
   migrateD1CollabSchema,
   migrateD1Schema,
   type R2BucketLike,
@@ -578,6 +584,184 @@ describe("D1CollaborationStore", () => {
         Effect.flatMap(CollaborationStore, (c) => c.listBranchProtections("repo-1")),
       );
       expect(remaining.map((r) => r.branchPattern)).toEqual(["main"]);
+    } finally {
+      close();
+    }
+  });
+});
+
+describe("D1MultiTenantStore, D1PackageIndexStore & D1FederationStore", () => {
+  it("migrates all D1 schemas and persists orgs, teams, collaborators, releases, npm packages, and federation state", async () => {
+    const { db, close } = createMockD1();
+    try {
+      await Effect.runPromise(migrateAllD1Schemas(db));
+      // Idempotent second run
+      await Effect.runPromise(migrateAllD1Schemas(db));
+
+      // 1. D1MultiTenantStore
+      const mtLayer = makeD1MultiTenantStoreLayer(db);
+      const runMt = <A, E>(eff: Effect.Effect<A, E, MultiTenantStore>) =>
+        Effect.runPromise(Effect.provide(eff, mtLayer));
+      const runMtExit = <A, E>(eff: Effect.Effect<A, E, MultiTenantStore>) =>
+        Effect.runPromiseExit(Effect.provide(eff, mtLayer));
+
+      const org = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) =>
+          m.createOrg({ name: "Acme", displayName: "Acme Corp", description: "Builders" }),
+        ),
+      );
+      expect(org.name).toBe("Acme");
+
+      const fetchedOrg = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) => m.getOrgByName("acme")),
+      );
+      expect(fetchedOrg.id).toBe(org.id);
+
+      const dupOrg = await runMtExit(
+        Effect.flatMap(MultiTenantStore, (m) => m.createOrg({ name: "ACME" })),
+      );
+      expect(Exit.isFailure(dupOrg)).toBe(true);
+
+      const team = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) =>
+          m.createTeam({ orgId: org.id, name: "core", permission: "write" }),
+        ),
+      );
+      expect(team.members).toEqual([]);
+
+      const teamWithMember = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) => m.addTeamMember(org.id, "CORE", "alice")),
+      );
+      expect(teamWithMember.members).toEqual(["alice"]);
+
+      const teams = await runMt(Effect.flatMap(MultiTenantStore, (m) => m.listTeams(org.id)));
+      expect(teams).toHaveLength(1);
+      expect(teams[0]?.members).toEqual(["alice"]);
+
+      const collab1 = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) => m.upsertCollaborator("repo-1", "bob", "read")),
+      );
+      const collab2 = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) => m.upsertCollaborator("repo-1", "bob", "admin")),
+      );
+      expect(collab2.id).toBe(collab1.id);
+      expect(collab2.permission).toBe("admin");
+
+      const release = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) =>
+          m.createRelease({
+            repoId: "repo-1",
+            tagName: "v1.0.0",
+            title: "First Release",
+            authorUsername: "alice",
+          }),
+        ),
+      );
+      const asset = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) =>
+          m.addReleaseAsset("repo-1", {
+            releaseId: release.id,
+            name: "app.tar.gz",
+            contentType: "application/gzip",
+            size: 1024,
+            blobKey: "releases/repo-1/app.tar.gz",
+          }),
+        ),
+      );
+      expect(asset.name).toBe("app.tar.gz");
+
+      const loadedRelease = await runMt(
+        Effect.flatMap(MultiTenantStore, (m) => m.getRelease("repo-1", release.id)),
+      );
+      expect(loadedRelease.assets).toHaveLength(1);
+      expect(loadedRelease.assets[0]?.blobKey).toBe("releases/repo-1/app.tar.gz");
+
+      // 2. D1PackageIndexStore
+      const pkgLayer = makeD1PackageIndexStoreLayer(db);
+      const runPkg = <A, E>(eff: Effect.Effect<A, E, PackageIndexStore>) =>
+        Effect.runPromise(Effect.provide(eff, pkgLayer));
+
+      expect(
+        await runPkg(Effect.flatMap(PackageIndexStore, (p) => p.getPackument("alice", "demo"))),
+      ).toBeUndefined();
+
+      const packument = {
+        _id: "demo",
+        name: "demo",
+        "dist-tags": { latest: "1.0.0" },
+        versions: { "1.0.0": { name: "demo", version: "1.0.0" } },
+        time: { "1.0.0": new Date().toISOString() },
+      };
+      await runPkg(
+        Effect.flatMap(PackageIndexStore, (p) => p.putPackument("alice", "demo", packument)),
+      );
+      const loadedPkg = await runPkg(
+        Effect.flatMap(PackageIndexStore, (p) => p.getPackument("ALICE", "demo")),
+      );
+      expect(loadedPkg?.["dist-tags"].latest).toBe("1.0.0");
+
+      const pkgNames = await runPkg(
+        Effect.flatMap(PackageIndexStore, (p) => p.listPackages("alice")),
+      );
+      expect(pkgNames).toEqual(["demo"]);
+
+      // 3. D1FederationStore
+      const fedLayer = makeD1FederationStoreLayer(db);
+      const runFed = <A, E>(eff: Effect.Effect<A, E, FederationStore>) =>
+        Effect.runPromise(Effect.provide(eff, fedLayer));
+
+      await runFed(
+        Effect.flatMap(FederationStore, (f) =>
+          f.recordInboxActivity({
+            id: "https://remote.example/activities/1",
+            type: "Follow",
+            actor: "https://remote.example/users/bob",
+            object: "https://local.example/federation/actors/alice",
+            receivedAt: new Date().toISOString(),
+            raw: { type: "Follow", actor: "https://remote.example/users/bob" },
+          }),
+        ),
+      );
+      const inbox = await runFed(Effect.flatMap(FederationStore, (f) => f.listInboxActivities()));
+      expect(inbox).toHaveLength(1);
+      expect(inbox[0]?.type).toBe("Follow");
+
+      await runFed(
+        Effect.flatMap(FederationStore, (f) =>
+          f.addOutboxActivity("alice", { type: "Create", summary: "Opened issue" }),
+        ),
+      );
+      const outbox = await runFed(
+        Effect.flatMap(FederationStore, (f) => f.listOutboxActivities("ALICE")),
+      );
+      expect(outbox).toHaveLength(1);
+
+      await runFed(
+        Effect.flatMap(FederationStore, (f) =>
+          f.addFollower("alice", "https://remote.example/users/bob"),
+        ),
+      );
+      expect(
+        await runFed(Effect.flatMap(FederationStore, (f) => f.listFollowers("alice"))),
+      ).toEqual(["https://remote.example/users/bob"]);
+
+      await runFed(
+        Effect.flatMap(FederationStore, (f) =>
+          f.addStar("alice/demo", "https://remote.example/users/bob"),
+        ),
+      );
+      expect(
+        await runFed(Effect.flatMap(FederationStore, (f) => f.listStars("alice/demo"))),
+      ).toEqual(["https://remote.example/users/bob"]);
+
+      await runFed(
+        Effect.flatMap(FederationStore, (f) =>
+          f.setActorPublicKey("alice", "-----BEGIN PUBLIC KEY-----\nABC\n-----END PUBLIC KEY-----"),
+        ),
+      );
+      expect(
+        await runFed(Effect.flatMap(FederationStore, (f) => f.getActorPublicKey("ALICE"))),
+      ).toContain("BEGIN PUBLIC KEY");
     } finally {
       close();
     }

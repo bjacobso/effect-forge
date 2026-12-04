@@ -6,7 +6,7 @@ import {
   type PullRequestReviewState,
 } from "@effect-forge/core";
 import { Effect, Layer } from "effect";
-import type { D1DatabaseLike } from "./Bindings.js";
+import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
 
 export const D1_COLLAB_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS pull_request_reviews (
@@ -56,9 +56,7 @@ const mapBranchProtection = (row: Record<string, unknown>): BranchProtectionRule
 
 export const migrateD1CollabSchema = (db: D1DatabaseLike): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: async () => {
-      await db.exec(D1_COLLAB_SCHEMA_SQL);
-    },
+    try: () => execD1Statements(db, D1_COLLAB_SCHEMA_SQL),
     catch: (cause) =>
       new ForgeStorageError({ message: "Failed to migrate D1 collaboration schema", cause }),
   });

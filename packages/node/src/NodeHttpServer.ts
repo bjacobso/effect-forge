@@ -2,6 +2,7 @@ import * as http from "node:http";
 import type { ForgeService } from "@effect-forge/core";
 import { makeForgeWebHandler } from "@effect-forge/http";
 import type { Layer } from "effect";
+import type { HttpRouter } from "effect/http";
 
 export interface RunningForgeServer {
   readonly url: string;
@@ -15,11 +16,15 @@ export interface RunningForgeServer {
  */
 export const startNodeForgeServer = async <E>(
   forgeLayer: Layer.Layer<ForgeService, E>,
-  options?: { readonly port?: number; readonly host?: string },
+  options?: {
+    readonly port?: number;
+    readonly host?: string;
+    readonly extraRoutes?: Layer.Layer<never, E, HttpRouter.HttpRouter | ForgeService>;
+  },
 ): Promise<RunningForgeServer> => {
   const host = options?.host ?? "127.0.0.1";
   const port = options?.port ?? 0;
-  const web = makeForgeWebHandler(forgeLayer);
+  const web = makeForgeWebHandler(forgeLayer, options?.extraRoutes);
   await web.ready();
 
   const server = http.createServer(async (req, res) => {

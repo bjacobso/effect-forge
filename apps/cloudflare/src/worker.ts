@@ -1,13 +1,20 @@
 import {
+  ActionsRoutesLive,
+  ActionsServiceLive,
+  InMemoryStepRunnerLive,
+} from "@effect-forge/actions";
+import {
   type D1DatabaseLike,
   type DurableObjectNamespaceLike,
   handleRepoDurableObjectRequest,
   makeD1CollaborationStoreLayer,
+  makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
+  makeD1MultiTenantStoreLayer,
+  makeD1PackageIndexStoreLayer,
   makeDurableObjectGitBackendLayer,
   makeR2BlobStoreLayer,
-  migrateD1CollabSchema,
-  migrateD1Schema,
+  migrateAllD1Schemas,
   type R2BucketLike,
   type SqlStorageLike,
 } from "@effect-forge/cloudflare";
@@ -17,9 +24,12 @@ import {
   LfsServiceLive,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
-import { makeForgeWebHandler } from "@effect-forge/http";
+import { FederationRoutesLive } from "@effect-forge/federation";
+import { ForgeRoutesLive } from "@effect-forge/http";
+import { RegistryRoutesLive } from "@effect-forge/registry";
 import { ForgeUiRoutesLive } from "@effect-forge/ui";
 import { Effect, Layer } from "effect";
+import { HttpRouter } from "effect/http";
 
 export interface ForgeWorkerEnv {
   readonly FORGE_DB: D1DatabaseLike;
@@ -54,14 +64,15 @@ let migrated = false;
 export default {
   async fetch(request: Request, env: ForgeWorkerEnv): Promise<Response> {
     if (!migrated) {
-      await Effect.runPromise(
-        Effect.all([migrateD1Schema(env.FORGE_DB), migrateD1CollabSchema(env.FORGE_DB)]),
-      );
+      await Effect.runPromise(migrateAllD1Schemas(env.FORGE_DB));
       migrated = true;
     }
 
     const d1MetadataLayer = makeD1MetadataStoreLayer(env.FORGE_DB);
     const d1CollabLayer = makeD1CollaborationStoreLayer(env.FORGE_DB);
+    const d1MultiTenantLayer = makeD1MultiTenantStoreLayer(env.FORGE_DB);
+    const d1PackageIndexLayer = makeD1PackageIndexStoreLayer(env.FORGE_DB);
+    const d1FederationLayer = makeD1FederationStoreLayer(env.FORGE_DB);
     const r2BlobLayer = makeR2BlobStoreLayer(env.FORGE_OBJECTS);
     const gitBackendLayer = makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS);
     const authLayer = TokenAuthServiceLive.pipe(Layer.provide(d1MetadataLayer));
@@ -73,6 +84,7 @@ export default {
         Layer.mergeAll(
           d1MetadataLayer,
           d1CollabLayer,
+          d1MultiTenantLayer,
           gitBackendLayer,
           webhookLayer,
           authLayer,
@@ -81,15 +93,28 @@ export default {
       ),
     );
 
+    const actionsLayer = ActionsServiceLive.pipe(Layer.provide(InMemoryStepRunnerLive));
+
     const appLayer = Layer.mergeAll(
       forgeServiceLayer,
       gitBackendLayer,
       lfsLayer,
       authLayer,
       r2BlobLayer,
+      d1PackageIndexLayer,
+      d1FederationLayer,
+      actionsLayer,
     );
 
-    const web = makeForgeWebHandler(appLayer, ForgeUiRoutesLive);
+    const allRoutes = Layer.mergeAll(
+      ForgeRoutesLive,
+      ForgeUiRoutesLive,
+      ActionsRoutesLive,
+      RegistryRoutesLive,
+      FederationRoutesLive,
+    );
+
+    const web = HttpRouter.toWebHandler(allRoutes.pipe(Layer.provide(appLayer)));
     try {
       return await web.handler(request);
     } finally {

@@ -2,6 +2,7 @@ import {
   GitBackend,
   type GitBackendShape,
   type GitError,
+  type GitProtocolOptions,
   GitRefConflictError,
   GitRefStore,
   GitStorageError,
@@ -147,14 +148,24 @@ export const handleRepoDurableObjectRequest = async (
         const service = (url.searchParams.get("service") ?? "git-upload-pack") as
           | "git-upload-pack"
           | "git-receive-pack";
-        const res = await run(Effect.flatMap(GitBackend, (g) => g.infoRefs(repoId, service)));
+        const versionHeader = request.headers.get("x-git-protocol-version");
+        const options: GitProtocolOptions | undefined =
+          versionHeader === "2" ? { protocolVersion: 2 } : undefined;
+        const res = await run(
+          Effect.flatMap(GitBackend, (g) => g.infoRefs(repoId, service, options)),
+        );
         return new Response(new Uint8Array(res.body), {
           headers: { "content-type": res.contentType },
         });
       }
       case "upload-pack": {
         const body = new Uint8Array(await request.arrayBuffer());
-        const res = await run(Effect.flatMap(GitBackend, (g) => g.uploadPack(repoId, body)));
+        const versionHeader = request.headers.get("x-git-protocol-version");
+        const options: GitProtocolOptions | undefined =
+          versionHeader === "2" ? { protocolVersion: 2 } : undefined;
+        const res = await run(
+          Effect.flatMap(GitBackend, (g) => g.uploadPack(repoId, body, options)),
+        );
         return new Response(new Uint8Array(res.body), {
           headers: { "content-type": res.contentType },
         });
@@ -273,12 +284,17 @@ export const makeDurableObjectGitBackendLayer = (
     path: string,
     method: "GET" | "POST",
     body?: Uint8Array,
+    options?: GitProtocolOptions,
   ): Effect.Effect<SmartHttpResponse, GitError> =>
     Effect.tryPromise({
       try: async () => {
+        const headers: Record<string, string> = { "x-repo-id": repoId };
+        if (options?.protocolVersion === 2) {
+          headers["x-git-protocol-version"] = "2";
+        }
         const init: RequestInit = {
           method,
-          headers: { "x-repo-id": repoId },
+          headers,
         };
         if (body !== undefined) {
           init.body = new Uint8Array(body);
@@ -335,9 +351,16 @@ export const makeDurableObjectGitBackendLayer = (
     logCommits: (repoId, refOrOid, limit) => callRpc(repoId, "logCommits", [refOrOid, limit]),
     createCommit: (repoId, input) => callRpc(repoId, "createCommit", [input]),
     mergeRefs: (repoId, input) => callRpc(repoId, "mergeRefs", [input]),
-    infoRefs: (repoId, service) =>
-      callSmartHttp(repoId, `info-refs?service=${encodeURIComponent(service)}`, "GET"),
-    uploadPack: (repoId, requestBody) => callSmartHttp(repoId, "upload-pack", "POST", requestBody),
+    infoRefs: (repoId, service, options) =>
+      callSmartHttp(
+        repoId,
+        `info-refs?service=${encodeURIComponent(service)}`,
+        "GET",
+        undefined,
+        options,
+      ),
+    uploadPack: (repoId, requestBody, options) =>
+      callSmartHttp(repoId, "upload-pack", "POST", requestBody, options),
     receivePack: (repoId, requestBody) =>
       callSmartHttp(repoId, "receive-pack", "POST", requestBody),
   } satisfies GitBackendShape);

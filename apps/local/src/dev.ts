@@ -1,30 +1,50 @@
-import * as http from "node:http";
+import * as path from "node:path";
+import {
+  ActionsRoutesLive,
+  ActionsServiceLive,
+  InMemoryStepRunnerLive,
+} from "@effect-forge/actions";
+import {
+  makeD1CollaborationStoreLayer,
+  makeD1MetadataStoreLayer,
+  makeSqlGitRefStoreLayer,
+  migrateD1CollabSchema,
+  migrateD1Schema,
+} from "@effect-forge/cloudflare";
 import {
   ForgeService,
   ForgeServiceLive,
-  InMemoryBlobStoreLive,
-  InMemoryCollaborationStoreLive,
-  InMemoryMetadataStoreLive,
+  InMemoryMultiTenantStoreLive,
   LfsServiceLive,
   NoopWebhookDispatcherLive,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
+import { FederationRoutesLive } from "@effect-forge/federation";
+import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
 import {
-  GitBackend,
-  InMemoryGitObjectStoreLive,
-  InMemoryGitRefStoreLive,
-  PureTsGitBackendLive,
-} from "@effect-forge/git";
-import { makeForgeWebHandler } from "@effect-forge/http";
+  makeNodeFsBlobStoreLayer,
+  makeNodeFsGitObjectStoreLayer,
+  makeNodeSqliteD1,
+  makeNodeSqliteSqlStorage,
+  startNodeForgeServer,
+} from "@effect-forge/node";
+import { RegistryRoutesLive } from "@effect-forge/registry";
 import { ForgeUiRoutesLive } from "@effect-forge/ui";
 import { Effect, Layer } from "effect";
 
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number.parseInt(process.env.PORT ?? "3000", 10);
+const dataDir = path.resolve(process.env.FORGE_DATA_DIR ?? ".effect-forge");
 
 const seedDemoData = Effect.gen(function* () {
   const forge = yield* ForgeService;
   const git = yield* GitBackend;
+
+  // Skip seeding if demo repo already exists on disk from a previous run
+  const existing = yield* forge.getRepo("ben", "effect-forge-demo").pipe(Effect.result);
+  if (existing._tag === "Success") {
+    return;
+  }
 
   const nowSec = Math.floor(Date.now() / 1000);
   const author = {
@@ -34,12 +54,14 @@ const seedDemoData = Effect.gen(function* () {
     timezone: "+0000",
   };
 
-  yield* forge.createUser({
-    username: "ben",
-    email: "ben@effect-forge.local",
-    displayName: "Ben Jacobson",
-    isAdmin: true,
-  });
+  yield* forge
+    .createUser({
+      username: "ben",
+      email: "ben@effect-forge.local",
+      displayName: "Ben Jacobson",
+      isAdmin: true,
+    })
+    .pipe(Effect.ignore);
 
   const repo = yield* forge.createRepo({
     owner: "ben",
@@ -146,103 +168,81 @@ const seedDemoData = Effect.gen(function* () {
   });
 });
 
-const metadataLayer = InMemoryMetadataStoreLive;
-const collabLayer = InMemoryCollaborationStoreLive;
-const blobLayer = InMemoryBlobStoreLive;
-const gitBackendLayer = PureTsGitBackendLive.pipe(
-  Layer.provide(Layer.merge(InMemoryGitObjectStoreLive, InMemoryGitRefStoreLive)),
-);
-const authLayer = TokenAuthServiceLive.pipe(Layer.provide(metadataLayer));
-const lfsLayer = LfsServiceLive.pipe(Layer.provide(blobLayer));
-
-const forgeServiceLayer = ForgeServiceLive.pipe(
-  Layer.provide(
-    Layer.mergeAll(
-      metadataLayer,
-      collabLayer,
-      gitBackendLayer,
-      NoopWebhookDispatcherLive,
-      authLayer,
-      blobLayer,
-    ),
-  ),
-);
-
-const appLayer = Layer.mergeAll(
-  forgeServiceLayer,
-  gitBackendLayer,
-  lfsLayer,
-  authLayer,
-  blobLayer,
-).pipe(
-  Layer.tap((ctx) =>
-    Effect.provide(seedDemoData, ctx).pipe(
-      Effect.catch((err) => Effect.sync(() => console.error("Failed to seed demo data:", err))),
-    ),
-  ),
-);
-
 const start = async () => {
-  const web = makeForgeWebHandler(appLayer, ForgeUiRoutesLive);
-  await web.ready();
+  const d1Handle = makeNodeSqliteD1(path.join(dataDir, "forge.db"));
+  const refsHandle = makeNodeSqliteSqlStorage(path.join(dataDir, "refs.db"));
 
-  const server = http.createServer(async (req, res) => {
-    try {
-      const origin = `http://${req.headers.host ?? `${host}:${port}`}`;
-      const url = new URL(req.url ?? "/", origin);
-      const chunks: Array<Buffer> = [];
-      for await (const chunk of req) {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-      }
-      const rawBody = Buffer.concat(chunks);
-      const headers = new Headers();
-      for (const [k, v] of Object.entries(req.headers)) {
-        if (v === undefined) continue;
-        if (Array.isArray(v)) {
-          for (const item of v) headers.append(k, item);
-        } else {
-          headers.set(k, v);
-        }
-      }
+  await Effect.runPromise(
+    Effect.all([migrateD1Schema(d1Handle.db), migrateD1CollabSchema(d1Handle.db)]),
+  );
 
-      const method = req.method ?? "GET";
-      const init: RequestInit = { method, headers };
-      if (method !== "GET" && method !== "HEAD" && rawBody.byteLength > 0) {
-        init.body = new Uint8Array(rawBody);
-      }
+  const metadataLayer = makeD1MetadataStoreLayer(d1Handle.db);
+  const collabLayer = makeD1CollaborationStoreLayer(d1Handle.db);
+  const multiTenantLayer = InMemoryMultiTenantStoreLive;
+  const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
+  const gitBackendLayer = PureTsGitBackendLive.pipe(
+    Layer.provide(
+      Layer.merge(
+        makeNodeFsGitObjectStoreLayer(path.join(dataDir, "objects")),
+        makeSqlGitRefStoreLayer(refsHandle.storage),
+      ),
+    ),
+  );
+  const authLayer = TokenAuthServiceLive.pipe(Layer.provide(metadataLayer));
+  const lfsLayer = LfsServiceLive.pipe(Layer.provide(blobLayer));
+  const actionsLayer = ActionsServiceLive.pipe(Layer.provide(InMemoryStepRunnerLive));
 
-      const response = await web.handler(new Request(url.toString(), init));
-      res.statusCode = response.status;
-      response.headers.forEach((value, key) => {
-        res.setHeader(key, value);
-      });
-      const out = Buffer.from(await response.arrayBuffer());
-      res.end(out);
-    } catch (err) {
-      res.statusCode = 500;
-      res.end(String(err));
-    }
-  });
+  const forgeServiceLayer = ForgeServiceLive.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        metadataLayer,
+        collabLayer,
+        multiTenantLayer,
+        gitBackendLayer,
+        NoopWebhookDispatcherLive,
+        authLayer,
+        blobLayer,
+      ),
+    ),
+  );
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, host, () => resolve());
-  });
+  const appLayer = Layer.mergeAll(
+    forgeServiceLayer,
+    gitBackendLayer,
+    lfsLayer,
+    authLayer,
+    blobLayer,
+    multiTenantLayer,
+  ).pipe(
+    Layer.tap((ctx) =>
+      Effect.provide(seedDemoData, ctx).pipe(
+        Effect.catch((err) => Effect.sync(() => console.error("Failed to seed demo data:", err))),
+      ),
+    ),
+  );
 
-  const baseUrl = `http://${host}:${port}`;
+  const extraRoutes = Layer.mergeAll(
+    ForgeUiRoutesLive,
+    ActionsRoutesLive.pipe(Layer.provide(actionsLayer)),
+    RegistryRoutesLive.pipe(Layer.provide(blobLayer)),
+    FederationRoutesLive,
+  );
+
+  const server = await startNodeForgeServer(appLayer, { host, port, extraRoutes });
+
   console.log("");
-  console.log("Effect Forge local dev server is running!");
-  console.log(`  Web UI:     ${baseUrl}`);
-  console.log(`  Demo repo:  ${baseUrl}/ben/effect-forge-demo`);
-  console.log(`  REST API:   ${baseUrl}/api/v1/version`);
-  console.log(`  Git clone:  git clone ${baseUrl}/ben/effect-forge-demo.git`);
+  console.log("Effect Forge local dev server is running (persistent on disk)!");
+  console.log(`  Data dir:   ${dataDir}`);
+  console.log(`  Web UI:     ${server.url}`);
+  console.log(`  Demo repo:  ${server.url}/ben/effect-forge-demo`);
+  console.log(`  REST API:   ${server.url}/api/v1/version`);
+  console.log(`  Git clone:  git clone ${server.url}/ben/effect-forge-demo.git`);
   console.log("");
 
   const shutdown = async () => {
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    await web.dispose();
+    await server.close();
+    d1Handle.close();
+    refsHandle.close();
     process.exit(0);
   };
 
