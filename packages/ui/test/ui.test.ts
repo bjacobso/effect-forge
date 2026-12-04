@@ -61,7 +61,8 @@ describe("@effect-forge/ui SSR components", () => {
 
     expect(html).toContain("<!doctype html>");
     expect(html).toContain("<title data-eui>Explore · effect-forge</title>");
-    expect(html).toContain("prefers-color-scheme: dark");
+    expect(html).toContain("prefers-color-scheme: light");
+    expect(html).toContain('data-theme="light"');
     expect(html).toContain("Ada Lovelace");
     expect(html).toContain("@ada");
     expect(html).toContain("Admin");
@@ -152,9 +153,9 @@ describe("@effect-forge/ui SSR components", () => {
     );
 
     expect(html).toContain("Update greeting");
-    expect(html).toContain("diff-line-hunk");
-    expect(html).toContain("diff-line-del");
-    expect(html).toContain("diff-line-add");
+    expect(html).toContain('data-line="hunk"');
+    expect(html).toContain('data-line="del"');
+    expect(html).toContain('data-line="add"');
     expect(html).toContain("old line");
     expect(html).toContain("new line");
   });
@@ -315,14 +316,14 @@ describe("ForgeUiRoutesLive HTTP SSR routes", () => {
       );
       expect(diffRes.status).toBe(200);
       const diffHtml = await diffRes.text();
-      expect(diffHtml).toContain("diff-line-add");
+      expect(diffHtml).toContain('data-line="add"');
       expect(diffHtml).toContain("src/greet.ts");
 
       // 6. Issues list & detail with comments
       const issuesRes = await handler(new Request("http://localhost/alice/demo/issues?state=open"));
       expect(issuesRes.status).toBe(200);
       const issuesHtml = await issuesRes.text();
-      expect(issuesHtml).toContain("#1 Improve docs");
+      expect(issuesHtml).toMatch(/#1 <\/span>Improve docs/);
       expect(issuesHtml).toContain("docs");
 
       const issueDetailRes = await handler(new Request("http://localhost/alice/demo/issues/1"));
@@ -336,8 +337,8 @@ describe("ForgeUiRoutesLive HTTP SSR routes", () => {
       const pullsRes = await handler(new Request("http://localhost/alice/demo/pulls"));
       expect(pullsRes.status).toBe(200);
       const pullsHtml = await pullsRes.text();
-      expect(pullsHtml).toContain("#2 Add feature module");
-      expect(pullsHtml).toContain("feature -&gt; main");
+      expect(pullsHtml).toMatch(/#2 <\/span>Add feature module/);
+      expect(pullsHtml).toContain("feature → main");
 
       const pullDetailRes = await handler(new Request("http://localhost/alice/demo/pulls/2"));
       expect(pullDetailRes.status).toBe(200);

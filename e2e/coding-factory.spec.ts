@@ -369,7 +369,7 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
     waitUntil: "networkidle",
   });
   await expect(page.getByText("Provision Salesforce config repository")).toBeVisible();
-  await expect(page.locator(".status-success").first()).toBeVisible();
+  await expect(page.locator('[data-status="success"]').first()).toBeVisible();
   await snap("05-commits-status.png");
 
   // 06. Actions Runs (both green success & red failure runs)
@@ -377,8 +377,8 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
     waitUntil: "networkidle",
   });
   await expect(page.getByRole("button", { name: "Dispatch Workflow" })).toBeVisible();
-  await expect(page.locator(".badge-open", { hasText: "success" }).first()).toBeVisible();
-  await expect(page.locator(".badge-closed", { hasText: "failure" }).first()).toBeVisible();
+  await expect(page.locator('[data-tone="success"]', { hasText: "success" }).first()).toBeVisible();
+  await expect(page.locator('[data-tone="danger"]', { hasText: "failure" }).first()).toBeVisible();
   await snap("06-actions-runs.png");
 
   // 07. Actions Run Detail & Step Logs
@@ -388,8 +388,10 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
   );
   await expect(page.getByText("1. Validate JSON schema").first()).toBeVisible();
   await expect(page.getByText("2. Verify config layout").first()).toBeVisible();
-  await expect(page.locator(".log-terminal")).toBeVisible();
-  await expect(page.locator(".log-terminal")).toContainText("Verified acme/salesforce-config");
+  await expect(page.locator("#action-log-terminal")).toBeVisible();
+  await expect(page.locator("#action-log-terminal")).toContainText(
+    "Verified acme/salesforce-config",
+  );
   await snap("07-actions-run-detail.png");
 
   // 08. Pull Request Detail (Checks, Diff, Review, Comment, Merge)
@@ -397,10 +399,20 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
     waitUntil: "networkidle",
   });
   await expect(page.getByText("Add lead scoring metadata config")).toBeVisible();
-  await expect(page.locator(".status-success").first()).toBeVisible();
+  await expect(page.locator('[data-status="success"]').first()).toBeVisible();
   await expect(page.locator('.rune-diff-view[data-diff-mode="split"]').first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Merge Pull Request" })).toBeVisible();
   await snap("08-pull-request.png");
+
+  // 09-11. Light theme: the toggle pins data-theme and persists across navigations.
+  await page.locator("#theme-toggle").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await snap("09-pull-request-light.png");
+  await page.goto(`${harness.baseUrl}/acme/salesforce-config`, { waitUntil: "networkidle" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await snap("10-repo-overview-light.png");
+  await page.goto(`${harness.baseUrl}/ui`, { waitUntil: "networkidle" });
+  await snap("11-ui-zoo-light.png");
 
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);

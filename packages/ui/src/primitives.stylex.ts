@@ -42,18 +42,33 @@ export const primitiveStyles = stylex.create({
     paddingLeft: "8px",
     paddingRight: "10px",
     borderRadius: tokens.radiusPill,
-    color: tokens.textMuted,
+    color: {
+      default: tokens.textMuted,
+      ":hover": tokens.text,
+    },
     textDecoration: "none",
     fontSize: tokens.textSm,
     fontWeight: 500,
     borderWidth: "1px",
     borderStyle: "solid",
     borderColor: "transparent",
-    backgroundColor: "transparent",
+    backgroundColor: {
+      default: "transparent",
+      ":hover": tokens.hover,
+    },
+  },
+  workspaceBrand: {
+    color: tokens.text,
+    fontWeight: 600,
+    paddingLeft: "4px",
+    marginRight: tokens.space2,
   },
   workspaceTabActive: {
     color: tokens.text,
-    backgroundColor: tokens.elevated,
+    backgroundColor: {
+      default: tokens.elevated,
+      ":hover": tokens.elevated,
+    },
     borderColor: tokens.borderStrong,
   },
   letterBadge: {
@@ -260,13 +275,23 @@ export const primitiveStyles = stylex.create({
     fontFamily: tokens.fontMono,
     lineHeight: 1.4,
   },
+  fileTreeRowHover: {
+    backgroundColor: {
+      default: "transparent",
+      ":hover": tokens.hover,
+    },
+    color: {
+      default: tokens.textMuted,
+      ":hover": tokens.text,
+    },
+  },
   fileTreeRowActive: {
     backgroundColor: tokens.elevated,
     color: tokens.text,
   },
   fileTreeChevron: {
-    color: tokens.textFaint,
-    fontSize: "10px",
+    color: tokens.textMuted,
+    fontSize: "11px",
     width: "12px",
     textAlign: "center",
     flexShrink: 0,
@@ -326,14 +351,14 @@ export const primitiveStyles = stylex.create({
     display: "inline-flex",
     alignItems: "center",
     gap: "5px",
-    paddingTop: "2px",
-    paddingBottom: "2px",
+    paddingTop: "1px",
+    paddingBottom: "1px",
     paddingLeft: "7px",
     paddingRight: "7px",
     borderRadius: tokens.radiusPill,
     fontSize: tokens.textXs,
     fontWeight: 500,
-    lineHeight: 1.4,
+    lineHeight: 1.5,
     borderWidth: "1px",
     borderStyle: "solid",
     borderColor: tokens.border,
@@ -343,23 +368,28 @@ export const primitiveStyles = stylex.create({
   },
   badgeAccent: {
     backgroundColor: tokens.accentSubtle,
-    borderColor: tokens.accent,
+    borderColor: "transparent",
     color: tokens.accent,
   },
   badgeSuccess: {
     backgroundColor: tokens.emeraldSubtle,
-    borderColor: tokens.emerald,
+    borderColor: "transparent",
     color: tokens.emerald,
   },
   badgeDanger: {
     backgroundColor: tokens.roseSubtle,
-    borderColor: tokens.rose,
+    borderColor: "transparent",
     color: tokens.rose,
   },
   badgeWarning: {
     backgroundColor: tokens.amberSubtle,
-    borderColor: tokens.amber,
+    borderColor: "transparent",
     color: tokens.amber,
+  },
+  badgeViolet: {
+    backgroundColor: tokens.violetSubtle,
+    borderColor: "transparent",
+    color: tokens.violet,
   },
   badgeMono: {
     fontFamily: tokens.fontMono,
@@ -385,24 +415,49 @@ export const primitiveStyles = stylex.create({
     borderWidth: "1px",
     borderStyle: "solid",
     borderColor: tokens.borderStrong,
-    backgroundColor: tokens.elevated,
-    color: tokens.text,
+    backgroundColor: {
+      default: tokens.elevated,
+      ":hover": tokens.hover,
+    },
+    color: {
+      default: tokens.text,
+      ":hover": tokens.text,
+    },
+    whiteSpace: "nowrap",
   },
   buttonPrimary: {
-    backgroundColor: tokens.accent,
-    borderColor: tokens.accent,
-    color: "#09090b",
+    backgroundColor: {
+      default: tokens.accent,
+      ":hover": tokens.accentHover,
+    },
+    borderColor: "transparent",
+    color: {
+      default: tokens.onAccent,
+      ":hover": tokens.onAccent,
+    },
     fontWeight: 600,
   },
   buttonGhost: {
-    backgroundColor: "transparent",
+    backgroundColor: {
+      default: "transparent",
+      ":hover": tokens.hover,
+    },
     borderColor: "transparent",
-    color: tokens.textMuted,
+    color: {
+      default: tokens.textMuted,
+      ":hover": tokens.text,
+    },
   },
   buttonDanger: {
-    backgroundColor: tokens.roseSubtle,
+    backgroundColor: {
+      default: tokens.roseSubtle,
+      ":hover": tokens.roseSubtle,
+    },
     borderColor: tokens.rose,
-    color: tokens.rose,
+    color: {
+      default: tokens.rose,
+      ":hover": tokens.rose,
+    },
   },
   buttonSm: {
     paddingTop: "3px",
@@ -428,6 +483,18 @@ export const primitiveStyles = stylex.create({
     borderBottomColor: tokens.border,
     flexWrap: "wrap",
   },
+  toolbarLeft: {
+    display: "flex",
+    alignItems: "center",
+    gap: tokens.space2,
+    minWidth: 0,
+  },
+  toolbarRight: {
+    display: "flex",
+    alignItems: "center",
+    gap: tokens.space3,
+    marginLeft: "auto",
+  },
   toolbarGroup: {
     display: "inline-flex",
     alignItems: "center",
@@ -450,7 +517,11 @@ export const primitiveStyles = stylex.create({
     borderRadius: "4px",
     fontSize: tokens.textXs,
     fontWeight: 500,
-    color: tokens.textMuted,
+    fontFamily: tokens.fontSans,
+    color: {
+      default: tokens.textMuted,
+      ":hover": tokens.text,
+    },
     textDecoration: "none",
     backgroundColor: "transparent",
     borderWidth: 0,
@@ -541,6 +612,14 @@ export const primitiveStyles = stylex.create({
     fontSize: tokens.textMono,
     lineHeight: 1.55,
     tableLayout: "fixed",
+  },
+  // Unified rows start with a colspan hunk header, so fixed layout would split
+  // columns evenly; auto layout lets the gutters hug their 44px width.
+  diffTableUnified: {
+    tableLayout: "auto",
+  },
+  diffCodeCellUnified: {
+    width: "100%",
   },
   diffLineNum: {
     width: "44px",

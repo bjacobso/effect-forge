@@ -186,12 +186,12 @@ jobs:
       expect(runRes.status).toBe(200);
       const runHtml = await runRes.text();
       expect(runHtml).toContain("CI");
-      expect(runHtml).toContain("badge-open");
+      expect(runHtml).toContain('data-tone="success"');
       expect(runHtml).toContain("effect-worker");
       expect(runHtml).toContain("1. Greet");
       expect(runHtml).toContain("2. Check");
       expect(runHtml).toContain("hello from effect actions");
-      expect(runHtml).toContain("log-terminal");
+      expect(runHtml).toContain('id="action-log-terminal"');
 
       // 4. Dispatch failing workflow and verify failure badge + stderr log styling
       const failDispatchRes = await handler(
@@ -206,8 +206,8 @@ jobs:
       const failRunRes = await handler(new Request(`http://localhost${failRunLocation}`));
       expect(failRunRes.status).toBe(200);
       const failRunHtml = await failRunRes.text();
-      expect(failRunHtml).toContain("badge-closed");
-      expect(failRunHtml).toContain("log-stderr");
+      expect(failRunHtml).toContain('data-tone="danger"');
+      expect(failRunHtml).toContain('data-stream="stderr"');
       expect(failRunHtml).toContain("intentional test failure");
 
       // 5. Actions list page now displays both runs
@@ -228,7 +228,7 @@ jobs:
       const commitsRes = await handler(new Request("http://localhost/alice/factory/commits/main"));
       expect(commitsRes.status).toBe(200);
       const commitsHtml = await commitsRes.text();
-      expect(commitsHtml).toContain("status-success");
+      expect(commitsHtml).toContain('data-status="success"');
       expect(commitsHtml).toContain("ci/validate: success");
       expect(commitsHtml).toContain('href="/alice/factory/actions/runs/run-1"');
 
@@ -237,11 +237,11 @@ jobs:
       expect(prRes.status).toBe(200);
       const prHtml = await prRes.text();
       expect(prHtml).toContain("Checks");
-      expect(prHtml).toContain("status-failure");
-      expect(prHtml).toContain("ci/validate: failure");
+      expect(prHtml).toContain('data-status="failure"');
+      expect(prHtml).toContain("ci/validate");
       expect(prHtml).toContain('href="/alice/factory/actions/runs/run-2"');
-      expect(prHtml).toContain("status-pending");
-      expect(prHtml).toContain("ci/deploy-preview: pending");
+      expect(prHtml).toContain('data-status="pending"');
+      expect(prHtml).toContain("ci/deploy-preview");
     } finally {
       await dispose();
     }

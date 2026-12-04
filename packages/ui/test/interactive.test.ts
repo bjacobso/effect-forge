@@ -117,7 +117,7 @@ describe("@effect-forge/ui interactive flows & cookie sessions", () => {
     try {
       const loginPageRes = await handler(new Request("http://localhost/login"));
       expect(loginPageRes.status).toBe(200);
-      expect(await loginPageRes.text()).toContain("Sign In to effect-forge");
+      expect(await loginPageRes.text()).toContain("Sign in to effect-forge");
 
       // Invalid user returns 400 with error message
       const badLoginRes = await handler(
@@ -169,7 +169,7 @@ describe("@effect-forge/ui interactive flows & cookie sessions", () => {
         new Request("http://localhost/new", { headers: { cookie } }),
       );
       expect(newFormRes.status).toBe(200);
-      expect(await newFormRes.text()).toContain("Create a New Repository");
+      expect(await newFormRes.text()).toContain("Create a new repository");
 
       const createRes = await handler(
         formRequest(
@@ -209,7 +209,7 @@ describe("@effect-forge/ui interactive flows & cookie sessions", () => {
         new Request("http://localhost/alice/starter/issues/new", { headers: { cookie } }),
       );
       expect(newIssuePage.status).toBe(200);
-      expect(await newIssuePage.text()).toContain("Open New Issue");
+      expect(await newIssuePage.text()).toContain("Open a new issue");
 
       const createIssueRes = await handler(
         formRequest(
@@ -250,7 +250,7 @@ describe("@effect-forge/ui interactive flows & cookie sessions", () => {
       const detailHtml = await detailRes.text();
       expect(detailHtml).toContain("Add dark mode toggle");
       expect(detailHtml).toContain("I can help with this!");
-      expect(detailHtml).toContain("badge-closed");
+      expect(detailHtml).toContain('data-tone="danger"');
       expect(detailHtml).toContain("Reopen Issue");
     } finally {
       await dispose();
@@ -278,7 +278,7 @@ describe("@effect-forge/ui interactive flows & cookie sessions", () => {
       );
       expect(prDetailRes.status).toBe(200);
       const prHtml = await prDetailRes.text();
-      expect(prHtml).toContain("Reviews (1)");
+      expect(prHtml).toMatch(/Reviews<span[^>]*>1<\/span>/);
       expect(prHtml).toContain("@bob");
       expect(prHtml).toContain("approved");
       expect(prHtml).toContain("Ship it!");

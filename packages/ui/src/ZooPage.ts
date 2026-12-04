@@ -9,14 +9,13 @@ import {
   DagCard,
   FileTree,
   LetterBadge,
-  LIGHT_THEME_CLASS,
   PanelCard,
   RUNE_TOKEN_SWATCHES,
   runeStyles,
   SplitPane,
   StatusDot,
-  STYLEX_CSS,
   sxClass,
+  x,
   Terminal,
   Toolbar,
   WorkspaceBar,
@@ -26,131 +25,6 @@ export const ZooPagePropsSchema = Schema.Struct({
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type ZooPageProps = typeof ZooPagePropsSchema.Type;
-
-const ZOO_EXTRA_CSS = `
-.zoo-shell {
-  min-height: 100vh;
-  background: var(--ef-canvas, #0c0c0e);
-  color: var(--ef-text, #ececef);
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  font-size: 13px;
-}
-.zoo-container {
-  max-width: 1320px;
-  margin: 0 auto;
-  padding: 16px 20px 48px;
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-.zoo-hero {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 16px 20px;
-  background: var(--ef-panel, #131316);
-  border: 1px solid var(--ef-border, #26262c);
-  border-radius: 10px;
-}
-.zoo-hero-title {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-.zoo-hero-sub {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--ef-text-muted, #8b8b93);
-}
-.zoo-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-}
-.zoo-section-title {
-  margin: 0;
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--ef-text-muted, #8b8b93);
-}
-.zoo-swatch-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
-  gap: 8px;
-}
-.zoo-swatch {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  background: var(--ef-card, #18181b);
-  border: 1px solid var(--ef-border, #26262c);
-  border-radius: 6px;
-}
-.zoo-swatch-chip {
-  width: 24px;
-  height: 24px;
-  border-radius: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  flex-shrink: 0;
-}
-.zoo-swatch-name {
-  font-size: 12px;
-  font-weight: 500;
-}
-.zoo-swatch-hex {
-  font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  color: var(--ef-text-faint, #63636b);
-}
-.zoo-grid-2 {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-.zoo-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.zoo-col {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.zoo-mono-sample {
-  font-family: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12.5px;
-  color: var(--ef-text, #ececef);
-}
-.zoo-input {
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 6px;
-  border: 1px solid var(--ef-border, #26262c);
-  background: var(--ef-canvas, #0c0c0e);
-  color: var(--ef-text, #ececef);
-  font-size: 12.5px;
-  outline: none;
-  min-width: 210px;
-}
-.zoo-sidebar-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-@media (max-width: 900px) {
-  .zoo-grid-2 {
-    grid-template-columns: 1fr;
-  }
-}
-`;
 
 const SAMPLE_TS_DIFF = `@@ -1,5 +1,6 @@
  import { Effect } from "effect";
@@ -167,55 +41,6 @@ const SAMPLE_TS_DIFF = `@@ -1,5 +1,6 @@
 -  return { id, ok: true };
 +  return { id, ok: true, finishedAt: Date.now() };
  };`;
-
-const ZOO_INTERACTIVE_SCRIPT = `
-(function () {
-  var btn = document.getElementById("theme-toggle");
-  var root = document.documentElement;
-  var lightClass = ${JSON.stringify(LIGHT_THEME_CLASS)};
-  if (btn) {
-    btn.addEventListener("click", function () {
-      var isLight = root.getAttribute("data-theme") === "light";
-      if (isLight) {
-        root.setAttribute("data-theme", "dark");
-        root.classList.remove(lightClass);
-        btn.textContent = "Light theme";
-      } else {
-        root.setAttribute("data-theme", "light");
-        root.classList.add(lightClass);
-        btn.textContent = "Obsidian dark";
-      }
-    });
-  }
-
-  document.querySelectorAll("[data-diff-container]").forEach(function (container) {
-    var splitPane = container.querySelector("[data-diff-mode='split']");
-    var unifiedPane = container.querySelector("[data-diff-mode='unified']");
-    container.querySelectorAll("[data-value]").forEach(function (tab) {
-      tab.addEventListener("click", function (ev) {
-        ev.preventDefault();
-        var mode = tab.getAttribute("data-value");
-        if (splitPane && unifiedPane) {
-          splitPane.style.display = mode === "split" ? "" : "none";
-          unifiedPane.style.display = mode === "unified" ? "" : "none";
-        }
-      });
-    });
-  });
-
-  document.querySelectorAll("[data-file-tree-filter]").forEach(function (input) {
-    input.addEventListener("input", function () {
-      var q = String(input.value || "").toLowerCase();
-      var tree = input.closest("[data-file-tree]");
-      if (!tree) return;
-      tree.querySelectorAll("[data-file-path]").forEach(function (row) {
-        var path = (row.getAttribute("data-file-path") || "").toLowerCase();
-        row.style.display = path.indexOf(q) !== -1 ? "" : "none";
-      });
-    });
-  });
-})();
-`;
 
 const TOKEN_GROUPS: ReadonlyArray<{
   readonly key: "surface" | "border" | "text" | "semantic" | "diff";
@@ -252,8 +77,7 @@ export const ZooPageComponent = Html.component({
   view: (h) => {
     const { currentUser } = h.props;
 
-    return h.div.class("zoo-shell").children(
-      h.el("style").children(`${STYLEX_CSS}\n${ZOO_EXTRA_CSS}`),
+    return h.div.class(x("page")).children(
       WorkspaceBar(h, {
         brand: "effect-forge",
         brandHref: "/",
@@ -265,30 +89,23 @@ export const ZooPageComponent = Html.component({
           { label: "Tests", href: "#zoo-checks", badge: "T", status: "success" },
           { label: "Queue", href: "#zoo-dag", badge: "Q", status: "pending" },
         ],
-        right: [
-          ...(currentUser ? [Badge(h, { label: `@${currentUser}`, mono: true })] : []),
-          h.button
-            .attr("id", "theme-toggle")
-            .attr("type", "button")
-            .class(sxClass(runeStyles.button, runeStyles.buttonSm))
-            .children("Light theme"),
-        ],
+        right: currentUser ? [Badge(h, { label: `@${currentUser}`, mono: true })] : [],
       }),
-      h.main.class("zoo-container").children(
+      h.main.class(x("zooContainer")).children(
         // Hero Header
         h.section
-          .class("zoo-hero")
+          .class(x("zooHero"))
           .children(
             h.div.children(
-              h.h1.class("zoo-hero-title").children("OpenCode / Anomaly Rune Design System"),
+              h.h1.class(x("zooHeroTitle")).children("OpenCode / Anomaly Rune Design System"),
               h.p
-                .class("zoo-hero-sub")
+                .class(x("zooHeroSub"))
                 .children(
                   "Dense obsidian developer chrome powered by StyleX atomic CSS and effect/ui SSR primitives — zero runtime CSS-in-JS overhead, Cloudflare Workers safe.",
                 ),
             ),
             h.div
-              .class("zoo-row")
+              .class(x("zooRow"))
               .children(
                 Badge(h, { label: "StyleX", tone: "accent", mono: true }),
                 Badge(h, { label: "effect/ui", tone: "success", mono: true }),
@@ -299,33 +116,33 @@ export const ZooPageComponent = Html.component({
         // 1. Surface & Color Token Swatches
         h.section.attr("id", "zoo-tokens").children(
           h.div
-            .class("zoo-section-head")
+            .class(x("zooSectionHead"))
             .children(
-              h.h2.class("zoo-section-title").children("Surface & Color Tokens"),
+              h.h2.class(x("zooSectionTitle")).children("Surface & Color Tokens"),
               Badge(h, { label: `${RUNE_TOKEN_SWATCHES.length} tokens`, mono: true }),
             ),
           PanelCard(h, {
-            body: h.div.class("zoo-col").children(
+            body: h.div.class(x("zooCol")).children(
               ...TOKEN_GROUPS.map((group) => {
                 const swatches = RUNE_TOKEN_SWATCHES.filter((s) => s.group === group.key);
                 return h.div
-                  .class("zoo-col")
+                  .class(x("zooCol"))
                   .children(
-                    h.span.class("zoo-section-title").children(group.label),
+                    h.span.class(x("zooSectionTitle")).children(group.label),
                     h.div
-                      .class("zoo-swatch-grid")
+                      .class(x("zooSwatchGrid"))
                       .children(
                         ...swatches.map((swatch) =>
                           h.div
-                            .class("zoo-swatch")
+                            .class(x("zooSwatch"))
                             .children(
                               h.span
-                                .class("zoo-swatch-chip")
+                                .class(x("zooSwatchChip"))
                                 .attr("style", `background:${swatch.cssVar};`),
                               h.div.children(
-                                h.div.class("zoo-swatch-name").children(swatch.name),
+                                h.div.class(x("zooSwatchName")).children(swatch.name),
                                 h.div
-                                  .class("zoo-swatch-hex")
+                                  .class(x("zooSwatchHex"))
                                   .children(`${swatch.dark} / ${swatch.light}`),
                               ),
                             ),
@@ -340,32 +157,28 @@ export const ZooPageComponent = Html.component({
         // 2. Typography Specimens & 3. Interactive Controls
         h.section
           .attr("id", "zoo-typography")
-          .class("zoo-grid-2")
+          .class(x("zooGrid2"))
           .children(
             PanelCard(h, {
               title: "Typography Specimens",
               headerRight: Badge(h, { label: "Inter + JetBrains Mono", mono: true }),
               body: h.div
-                .class("zoo-col")
+                .class(x("zooCol"))
                 .children(
+                  h.div.class(x("pageTitle")).children("Heading · Dense Developer Chrome"),
+                  h.div.children("Body 13px · High-signal metadata, crisp 1px hairline borders."),
                   h.div
-                    .attr("style", "font-size:18px;font-weight:600;letter-spacing:-0.02em;")
-                    .children("Heading · Dense Developer Chrome"),
-                  h.div
-                    .attr("style", "font-size:13px;color:var(--ef-text,#ececef);")
-                    .children("Body 13px · High-signal metadata, crisp 1px hairline borders."),
-                  h.div
-                    .attr("style", "font-size:12px;color:var(--ef-text-muted,#8b8b93);")
+                    .class(x("muted", "small"))
                     .children("Muted 12px · Secondary labels, timestamps, and commit subtitles."),
                   h.div
-                    .class("zoo-row")
+                    .class(x("zooRow"))
                     .children(
-                      h.code.class("zoo-mono-sample").children("af05fba"),
-                      h.code.class("zoo-mono-sample").children("8413406"),
+                      h.code.class(x("zooMonoSample")).children("af05fba"),
+                      h.code.class(x("zooMonoSample")).children("8413406"),
                       h.span.class(sxClass(runeStyles.diffStatAdd)).children("+68"),
                       h.span.class(sxClass(runeStyles.diffStatDel)).children("-6"),
                       h.code
-                        .class("zoo-mono-sample")
+                        .class(x("zooMonoSample"))
                         .children("pnpm --filter @effect-forge/ui build"),
                     ),
                 ),
@@ -379,10 +192,10 @@ export const ZooPageComponent = Html.component({
                 ],
               }),
               body: h.div
-                .class("zoo-col")
+                .class(x("zooCol"))
                 .children(
                   h.div
-                    .class("zoo-row")
+                    .class(x("zooRow"))
                     .children(
                       Button(h, { label: "Primary", variant: "primary" }),
                       Button(h, { label: "Secondary", variant: "secondary" }),
@@ -391,16 +204,17 @@ export const ZooPageComponent = Html.component({
                       Button(h, { label: "Small", variant: "secondary", size: "sm" }),
                     ),
                   h.div
-                    .class("zoo-row")
+                    .class(x("zooRow"))
                     .children(
                       Badge(h, { label: "default" }),
                       Badge(h, { label: "accent", tone: "accent", dot: "running" }),
                       Badge(h, { label: "success", tone: "success", dot: "success" }),
                       Badge(h, { label: "warning", tone: "warning", dot: "pending" }),
                       Badge(h, { label: "danger", tone: "danger", dot: "failure" }),
+                      Badge(h, { label: "merged", tone: "violet" }),
                     ),
                   h.div
-                    .class("zoo-row")
+                    .class(x("zooRow"))
                     .children(
                       LetterBadge(h, "L"),
                       LetterBadge(h, "H"),
@@ -412,7 +226,7 @@ export const ZooPageComponent = Html.component({
                       StatusDot(h, "failure"),
                       StatusDot(h, "muted"),
                       h.input
-                        .class("zoo-input")
+                        .class(x("formInput", "zooInputWidth"))
                         .attr("type", "text")
                         .attr("placeholder", "Filter workflows or branches..."),
                     ),
@@ -423,13 +237,13 @@ export const ZooPageComponent = Html.component({
         // 4. Floating Split-Pane Workspace Preview (Checks + FileTree + Split/Unified Diff)
         h.section.attr("id", "zoo-checks").children(
           h.div
-            .class("zoo-section-head")
+            .class(x("zooSectionHead"))
             .children(
-              h.h2.class("zoo-section-title").children("Floating Split-Pane Workspace Preview"),
+              h.h2.class(x("zooSectionTitle")).children("Floating Split-Pane Workspace Preview"),
               Badge(h, { label: "8px gutter · 2-col", mono: true }),
             ),
           SplitPane(h, {
-            sidebar: h.div.class("zoo-sidebar-stack").children(
+            sidebar: h.div.class(x("stack")).children(
               ChecksCard(h, {
                 title: "Checks",
                 summary: "2 passed · 1 running · 1 failed",
@@ -522,7 +336,7 @@ export const ZooPageComponent = Html.component({
         // 5. Workflow DAG Card & Terminal Log Stream
         h.section
           .attr("id", "zoo-dag")
-          .class("zoo-grid-2")
+          .class(x("zooGrid2"))
           .children(
             DagCard(h, {
               title: "Workflow DAG",
@@ -575,7 +389,6 @@ export const ZooPageComponent = Html.component({
             }),
           ),
       ),
-      h.el("script").children(ZOO_INTERACTIVE_SCRIPT),
     );
   },
 });

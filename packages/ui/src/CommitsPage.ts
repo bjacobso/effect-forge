@@ -3,7 +3,18 @@ import { Schema, TextDiff } from "effect";
 import { Head } from "effect/ui";
 import type { View } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
-import { pageShell } from "./Layout.js";
+import { renderMultiFileDiff } from "./DiffRenderer.js";
+import { formatTimestamp as formatIso, pageShell, pluralize } from "./Layout.js";
+import {
+  Badge,
+  type BadgeTone,
+  Button,
+  EmptyState,
+  PanelCard,
+  PillGroup,
+  type RuneStatus,
+  x,
+} from "./primitives.js";
 
 export const CommitStatusViewSchema = Schema.Struct({
   context: Schema.String,
@@ -25,37 +36,36 @@ export const CommitViewSchema = Schema.Struct({
 });
 export type CommitView = typeof CommitViewSchema.Type;
 
-const commitStatusClass = (state: CommitStatusView["state"]): string => {
+const commitStatusTone = (state: CommitStatusView["state"]): BadgeTone => {
   switch (state) {
     case "success":
-      return "status-pill status-success";
+      return "success";
     case "failure":
     case "error":
-      return "status-pill status-failure";
+      return "danger";
     case "pending":
-      return "status-pill status-pending";
+      return "warning";
   }
 };
+
+const commitStatusDot = (state: CommitStatusView["state"]): RuneStatus =>
+  state === "success" ? "success" : state === "pending" ? "pending" : "failure";
 
 export const renderCommitStatuses = <Msg>(
   h: Html.H<Msg>,
   statuses: ReadonlyArray<CommitStatusView>,
 ): View.Content<Msg> | undefined => {
   if (statuses.length === 0) return undefined;
-  return h.span.class("status-list").children(
+  return h.span.class(x("inlineRow")).children(
     ...statuses.map((st) => {
       const label = `${st.context}: ${st.state}`;
-      const cls = commitStatusClass(st.state);
-      return st.targetUrl
-        ? h.a
-            .class(cls)
-            .attr("href", st.targetUrl)
-            .attr("title", st.description || label)
-            .children(label)
-        : h.span
-            .class(cls)
-            .attr("title", st.description || label)
-            .children(label);
+      return Badge(h, {
+        label,
+        tone: commitStatusTone(st.state),
+        dot: commitStatusDot(st.state),
+        href: st.targetUrl ?? undefined,
+        title: st.description || label,
+      });
     }),
   );
 };
@@ -84,88 +94,23 @@ export const computeUnifiedDiff = (path: string, before: string, after: string):
     toFile: `b/${path}`,
   });
 
-const formatTimestamp = (unixSeconds: number): string => {
-  const date = new Date(unixSeconds * 1000);
-  return Number.isNaN(date.getTime())
-    ? String(unixSeconds)
-    : date.toISOString().slice(0, 19).replace("T", " ") + " UTC";
-};
-
-const statusBadgeClass = (status: DiffFileView["status"]): string => {
-  switch (status) {
-    case "added":
-      return "badge badge-open";
-    case "deleted":
-      return "badge badge-closed";
-    case "modified":
-      return "badge badge-accent";
-  }
-};
+const formatTimestamp = (unixSeconds: number): string => formatIso(unixSeconds * 1000);
 
 export const renderUnifiedDiffView = <Msg>(
   h: Html.H<Msg>,
   files: ReadonlyArray<DiffFileView>,
-): View.Content<Msg> => {
-  if (files.length === 0) {
-    return h.div
-      .class("card")
-      .children(h.div.class("empty-state").children("No file differences to display."));
-  }
-
-  return h.div.class("diff-list").children(
-    ...files.map((file) => {
-      const rawLines = file.unifiedDiff.replace(/\r\n/g, "\n").split("\n");
-      if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
-        rawLines.pop();
-      }
-      const visibleLines = rawLines.filter(
-        (line) => !line.startsWith("--- ") && !line.startsWith("+++ "),
+): View.Content<Msg> =>
+  files.length === 0
+    ? PanelCard(h, { noPadding: true, body: EmptyState(h, "No file differences to display.") })
+    : renderMultiFileDiff(
+        h,
+        files.map((file, idx) => ({
+          path: file.path,
+          status: file.status,
+          unifiedDiff: file.unifiedDiff,
+          id: `commit-diff-${idx}`,
+        })),
       );
-
-      return h.section.class("card").children(
-        h.div
-          .class("card-header")
-          .children(
-            h.span.class("mono").children(file.path),
-            h.span.class(statusBadgeClass(file.status)).children(file.status),
-          ),
-        visibleLines.length === 0
-          ? h.div.class("empty-state").children("Binary or empty diff.")
-          : h.table.class("diff-table").children(
-              h.tbody.children(
-                ...visibleLines.map((line) => {
-                  if (line.startsWith("@@")) {
-                    return h.tr
-                      .class("diff-line-hunk")
-                      .children(h.td.class("diff-gutter").children("@@"), h.td.children(line));
-                  }
-                  if (line.startsWith("+")) {
-                    return h.tr
-                      .class("diff-line-add")
-                      .children(
-                        h.td.class("diff-gutter").children("+"),
-                        h.td.children(line.slice(1) || " "),
-                      );
-                  }
-                  if (line.startsWith("-")) {
-                    return h.tr
-                      .class("diff-line-del")
-                      .children(
-                        h.td.class("diff-gutter").children("-"),
-                        h.td.children(line.slice(1) || " "),
-                      );
-                  }
-                  return h.tr.children(
-                    h.td.class("diff-gutter").children(" "),
-                    h.td.children(line.startsWith(" ") ? line.slice(1) || " " : line || " "),
-                  );
-                }),
-              ),
-            ),
-      );
-    }),
-  );
-};
 
 export const CommitsPageComponent = Html.component({
   name: "CommitsPage",
@@ -184,6 +129,7 @@ export const CommitsPageComponent = Html.component({
   view: (h) => {
     const { repo, ref, branches, commits, selectedDiffOid, diffFiles, currentUser } = h.props;
     const branchList = branches.includes(ref) ? branches : [ref, ...branches];
+    const base = `/${repo.owner}/${repo.name}`;
 
     return pageShell(h, {
       currentUser: currentUser ?? null,
@@ -197,77 +143,81 @@ export const CommitsPageComponent = Html.component({
       },
       breadcrumbs: [
         { label: "Explore", href: "/" },
-        { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
+        { label: `${repo.owner}/${repo.name}`, href: base },
         { label: `Commits (${ref})` },
       ],
-      content: h.div.children(
-        h.div.class("toolbar").children(
-          h.div.class("branch-selector").children(
-            h.span.class("muted").children("Branch:"),
-            ...branchList.map((branch) =>
-              h.a
-                .class(branch === ref ? "branch-pill active" : "branch-pill")
-                .attr("href", `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(branch)}`)
-                .children(branch),
-            ),
+      content: h.div.class(x("stack")).children(
+        h.div.class(x("pageToolbar")).children(
+          PillGroup(
+            h,
+            "Branch",
+            branchList.map((branch) => ({
+              label: branch,
+              href: `${base}/commits/${encodeURIComponent(branch)}`,
+              active: branch === ref,
+              mono: true,
+            })),
           ),
-          h.span.class("muted").children(`${commits.length} commits`),
+          h.span.class(x("muted")).children(pluralize(commits.length, "commit")),
         ),
         selectedDiffOid !== null
-          ? h.div.children(
-              h.div.class("toolbar").children(
+          ? h.div.class(x("stack")).children(
+              h.div.class(x("spread")).children(
                 h.strong.children(`Diff for commit ${selectedDiffOid.slice(0, 7)}`),
-                h.a
-                  .class("btn")
-                  .attr("href", `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(ref)}`)
-                  .children("Close Diff"),
+                Button(h, {
+                  label: "Close Diff",
+                  href: `${base}/commits/${encodeURIComponent(ref)}`,
+                  size: "sm",
+                }),
               ),
               renderUnifiedDiffView(h, diffFiles),
             )
           : undefined,
-        h.section.class("card").children(
-          h.div.class("card-header").children("Commit History"),
-          commits.length === 0
-            ? h.div.class("empty-state").children("No commits on this ref yet.")
-            : h.ul.class("list").children(
-                ...commits.map((commit) => {
-                  const [subject = "(no message)", ...rest] = commit.message.trim().split("\n");
-                  const body = rest.join("\n").trim();
-                  const statuses = commit.statuses ?? [];
-                  return h.li.class("list-item").children(
-                    h.div.children(
-                      h.div.children(
-                        h.strong.children(subject),
-                        statuses.length > 0 ? " " : undefined,
-                        renderCommitStatuses(h, statuses),
-                      ),
-                      body ? h.pre.class("muted mono").children(body) : undefined,
+        PanelCard(h, {
+          title: "Commit History",
+          noPadding: true,
+          body:
+            commits.length === 0
+              ? EmptyState(h, "No commits on this ref yet.")
+              : h.ul.class(x("list")).children(
+                  ...commits.map((commit) => {
+                    const [subject = "(no message)", ...rest] = commit.message.trim().split("\n");
+                    const body = rest.join("\n").trim();
+                    const statuses = commit.statuses ?? [];
+                    return h.li.class(x("listItem")).children(
                       h.div
-                        .class("muted")
+                        .class(x("listItemMain"))
                         .children(
-                          `${commit.authorName} <${commit.authorEmail}> · ${formatTimestamp(commit.authorTimestamp)}`,
+                          h.div
+                            .class(x("inlineRow"))
+                            .children(
+                              h.span.class(x("strong")).children(subject),
+                              renderCommitStatuses(h, statuses),
+                            ),
+                          body ? h.pre.class(x("muted", "mono")).children(body) : undefined,
+                          h.div
+                            .class(x("listItemMeta"))
+                            .children(
+                              `${commit.authorName} <${commit.authorEmail}> · ${formatTimestamp(commit.authorTimestamp)}`,
+                            ),
                         ),
-                    ),
-                    h.div.class("branch-selector").children(
-                      h.a
-                        .class("branch-pill")
-                        .attr(
-                          "href",
-                          `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(ref)}?diff=${encodeURIComponent(commit.oid)}`,
-                        )
-                        .children(`Diff ${commit.oid.slice(0, 7)}`),
-                      h.a
-                        .class("branch-pill")
-                        .attr(
-                          "href",
-                          `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(commit.oid)}`,
-                        )
-                        .children("Tree"),
-                    ),
-                  );
-                }),
-              ),
-        ),
+                      h.div.class(x("inlineRow")).children(
+                        Button(h, {
+                          label: `Diff ${commit.oid.slice(0, 7)}`,
+                          href: `${base}/commits/${encodeURIComponent(ref)}?diff=${encodeURIComponent(commit.oid)}`,
+                          size: "sm",
+                        }),
+                        Button(h, {
+                          label: "Tree",
+                          href: `${base}/tree/${encodeURIComponent(commit.oid)}`,
+                          size: "sm",
+                          variant: "ghost",
+                        }),
+                      ),
+                    );
+                  }),
+                ),
+        }),
       ),
     });
   },
