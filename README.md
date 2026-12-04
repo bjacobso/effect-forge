@@ -8,7 +8,7 @@ See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full layered architecture and d
 
 ## UI Showcase (`effect/ui` + StyleX)
 
-The web UI is server-rendered with **`effect/ui`** and compiled **StyleX** atomic CSS (obsidian dark default + light theme toggle, zero runtime Babel/Node deps, 100% Cloudflare Workers safe). Visit **`GET /ui`** on any running instance to inspect the interactive **Design System Zoo**.
+The web UI is server-rendered with **`effect/ui`** and compiled **StyleX** atomic CSS — every page is styled from one token set (obsidian dark + light themes that follow the OS preference, with a persisted toggle), zero runtime Babel/Node deps, 100% Cloudflare Workers safe. Visit **`GET /ui`** on any running instance to inspect the interactive **Design System Zoo**.
 
 ### Design System Zoo (`/ui`)
 
@@ -18,13 +18,17 @@ The web UI is server-rendered with **`effect/ui`** and compiled **StyleX** atomi
 
 ![Repository Browser](./docs/screenshots/repo-browser.png)
 
-### Pull Request Workspace (Checks, Git Changes & Side-by-Side Split Diff)
+### Pull Request Workspace (Checks, Changed Files & Split / Unified Diffs)
 
 ![Pull Request Split Diff](./docs/screenshots/pr-split-diff.png)
 
-### Coding Factory Actions Run (Job DAG & Live SSE Terminal Logs)
+### Coding Factory Actions Run (Jobs, Steps & Live SSE Logs)
 
 ![Actions Run & Logs](./docs/screenshots/actions-run.png)
+
+### Light Theme
+
+![Pull Request in light theme](./docs/screenshots/pr-light.png)
 
 ## Packages & Apps
 
