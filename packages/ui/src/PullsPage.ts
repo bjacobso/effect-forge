@@ -7,13 +7,18 @@ import {
 import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
-import {
-  CommitStatusViewSchema,
-  DiffFileViewSchema,
-  renderCommitStatuses,
-  renderUnifiedDiffView,
-} from "./CommitsPage.js";
+import { CommitStatusViewSchema, DiffFileViewSchema, renderCommitStatuses } from "./CommitsPage.js";
+import { countDiffStats, renderMultiFileDiff } from "./DiffRenderer.js";
 import { pageShell, renderMarkdown } from "./Layout.js";
+import {
+  type CheckRowItem,
+  ChecksCard,
+  FileTree,
+  type FileTreeItem,
+  PanelCard,
+  type RuneStatus,
+  SplitPane,
+} from "./primitives.js";
 
 const prStateBadgeClass = (state: "open" | "closed" | "merged"): string => {
   switch (state) {
@@ -23,6 +28,18 @@ const prStateBadgeClass = (state: "open" | "closed" | "merged"): string => {
       return "badge badge-merged";
     case "closed":
       return "badge badge-closed";
+  }
+};
+
+const toRuneStatus = (state: "pending" | "success" | "failure" | "error"): RuneStatus => {
+  switch (state) {
+    case "success":
+      return "success";
+    case "failure":
+    case "error":
+      return "failure";
+    case "pending":
+      return "pending";
   }
 };
 
@@ -90,10 +107,10 @@ export const PullsListPageComponent = Html.component({
           ),
           h.span.class("muted").children(`${pulls.length} pull requests`),
         ),
-        h.section
-          .class("card")
-          .children(
-            h.div.class("card-header").children("Pull Requests"),
+        PanelCard(h, {
+          title: "Pull Requests",
+          noPadding: true,
+          body:
             pulls.length === 0
               ? h.div.class("empty-state").children("No pull requests match this filter.")
               : h.ul
@@ -122,7 +139,7 @@ export const PullsListPageComponent = Html.component({
                         ),
                     ),
                   ),
-          ),
+        }),
       ),
     });
   },
@@ -160,6 +177,30 @@ export const PullDetailPageComponent = Html.component({
     const pullHref = `/${repo.owner}/${repo.name}/pulls/${pull.number}`;
     const mergeAction = `${pullHref}/merge`;
 
+    let totalAdditions = 0;
+    let totalDeletions = 0;
+    const treeItems: Array<FileTreeItem> = diffFiles.map((file, idx) => {
+      const stats = countDiffStats(file.unifiedDiff);
+      totalAdditions += stats.additions;
+      totalDeletions += stats.deletions;
+      return {
+        path: file.path,
+        name: file.path,
+        kind: "file",
+        active: idx === 0,
+        status: file.status === "added" ? "A" : file.status === "deleted" ? "D" : "M",
+        href: `#pr-diff-${idx}`,
+      };
+    });
+
+    const checkRows: Array<CheckRowItem> = commitStatuses.map((st) => ({
+      title: st.context,
+      subtitle: st.description || st.state,
+      status: toRuneStatus(st.state),
+      meta: st.state,
+      ...(st.targetUrl ? { href: st.targetUrl } : {}),
+    }));
+
     return pageShell(h, {
       currentUser: currentUser ?? null,
       repo: {
@@ -192,178 +233,209 @@ export const PullDetailPageComponent = Html.component({
                   h.span
                     .class("muted")
                     .children(`Opened by @${pull.authorUsername} on ${pull.createdAt}`),
+                  commitStatuses.length > 0 ? renderCommitStatuses(h, commitStatuses) : undefined,
                 ),
             ),
           ),
-        h.article
-          .class("comment-card")
-          .children(
-            h.div
-              .class("comment-header")
-              .children(
-                h.strong.children(`@${pull.authorUsername}`),
-                h.span.class("muted").children(pull.createdAt),
-              ),
-            h.div
-              .class("comment-body")
-              .children(
-                pull.body.trim().length > 0
-                  ? renderMarkdown(h, pull.body)
-                  : h.p.class("muted").children("No description provided."),
-              ),
-          ),
-        commitStatuses.length > 0
-          ? h.section
-              .class("card")
+        SplitPane(h, {
+          sidebar: [
+            ChecksCard(h, {
+              title: "Checks",
+              summary:
+                commitStatuses.length === 0
+                  ? "No checks"
+                  : `${commitStatuses.filter((s) => s.state === "success").length}/${commitStatuses.length} passed`,
+              checks:
+                checkRows.length > 0
+                  ? checkRows
+                  : [
+                      {
+                        title: "No CI checks yet",
+                        subtitle: "Push a workflow in .forge/workflows/",
+                        status: "muted",
+                      },
+                    ],
+            }),
+            FileTree(h, {
+              title: "Git changes",
+              additions: totalAdditions,
+              deletions: totalDeletions,
+              items: treeItems,
+              showFilter: true,
+              filterPlaceholder: "Filter changed files...",
+            }),
+          ],
+          main: [
+            h.article
+              .class("comment-card")
               .children(
                 h.div
-                  .class("card-header")
+                  .class("comment-header")
                   .children(
-                    h.span.children("Checks"),
-                    h.span.class("badge").children(`${commitStatuses.length}`),
+                    h.strong.children(`@${pull.authorUsername}`),
+                    h.span.class("muted").children(pull.createdAt),
                   ),
-                h.div.class("card-body").children(renderCommitStatuses(h, commitStatuses)),
-              )
-          : undefined,
-        pull.state === "open"
-          ? h.section.class("card").children(
-              h.div.class("card-header").children("Merge Pull Request"),
-              h.div.class("card-body").children(
-                h.form
-                  .attr("method", "post")
-                  .attr("action", mergeAction)
+                h.div
+                  .class("comment-body")
                   .children(
-                    h.p
-                      .class("muted")
-                      .children(`Merge ${shortRef(pull.headRef)} into ${shortRef(pull.baseRef)}.`),
-                    h.button
-                      .class("btn btn-primary")
-                      .attr("type", "submit")
-                      .children("Merge Pull Request"),
+                    pull.body.trim().length > 0
+                      ? renderMarkdown(h, pull.body)
+                      : h.p.class("muted").children("No description provided."),
                   ),
               ),
-            )
-          : pull.mergeCommitOid
-            ? h.section
-                .class("card")
-                .children(
-                  h.div
-                    .class("card-body")
+            pull.state === "open"
+              ? PanelCard(h, {
+                  title: "Merge Pull Request",
+                  body: h.form
+                    .attr("method", "post")
+                    .attr("action", mergeAction)
                     .children(
+                      h.p
+                        .class("muted")
+                        .children(
+                          `Merge ${shortRef(pull.headRef)} into ${shortRef(pull.baseRef)}.`,
+                        ),
+                      h.button
+                        .class("btn btn-primary")
+                        .attr("type", "submit")
+                        .children("Merge Pull Request"),
+                    ),
+                })
+              : pull.mergeCommitOid
+                ? PanelCard(h, {
+                    body: h.div.children(
                       h.span.class("badge badge-merged").children("Merged"),
                       " ",
                       h.span
                         .class("mono muted")
                         .children(`Merge commit: ${pull.mergeCommitOid.slice(0, 12)}`),
                     ),
+                  })
+                : undefined,
+            diffFiles.length > 0
+              ? h.section.children(
+                  h.h3.children(`Files Changed (${diffFiles.length})`),
+                  renderMultiFileDiff(
+                    h,
+                    diffFiles.map((f, idx) => ({
+                      path: f.path,
+                      status: f.status,
+                      unifiedDiff: f.unifiedDiff,
+                      id: `pr-diff-${idx}`,
+                    })),
+                    { defaultMode: "split" },
+                  ),
                 )
-            : undefined,
-        diffFiles.length > 0
-          ? h.section.children(
-              h.h3.children(`Files Changed (${diffFiles.length})`),
-              renderUnifiedDiffView(h, diffFiles),
-            )
-          : undefined,
-        h.section.children(
-          h.h3.children(`Reviews (${reviews.length})`),
-          reviews.length === 0
-            ? h.div.class("card").children(h.div.class("empty-state").children("No reviews yet."))
-            : h.div.children(
-                ...reviews.map((review) =>
-                  h.article
-                    .class("comment-card")
-                    .children(
-                      h.div
-                        .class("comment-header")
+              : undefined,
+            h.section.children(
+              h.h3.children(`Reviews (${reviews.length})`),
+              reviews.length === 0
+                ? PanelCard(h, {
+                    noPadding: true,
+                    body: h.div.class("empty-state").children("No reviews yet."),
+                  })
+                : h.div.children(
+                    ...reviews.map((review) =>
+                      h.article
+                        .class("comment-card")
                         .children(
-                          h.span.children(
-                            h.strong.children(`@${review.authorUsername}`),
-                            " ",
-                            h.span
-                              .class(
-                                review.state === "approved"
-                                  ? "badge badge-open"
-                                  : review.state === "changes_requested"
-                                    ? "badge badge-closed"
-                                    : "badge",
-                              )
-                              .children(review.state),
+                          h.div
+                            .class("comment-header")
+                            .children(
+                              h.span.children(
+                                h.strong.children(`@${review.authorUsername}`),
+                                " ",
+                                h.span
+                                  .class(
+                                    review.state === "approved"
+                                      ? "badge badge-open"
+                                      : review.state === "changes_requested"
+                                        ? "badge badge-closed"
+                                        : "badge",
+                                  )
+                                  .children(review.state),
+                              ),
+                              h.span.class("muted").children(review.createdAt),
+                            ),
+                          review.body.trim().length > 0
+                            ? h.div.class("comment-body").children(renderMarkdown(h, review.body))
+                            : undefined,
+                        ),
+                    ),
+                  ),
+              PanelCard(h, {
+                title: "Submit Review",
+                body: h.form
+                  .attr("method", "post")
+                  .attr("action", `${pullHref}/reviews`)
+                  .children(
+                    h.div
+                      .class("form-group")
+                      .children(
+                        h.label
+                          .class("form-label")
+                          .attr("for", "review-state")
+                          .children("Decision"),
+                        h.select
+                          .class("form-select")
+                          .attr("id", "review-state")
+                          .attr("name", "state")
+                          .children(
+                            h.option.attr("value", "approved").children("Approve"),
+                            h.option.attr("value", "commented").children("Comment"),
+                            h.option.attr("value", "changes_requested").children("Request Changes"),
                           ),
-                          h.span.class("muted").children(review.createdAt),
-                        ),
-                      review.body.trim().length > 0
-                        ? h.div.class("comment-body").children(renderMarkdown(h, review.body))
-                        : undefined,
-                    ),
-                ),
-              ),
-          h.div.class("card").children(
-            h.div.class("card-header").children("Submit Review"),
-            h.div.class("card-body").children(
-              h.form
-                .attr("method", "post")
-                .attr("action", `${pullHref}/reviews`)
-                .children(
-                  h.div
-                    .class("form-group")
-                    .children(
-                      h.label.class("form-label").attr("for", "review-state").children("Decision"),
-                      h.select
-                        .class("form-select")
-                        .attr("id", "review-state")
-                        .attr("name", "state")
-                        .children(
-                          h.option.attr("value", "approved").children("Approve"),
-                          h.option.attr("value", "commented").children("Comment"),
-                          h.option.attr("value", "changes_requested").children("Request Changes"),
-                        ),
-                    ),
-                  h.div
-                    .class("form-group")
-                    .children(
-                      h.label
-                        .class("form-label")
-                        .attr("for", "review-body")
-                        .children("Review Comment"),
-                      h.textarea
-                        .class("form-textarea")
-                        .attr("id", "review-body")
-                        .attr("name", "body")
-                        .attr("rows", "3")
-                        .attr("placeholder", "Leave a review comment..."),
-                    ),
-                  h.div
-                    .class("form-actions")
-                    .children(
-                      h.button
-                        .class("btn btn-primary")
-                        .attr("type", "submit")
-                        .children("Submit Review"),
-                    ),
-                ),
+                      ),
+                    h.div
+                      .class("form-group")
+                      .children(
+                        h.label
+                          .class("form-label")
+                          .attr("for", "review-body")
+                          .children("Review Comment"),
+                        h.textarea
+                          .class("form-textarea")
+                          .attr("id", "review-body")
+                          .attr("name", "body")
+                          .attr("rows", "3")
+                          .attr("placeholder", "Leave a review comment..."),
+                      ),
+                    h.div
+                      .class("form-actions")
+                      .children(
+                        h.button
+                          .class("btn btn-primary")
+                          .attr("type", "submit")
+                          .children("Submit Review"),
+                      ),
+                  ),
+              }),
             ),
-          ),
-        ),
-        h.section.children(
-          h.h3.children(`Comments (${comments.length})`),
-          comments.length === 0
-            ? h.div.class("card").children(h.div.class("empty-state").children("No comments yet."))
-            : h.div.children(
-                ...comments.map((comment) =>
-                  h.article
-                    .class("comment-card")
-                    .children(
-                      h.div
-                        .class("comment-header")
+            h.section.children(
+              h.h3.children(`Comments (${comments.length})`),
+              comments.length === 0
+                ? PanelCard(h, {
+                    noPadding: true,
+                    body: h.div.class("empty-state").children("No comments yet."),
+                  })
+                : h.div.children(
+                    ...comments.map((comment) =>
+                      h.article
+                        .class("comment-card")
                         .children(
-                          h.strong.children(`@${comment.authorUsername}`),
-                          h.span.class("muted").children(comment.createdAt),
+                          h.div
+                            .class("comment-header")
+                            .children(
+                              h.strong.children(`@${comment.authorUsername}`),
+                              h.span.class("muted").children(comment.createdAt),
+                            ),
+                          h.div.class("comment-body").children(renderMarkdown(h, comment.body)),
                         ),
-                      h.div.class("comment-body").children(renderMarkdown(h, comment.body)),
                     ),
-                ),
-              ),
-        ),
+                  ),
+            ),
+          ],
+        }),
       ),
     });
   },

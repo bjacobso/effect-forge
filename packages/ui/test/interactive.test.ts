@@ -334,7 +334,9 @@ describe("@effect-forge/ui interactive flows & cookie sessions", () => {
         }),
       );
       expect(blobAfterRes.status).toBe(200);
-      expect(await blobAfterRes.text()).toContain("Edited directly in effect/ui!");
+      expect((await blobAfterRes.text()).replace(/<[^>]+>/g, "")).toContain(
+        "Edited directly in effect/ui!",
+      );
 
       // Commit log includes the new commit message
       const commitsRes = await handler(

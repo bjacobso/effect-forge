@@ -95,8 +95,9 @@ describe("@effect-forge/ui SSR components", () => {
 
     expect(textHtml).toContain('id="L1"');
     expect(textHtml).toContain('id="L2"');
-    expect(textHtml).toContain("export const x = 1;");
-    expect(textHtml).toContain("export const y = 2;");
+    const plainText = textHtml.replace(/<[^>]+>/g, "");
+    expect(plainText).toContain("export const x = 1;");
+    expect(plainText).toContain("export const y = 2;");
     expect(textHtml).toContain("2 lines · 40 B");
 
     const binHtml = await Effect.runPromise(
@@ -255,6 +256,14 @@ describe("ForgeUiRoutesLive HTTP SSR routes", () => {
     const { dispose, handler } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
 
     try {
+      // 0. Design System Zoo (/ui)
+      const zooRes = await handler(new Request("http://localhost/ui"));
+      expect(zooRes.status).toBe(200);
+      expect(zooRes.headers.get("content-type")).toContain("text/html");
+      const zooHtml = await zooRes.text();
+      expect(zooHtml).toContain("theme-toggle");
+      expect(zooHtml).toContain("rune-diff-view");
+
       // 1. Home page
       const homeRes = await handler(new Request("http://localhost/"));
       expect(homeRes.status).toBe(200);
@@ -286,7 +295,7 @@ describe("ForgeUiRoutesLive HTTP SSR routes", () => {
       expect(blobRes.status).toBe(200);
       const blobHtml = await blobRes.text();
       expect(blobHtml).toContain('id="L1"');
-      expect(blobHtml).toContain("export const greet = () =&gt; 'hello';");
+      expect(blobHtml.replace(/<[^>]+>/g, "")).toContain("export const greet = () =&gt; 'hello';");
 
       // Missing ?path= returns 400 HTML
       const badBlobRes = await handler(new Request("http://localhost/alice/demo/blob/main"));
@@ -336,7 +345,8 @@ describe("ForgeUiRoutesLive HTTP SSR routes", () => {
       expect(pullDetailHtml).toContain("Merge Pull Request");
       expect(pullDetailHtml).toContain('action="/alice/demo/pulls/2/merge"');
       expect(pullDetailHtml).toContain("LGTM!");
-      expect(pullDetailHtml).toContain("diff-line-add");
+      expect(pullDetailHtml).toContain("rune-diff-view");
+      expect(pullDetailHtml).toContain('data-diff-mode="split"');
 
       const mergeRes = await handler(
         new Request("http://localhost/alice/demo/pulls/2/merge", { method: "POST" }),

@@ -324,6 +324,16 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
     });
   };
 
+  // 00. Design System Zoo (/ui)
+  await page.goto(`${harness.baseUrl}/ui`, { waitUntil: "networkidle" });
+  await expect(page.locator("#theme-toggle")).toBeVisible();
+  await expect(page.locator(".rune-split-pane").first()).toBeVisible();
+  await expect(page.locator(".rune-diff-view").first()).toBeVisible();
+  await expect(page.getByText("Checks").first()).toBeVisible();
+  await expect(page.getByText("Git changes").first()).toBeVisible();
+  await expect(page.locator("svg").first()).toBeVisible();
+  await snap("00-ui-zoo.png");
+
   // 01. Home / Explore
   await page.goto(`${harness.baseUrl}/`, { waitUntil: "networkidle" });
   await expect(page.getByText("effect-forge", { exact: true })).toBeVisible();
@@ -376,8 +386,8 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
     `${harness.baseUrl}/acme/salesforce-config/actions/runs/${encodeURIComponent(harness.successRunId)}`,
     { waitUntil: "networkidle" },
   );
-  await expect(page.getByText("1. Validate JSON schema")).toBeVisible();
-  await expect(page.getByText("2. Verify config layout")).toBeVisible();
+  await expect(page.getByText("1. Validate JSON schema").first()).toBeVisible();
+  await expect(page.getByText("2. Verify config layout").first()).toBeVisible();
   await expect(page.locator(".log-terminal")).toBeVisible();
   await expect(page.locator(".log-terminal")).toContainText("Verified acme/salesforce-config");
   await snap("07-actions-run-detail.png");
@@ -388,7 +398,7 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
   });
   await expect(page.getByText("Add lead scoring metadata config")).toBeVisible();
   await expect(page.locator(".status-success").first()).toBeVisible();
-  await expect(page.locator(".diff-line-add").first()).toBeVisible();
+  await expect(page.locator('.rune-diff-view[data-diff-mode="split"]').first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Merge Pull Request" })).toBeVisible();
   await snap("08-pull-request.png");
 

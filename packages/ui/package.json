@@ -10,13 +10,21 @@
     }
   },
   "scripts": {
-    "build": "tsdown",
+    "build:stylex": "tsx scripts/build-stylex.ts",
+    "build": "tsx scripts/build-stylex.ts && tsdown",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@effect-forge/actions": "workspace:*",
     "@effect-forge/core": "workspace:*",
-    "@effect-forge/git": "workspace:*"
+    "@effect-forge/git": "workspace:*",
+    "@stylexjs/stylex": "^0.19.2"
+  },
+  "devDependencies": {
+    "@babel/core": "^8.1.5",
+    "@babel/preset-typescript": "^8.1.5",
+    "@stylexjs/babel-plugin": "^0.19.2",
+    "tsx": "^4.23.15"
   },
   "peerDependencies": {
     "effect": "^4.2.0"

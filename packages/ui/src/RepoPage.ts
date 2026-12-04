@@ -3,7 +3,9 @@ import { Schema } from "effect";
 import { Head } from "effect/ui";
 import type { View } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
+import { highlightCodeLine } from "./DiffRenderer.js";
 import { type Breadcrumb, pageShell, renderMarkdown } from "./Layout.js";
+import { FileTree, type FileTreeItem, PanelCard, SplitPane } from "./primitives.js";
 
 export const TreeEntrySchema = Schema.Struct({
   mode: Schema.String,
@@ -102,6 +104,19 @@ export const RepoPageComponent = Html.component({
 
     const parentPath = subpath.split("/").filter(Boolean).slice(0, -1).join("/");
 
+    const sidebarItems: Array<FileTreeItem> = sortedEntries.map((entry) => {
+      const entryPath = subpath ? `${subpath}/${entry.name}` : entry.name;
+      return {
+        path: entryPath,
+        name: entry.name,
+        kind: entry.kind === "tree" ? "dir" : "file",
+        href:
+          entry.kind === "tree"
+            ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`
+            : `/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`,
+      };
+    });
+
     return pageShell(h, {
       currentUser: currentUser ?? null,
       repo: {
@@ -121,74 +136,82 @@ export const RepoPageComponent = Html.component({
             .attr("href", `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(ref)}`)
             .children("Commit History"),
         ),
-        h.section.class("card").children(
-          h.div
-            .class("card-header")
-            .children(
-              h.span.class("mono").children(subpath ? `${ref}:${subpath}` : ref),
-              h.span.class("muted").children(`${sortedEntries.length} items`),
-            ),
-          sortedEntries.length === 0 && !subpath
-            ? h.div.class("empty-state").children("This repository is empty.")
-            : h.table.class("table").children(
-                h.thead.children(
-                  h.tr.children(
-                    h.th.children("Name"),
-                    h.th.children("Type"),
-                    h.th.children("Mode"),
-                    h.th.children("OID"),
-                  ),
-                ),
-                h.tbody.children(
-                  subpath
-                    ? h.tr.children(
-                        h.td.children(
-                          h.a
-                            .attr(
-                              "href",
-                              parentPath
-                                ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(parentPath)}`
-                                : `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}`,
-                            )
-                            .children(".."),
+        SplitPane(h, {
+          sidebar: [
+            FileTree(h, {
+              title: subpath ? `${ref}:${subpath}` : `Files (${ref})`,
+              items: sidebarItems,
+              showFilter: true,
+              filterPlaceholder: "Filter files...",
+            }),
+          ],
+          main: [
+            PanelCard(h, {
+              title: subpath ? `${ref}:${subpath}` : ref,
+              headerRight: h.span.class("muted").children(`${sortedEntries.length} items`),
+              noPadding: true,
+              body:
+                sortedEntries.length === 0 && !subpath
+                  ? h.div.class("empty-state").children("This repository is empty.")
+                  : h.table.class("table").children(
+                      h.thead.children(
+                        h.tr.children(
+                          h.th.children("Name"),
+                          h.th.children("Type"),
+                          h.th.children("Mode"),
+                          h.th.children("OID"),
                         ),
-                        h.td.class("muted").children("parent"),
-                        h.td.class("mono muted").children(""),
-                        h.td.class("mono muted").children(""),
-                      )
-                    : undefined,
-                  ...sortedEntries.map((entry) => {
-                    const entryPath = subpath ? `${subpath}/${entry.name}` : entry.name;
-                    const href =
-                      entry.kind === "tree"
-                        ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`
-                        : `/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`;
-                    return h.tr.children(
-                      h.td.children(
-                        h.a
-                          .attr("href", href)
-                          .children(entry.kind === "tree" ? `${entry.name}/` : entry.name),
                       ),
-                      h.td.children(
-                        h.span
-                          .class(entry.kind === "tree" ? "badge badge-accent" : "badge")
-                          .children(entry.kind === "tree" ? "dir" : "file"),
+                      h.tbody.children(
+                        subpath
+                          ? h.tr.children(
+                              h.td.children(
+                                h.a
+                                  .attr(
+                                    "href",
+                                    parentPath
+                                      ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(parentPath)}`
+                                      : `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}`,
+                                  )
+                                  .children(".."),
+                              ),
+                              h.td.class("muted").children("parent"),
+                              h.td.class("mono muted").children(""),
+                              h.td.class("mono muted").children(""),
+                            )
+                          : undefined,
+                        ...sortedEntries.map((entry) => {
+                          const entryPath = subpath ? `${subpath}/${entry.name}` : entry.name;
+                          const href =
+                            entry.kind === "tree"
+                              ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`
+                              : `/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`;
+                          return h.tr.children(
+                            h.td.children(
+                              h.a
+                                .attr("href", href)
+                                .children(entry.kind === "tree" ? `${entry.name}/` : entry.name),
+                            ),
+                            h.td.children(
+                              h.span
+                                .class(entry.kind === "tree" ? "badge badge-accent" : "badge")
+                                .children(entry.kind === "tree" ? "dir" : "file"),
+                            ),
+                            h.td.class("mono muted").children(entry.mode),
+                            h.td.class("mono muted").children(entry.oid.slice(0, 7)),
+                          );
+                        }),
                       ),
-                      h.td.class("mono muted").children(entry.mode),
-                      h.td.class("mono muted").children(entry.oid.slice(0, 7)),
-                    );
-                  }),
-                ),
-              ),
-        ),
-        readme !== null
-          ? h.section
-              .class("card")
-              .children(
-                h.div.class("card-header").children("README.md"),
-                h.div.class("card-body").children(renderMarkdown(h, readme)),
-              )
-          : undefined,
+                    ),
+            }),
+            readme !== null
+              ? PanelCard(h, {
+                  title: "README.md",
+                  body: renderMarkdown(h, readme),
+                })
+              : undefined,
+          ],
+        }),
       ),
     });
   },
@@ -225,6 +248,9 @@ export const BlobPageComponent = Html.component({
       lines.pop();
     }
 
+    const parentDir = filePath.split("/").slice(0, -1).join("/");
+    const fileName = filePath.split("/").pop() ?? filePath;
+
     return pageShell(h, {
       currentUser: currentUser ?? null,
       repo: {
@@ -258,38 +284,66 @@ export const BlobPageComponent = Html.component({
               .children("Raw"),
           ),
         ),
-        h.section.class("card").children(
-          h.div
-            .class("card-header")
-            .children(
-              h.span.class("mono").children(filePath),
-              h.span
+        SplitPane(h, {
+          sidebar: [
+            FileTree(h, {
+              title: parentDir || ref,
+              items: [
+                ...(parentDir
+                  ? [
+                      {
+                        path: parentDir,
+                        name: "..",
+                        kind: "dir" as const,
+                        href: `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(parentDir)}`,
+                      },
+                    ]
+                  : []),
+                {
+                  path: filePath,
+                  name: fileName,
+                  kind: "file" as const,
+                  active: true,
+                  href: `/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
+                },
+              ],
+              showFilter: false,
+            }),
+          ],
+          main: [
+            PanelCard(h, {
+              title: filePath,
+              headerRight: h.span
                 .class("muted mono")
                 .children(
                   isBinary ? `Binary · ${byteLength} B` : `${lines.length} lines · ${byteLength} B`,
                 ),
-            ),
-          isBinary
-            ? h.div
-                .class("empty-state")
-                .children(`Binary file (${byteLength} bytes) cannot be displayed inline.`)
-            : h.table.class("code-table").children(
-                h.tbody.children(
-                  ...lines.map((line, index) => {
-                    const lineNumber = index + 1;
-                    const anchor = `L${lineNumber}`;
-                    return h.tr
-                      .attr("id", anchor)
-                      .children(
-                        h.td
-                          .class("code-ln")
-                          .children(h.a.attr("href", `#${anchor}`).children(`${lineNumber}`)),
-                        h.td.class("code-line").children(line || " "),
-                      );
-                  }),
-                ),
-              ),
-        ),
+              noPadding: true,
+              body: isBinary
+                ? h.div
+                    .class("empty-state")
+                    .children(`Binary file (${byteLength} bytes) cannot be displayed inline.`)
+                : h.table.class("code-table").children(
+                    h.tbody.children(
+                      ...lines.map((line, index) => {
+                        const lineNumber = index + 1;
+                        const anchor = `L${lineNumber}`;
+                        return h.tr
+                          .attr("id", anchor)
+                          .children(
+                            h.td
+                              .class("code-ln")
+                              .children(h.a.attr("href", `#${anchor}`).children(`${lineNumber}`)),
+                            h.td
+                              .class("code-line")
+                              .children(line ? highlightCodeLine(h, line) : " "),
+                          );
+                      }),
+                    ),
+                  ),
+            }),
+          ],
+        }),
       ),
     });
   },

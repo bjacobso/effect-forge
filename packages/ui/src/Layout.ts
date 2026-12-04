@@ -2,6 +2,13 @@ import { Effect, Schema } from "effect";
 import { Head } from "effect/ui";
 import type { View } from "effect/ui";
 import { Html, HtmlHead, HtmlServer, Markdown, MarkdownParser } from "effect/ui/html";
+import {
+  LetterBadge,
+  PanelCard,
+  STYLEX_CSS,
+  WorkspaceBar,
+  type WorkspaceTabItem,
+} from "./primitives.js";
 
 export interface Breadcrumb {
   readonly label: string;
@@ -19,71 +26,86 @@ export interface RepoNavContext {
 
 export const FORGE_STYLESHEET = `
 :root {
-  color-scheme: light dark;
-  --bg: #ffffff;
-  --bg-subtle: #f6f8fa;
-  --bg-elevated: #ffffff;
-  --bg-hover: #f3f4f6;
-  --fg: #1f2328;
-  --fg-muted: #59636e;
-  --border: #d1d9e0;
-  --accent: #0969da;
-  --accent-hover: #0550ae;
-  --accent-subtle: #ddf4ff;
-  --nav-bg: #24292f;
-  --nav-fg: #f0f6fc;
-  --nav-muted: #9198a1;
-  --success: #1a7f37;
-  --success-bg: #dafbe1;
-  --danger: #cf222e;
-  --danger-bg: #ffebe9;
-  --purple: #8250df;
-  --purple-bg: #fbefff;
-  --warn: #9a6700;
-  --warn-bg: #fff8c5;
-  --diff-add-bg: #e6ffec;
-  --diff-add-num: #ccffd8;
-  --diff-del-bg: #ffebe9;
-  --diff-del-num: #ffd7d5;
-  --diff-hunk-bg: #ddf4ff;
-  --diff-hunk-fg: #0969da;
-  --code-bg: #f6f8fa;
+  color-scheme: dark light;
+  --bg: #0c0c0e;
+  --bg-subtle: #131316;
+  --bg-elevated: #18181b;
+  --bg-hover: #1c1c21;
+  --fg: #ececef;
+  --fg-muted: #8b8b93;
+  --border: #26262c;
+  --border-strong: #34343d;
+  --accent: #60a5fa;
+  --accent-hover: #93c5fd;
+  --accent-subtle: rgba(96, 165, 250, 0.14);
+  --nav-bg: #131316;
+  --nav-fg: #ececef;
+  --nav-muted: #8b8b93;
+  --success: #4ade80;
+  --success-bg: rgba(74, 222, 128, 0.14);
+  --danger: #f87171;
+  --danger-bg: rgba(248, 113, 113, 0.14);
+  --purple: #c084fc;
+  --purple-bg: rgba(192, 132, 252, 0.14);
+  --warn: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.14);
+  --diff-add-bg: #11251a;
+  --diff-add-num: #1b4332;
+  --diff-del-bg: #2a1518;
+  --diff-del-num: #4c1d24;
+  --diff-hunk-bg: rgba(96, 165, 250, 0.1);
+  --diff-hunk-fg: #60a5fa;
+  --code-bg: #101013;
   --radius: 6px;
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --radius-lg: 10px;
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d1117;
-    --bg-subtle: #161b22;
-    --bg-elevated: #161b22;
-    --bg-hover: #21262d;
-    --fg: #e6edf3;
-    --fg-muted: #8b949e;
-    --border: #30363d;
-    --accent: #58a6ff;
-    --accent-hover: #79c0ff;
-    --accent-subtle: rgba(56, 139, 253, 0.15);
-    --nav-bg: #010409;
-    --nav-fg: #f0f6fc;
-    --nav-muted: #8b949e;
-    --success: #3fb950;
-    --success-bg: rgba(46, 160, 67, 0.18);
-    --danger: #f85149;
-    --danger-bg: rgba(248, 81, 73, 0.18);
-    --purple: #a371f7;
-    --purple-bg: rgba(163, 113, 247, 0.18);
-    --warn: #d29922;
-    --warn-bg: rgba(187, 128, 9, 0.18);
-    --diff-add-bg: rgba(46, 160, 67, 0.15);
-    --diff-add-num: rgba(46, 160, 67, 0.25);
-    --diff-del-bg: rgba(248, 81, 73, 0.15);
-    --diff-del-num: rgba(248, 81, 73, 0.25);
-    --diff-hunk-bg: rgba(56, 139, 253, 0.12);
-    --diff-hunk-fg: #79c0ff;
-    --code-bg: #161b22;
+  :root:not([data-theme="light"]) {
+    --bg: #0c0c0e;
+    --bg-subtle: #131316;
+    --bg-elevated: #18181b;
+    --bg-hover: #1c1c21;
+    --fg: #ececef;
+    --fg-muted: #8b8b93;
+    --border: #26262c;
+    --border-strong: #34343d;
   }
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f4f6;
+  --bg-subtle: #ffffff;
+  --bg-elevated: #fafafb;
+  --bg-hover: #ededf1;
+  --fg: #141418;
+  --fg-muted: #585862;
+  --border: #e2e2e8;
+  --border-strong: #c8c8d2;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-subtle: rgba(37, 99, 235, 0.1);
+  --nav-bg: #ffffff;
+  --nav-fg: #141418;
+  --nav-muted: #585862;
+  --success: #16a34a;
+  --success-bg: rgba(22, 163, 74, 0.12);
+  --danger: #dc2626;
+  --danger-bg: rgba(220, 38, 38, 0.12);
+  --purple: #7c3aed;
+  --purple-bg: rgba(124, 58, 237, 0.12);
+  --warn: #d97706;
+  --warn-bg: rgba(217, 119, 6, 0.12);
+  --diff-add-bg: #e6f9ed;
+  --diff-add-num: #bbf7d0;
+  --diff-del-bg: #fdecec;
+  --diff-del-num: #fecaca;
+  --diff-hunk-bg: #eff6ff;
+  --diff-hunk-fg: #2563eb;
+  --code-bg: #f8f8fa;
 }
 
 *, *::before, *::after { box-sizing: border-box; }
@@ -91,10 +113,11 @@ export const FORGE_STYLESHEET = `
 body {
   margin: 0;
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.5;
   color: var(--fg);
   background: var(--bg);
+  -webkit-font-smoothing: antialiased;
 }
 
 a {
@@ -107,77 +130,20 @@ a:hover {
   color: var(--accent-hover);
 }
 
-.topbar {
-  background: var(--nav-bg);
-  color: var(--nav-fg);
-  border-bottom: 1px solid var(--border);
-  padding: 0 20px;
-}
-
-.topbar-inner {
-  max-width: 1200px;
-  margin: 0 auto;
-  height: 52px;
+.page {
+  min-height: 100vh;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 700;
-  font-size: 16px;
-  color: var(--nav-fg);
-  letter-spacing: -0.01em;
-}
-
-.brand:hover {
-  color: var(--nav-fg);
-  text-decoration: none;
-  opacity: 0.9;
-}
-
-.brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  background: var(--accent);
-  color: #ffffff;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  font-weight: 700;
-}
-
-.nav-links {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  font-size: 13px;
-}
-
-.nav-links a {
-  color: var(--nav-muted);
-}
-
-.nav-links a:hover {
-  color: var(--nav-fg);
-  text-decoration: none;
+  flex-direction: column;
 }
 
 .repo-header {
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border);
-  padding: 16px 20px 0;
+  padding: 12px 20px 0;
 }
 
 .repo-header-inner {
-  max-width: 1200px;
+  max-width: 1360px;
   margin: 0 auto;
 }
 
@@ -186,41 +152,45 @@ a:hover {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
 }
 
 .repo-title {
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 600;
   margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .repo-desc {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
   color: var(--fg-muted);
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .repo-tabs {
   display: flex;
-  gap: 4px;
-  margin-top: 8px;
+  gap: 2px;
+  margin-top: 4px;
 }
 
 .repo-tab {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 8px 14px;
+  padding: 7px 12px;
   color: var(--fg-muted);
   font-weight: 500;
+  font-size: 12.5px;
   border-bottom: 2px solid transparent;
 }
 
 .repo-tab:hover {
   color: var(--fg);
   text-decoration: none;
-  border-bottom-color: var(--border);
+  border-bottom-color: var(--border-strong);
 }
 
 .repo-tab.active {
@@ -230,9 +200,11 @@ a:hover {
 }
 
 .container {
-  max-width: 1200px;
+  max-width: 1360px;
+  width: 100%;
   margin: 0 auto;
-  padding: 20px;
+  padding: 16px 20px;
+  flex: 1;
 }
 
 .breadcrumbs {
@@ -240,55 +212,57 @@ a:hover {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  font-size: 13px;
+  font-size: 12px;
   color: var(--fg-muted);
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .breadcrumb-sep {
   color: var(--fg-muted);
-  opacity: 0.6;
+  opacity: 0.5;
 }
 
 .card {
-  background: var(--bg-elevated);
+  background: var(--bg-subtle);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-lg);
   overflow: hidden;
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .card-header {
-  background: var(--bg-subtle);
+  background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
-  padding: 10px 16px;
+  padding: 9px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
   font-weight: 600;
+  font-size: 12.5px;
 }
 
 .card-body {
-  padding: 16px;
+  padding: 14px;
 }
 
 .grid-2 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
 }
 
 .badge {
   display: inline-flex;
   align-items: center;
-  padding: 2px 8px;
+  gap: 4px;
+  padding: 2px 7px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   border: 1px solid var(--border);
-  background: var(--bg-subtle);
+  background: var(--bg-elevated);
   color: var(--fg-muted);
 }
 
@@ -336,8 +310,8 @@ a:hover {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
-  margin-bottom: 14px;
+  gap: 10px;
+  margin-bottom: 12px;
 }
 
 .branch-selector {
@@ -350,13 +324,19 @@ a:hover {
 .branch-pill {
   display: inline-flex;
   align-items: center;
-  padding: 4px 10px;
+  padding: 3px 9px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
-  background: var(--bg-subtle);
-  color: var(--fg);
+  background: var(--bg-elevated);
+  color: var(--fg-muted);
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 11.5px;
+}
+
+.branch-pill:hover {
+  color: var(--fg);
+  text-decoration: none;
+  border-color: var(--border-strong);
 }
 
 .branch-pill.active {
@@ -371,30 +351,44 @@ a:hover {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 6px 14px;
+  padding: 5px 11px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
-  background: var(--bg-subtle);
+  background: var(--bg-elevated);
   color: var(--fg);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 
 .btn:hover {
   background: var(--bg-hover);
+  border-color: var(--border-strong);
   text-decoration: none;
 }
 
 .btn-primary {
-  background: var(--success);
-  color: #ffffff;
+  background: var(--accent);
+  color: #09090b;
   border-color: transparent;
+  font-weight: 600;
 }
 
 .btn-primary:hover {
   opacity: 0.92;
-  color: #ffffff;
+  color: #09090b;
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: #09090b;
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.btn-danger:hover {
+  opacity: 0.92;
+  color: #09090b;
 }
 
 .table {
@@ -404,7 +398,7 @@ a:hover {
 
 .table th,
 .table td {
-  padding: 8px 14px;
+  padding: 7px 12px;
   text-align: left;
   border-bottom: 1px solid var(--border);
 }
@@ -418,10 +412,12 @@ a:hover {
 }
 
 .table th {
-  font-size: 12px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
   color: var(--fg-muted);
   font-weight: 600;
-  background: var(--bg-subtle);
+  background: var(--bg-elevated);
 }
 
 .list {
@@ -431,12 +427,12 @@ a:hover {
 }
 
 .list-item {
-  padding: 12px 16px;
+  padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
 }
 
 .list-item:last-child {
@@ -451,7 +447,7 @@ a:hover {
   width: 100%;
   border-collapse: collapse;
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.55;
   background: var(--code-bg);
 }
@@ -463,7 +459,7 @@ a:hover {
 
 .code-ln {
   width: 1%;
-  min-width: 48px;
+  min-width: 44px;
   text-align: right;
   color: var(--fg-muted);
   user-select: none;
@@ -495,6 +491,7 @@ a:hover {
 
 .diff-line-add {
   background: var(--diff-add-bg);
+  box-shadow: inset 2px 0 0 #22c55e;
 }
 
 .diff-line-add .diff-gutter {
@@ -504,6 +501,7 @@ a:hover {
 
 .diff-line-del {
   background: var(--diff-del-bg);
+  box-shadow: inset 2px 0 0 #ef4444;
 }
 
 .diff-line-del .diff-gutter {
@@ -525,29 +523,30 @@ a:hover {
 }
 
 .comment-card {
+  background: var(--bg-subtle);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
-  margin-bottom: 12px;
+  border-radius: var(--radius-lg);
+  margin-bottom: 10px;
   overflow: hidden;
 }
 
 .comment-header {
-  background: var(--bg-subtle);
+  background: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
-  padding: 8px 14px;
-  font-size: 13px;
+  padding: 7px 12px;
+  font-size: 12px;
   display: flex;
   justify-content: space-between;
   gap: 8px;
 }
 
 .comment-body {
-  padding: 14px;
+  padding: 12px 14px;
 }
 
 .prose h1, .prose h2, .prose h3 {
   margin-top: 1em;
-  margin-bottom: 0.5em;
+  margin-bottom: 0.45em;
   line-height: 1.25;
 }
 
@@ -559,7 +558,7 @@ a:hover {
   background: var(--code-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 12px;
+  padding: 10px 12px;
   overflow-x: auto;
   font-family: var(--font-mono);
   font-size: 12px;
@@ -568,7 +567,7 @@ a:hover {
 .prose code {
   font-family: var(--font-mono);
   font-size: 0.9em;
-  background: var(--code-bg);
+  background: var(--bg-elevated);
   padding: 2px 5px;
   border-radius: 4px;
 }
@@ -579,33 +578,34 @@ a:hover {
 }
 
 .empty-state {
-  padding: 32px 16px;
+  padding: 28px 16px;
   text-align: center;
   color: var(--fg-muted);
 }
 
 .form-group {
-  margin-bottom: 14px;
+  margin-bottom: 12px;
 }
 
 .form-label {
   display: block;
   font-weight: 600;
   margin-bottom: 4px;
-  font-size: 13px;
+  font-size: 12px;
+  color: var(--fg-muted);
 }
 
 .form-input,
 .form-textarea,
 .form-select {
   width: 100%;
-  padding: 7px 10px;
+  padding: 6px 10px;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--fg);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .form-textarea {
@@ -621,12 +621,12 @@ a:hover {
 }
 
 .form-error {
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: var(--radius);
   background: var(--danger-bg);
   color: var(--danger);
-  margin-bottom: 14px;
-  font-size: 13px;
+  margin-bottom: 12px;
+  font-size: 12.5px;
 }
 
 .inline-form {
@@ -638,31 +638,21 @@ a:hover {
 .nav-user {
   color: var(--nav-fg);
   font-weight: 600;
+  font-size: 12px;
 }
 
 .nav-btn {
   background: transparent;
-  border: 1px solid var(--nav-muted);
+  border: 1px solid var(--border-strong);
   color: var(--nav-fg);
   border-radius: var(--radius);
   padding: 3px 9px;
-  font-size: 12px;
+  font-size: 11.5px;
   cursor: pointer;
 }
 
 .nav-btn:hover {
-  border-color: var(--nav-fg);
-}
-
-.btn-danger {
-  background: var(--danger);
-  color: #ffffff;
-  border-color: transparent;
-}
-
-.btn-danger:hover {
-  opacity: 0.92;
-  color: #ffffff;
+  background: var(--bg-hover);
 }
 
 .status-list {
@@ -678,7 +668,7 @@ a:hover {
   gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
   text-decoration: none;
 }
@@ -704,8 +694,8 @@ a:hover {
 }
 
 .log-terminal {
-  background: #0d1117;
-  color: #e6edf3;
+  background: #0a0a0c;
+  color: #e4e4e7;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.55;
@@ -722,26 +712,27 @@ a:hover {
 }
 
 .log-time {
-  color: #8b949e;
+  color: #63636b;
   user-select: none;
   flex-shrink: 0;
 }
 
 .log-stderr {
-  color: #f85149;
+  color: #f87171;
 }
 
 .log-system {
-  color: #79c0ff;
+  color: #60a5fa;
 }
 
 .footer {
-  max-width: 1200px;
-  margin: 24px auto 32px;
-  padding: 16px 20px 0;
+  max-width: 1360px;
+  width: 100%;
+  margin: 20px auto 24px;
+  padding: 12px 20px 0;
   border-top: 1px solid var(--border);
   color: var(--fg-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   display: flex;
   justify-content: space-between;
   flex-wrap: wrap;
@@ -760,6 +751,7 @@ export const pageShell = <Msg>(
     readonly breadcrumbs?: ReadonlyArray<Breadcrumb> | undefined;
     readonly repo?: RepoNavContext | undefined;
     readonly currentUser?: string | null | undefined;
+    readonly zooActive?: boolean | undefined;
     readonly content: View.Content<Msg>;
   },
 ): View.Content<Msg> => {
@@ -767,33 +759,41 @@ export const pageShell = <Msg>(
   const repo = options.repo;
   const currentUser = options.currentUser ?? null;
 
+  const workspaceTabs: Array<WorkspaceTabItem> = [
+    { label: "Explore", href: "/", badge: "E", active: !repo && !options.zooActive },
+    { label: "New Repo", href: "/new", badge: "+" },
+  ];
+  if (repo) {
+    workspaceTabs.push({
+      label: `${repo.owner}/${repo.repo}`,
+      href: `/${repo.owner}/${repo.repo}`,
+      badge: repo.repo[0] ?? "R",
+      active: true,
+      status: "success",
+    });
+  }
+
   return h.div.class("page").children(
-    h.header.class("topbar").children(
-      h.div.class("topbar-inner").children(
-        h.a
-          .class("brand")
-          .attr("href", "/")
-          .children(h.span.class("brand-mark").children("ef"), h.span.children("effect-forge")),
-        h.nav
-          .class("nav-links")
-          .attr("aria-label", "Primary")
-          .children(
-            h.a.attr("href", "/").children("Explore"),
-            h.a.attr("href", "/new").children("New Repo"),
-            h.a.attr("href", "/api/v1/version").children("API"),
-            currentUser
-              ? h.span.class("nav-user mono").children(`@${currentUser}`)
-              : h.a.attr("href", "/login").children("Sign In"),
-            currentUser
-              ? h.form
-                  .class("inline-form")
-                  .attr("method", "post")
-                  .attr("action", "/logout")
-                  .children(h.button.class("nav-btn").attr("type", "submit").children("Sign Out"))
-              : undefined,
-          ),
-      ),
-    ),
+    WorkspaceBar(h, {
+      brand: "effect-forge",
+      brandHref: "/",
+      tabs: workspaceTabs,
+      showZooLink: true,
+      zooActive: options.zooActive ?? false,
+      right: [
+        h.a.class("branch-pill").attr("href", "/api/v1/version").children("API"),
+        currentUser
+          ? h.span.class("nav-user mono").children(`@${currentUser}`)
+          : h.a.class("branch-pill").attr("href", "/login").children("Sign In"),
+        currentUser
+          ? h.form
+              .class("inline-form")
+              .attr("method", "post")
+              .attr("action", "/logout")
+              .children(h.button.class("nav-btn").attr("type", "submit").children("Sign Out"))
+          : undefined,
+      ],
+    }),
     repo
       ? h.section.class("repo-header").children(
           h.div.class("repo-header-inner").children(
@@ -803,11 +803,13 @@ export const pageShell = <Msg>(
                 h.h1
                   .class("repo-title")
                   .children(
+                    LetterBadge(h, repo.owner[0] ?? "R"),
                     h.a.attr("href", "/").children(repo.owner),
-                    h.span.class("muted").children(" / "),
+                    h.span.class("muted").children("/"),
                     h.a.attr("href", `/${repo.owner}/${repo.repo}`).children(repo.repo),
                   ),
                 h.span.class("badge").children(repo.isPrivate ? "Private" : "Public"),
+                h.span.class("badge badge-accent mono").children(repo.defaultBranch),
               ),
             repo.description ? h.p.class("repo-desc").children(repo.description) : undefined,
             h.nav
@@ -866,7 +868,7 @@ export const pageShell = <Msg>(
       .class("footer")
       .children(
         h.span.children("effect-forge · Git forge built with Effect v4.2"),
-        h.span.children("SSR powered by effect/ui"),
+        h.span.children("SSR powered by effect/ui + StyleX"),
       ),
   );
 };
@@ -880,7 +882,7 @@ export const renderDocument = (rendered: HtmlServer.Rendered<unknown>): string =
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     ${rendered.head}
-    <style>${FORGE_STYLESHEET}</style>
+    <style>${STYLEX_CSS}\n${FORGE_STYLESHEET}</style>
   </head>
   <body${bodyAttrs}>${rendered.html}</body>
 </html>`;
@@ -916,16 +918,12 @@ export const ErrorPageComponent = Html.component({
   view: (h) =>
     pageShell(h, {
       breadcrumbs: [{ label: "Home", href: "/" }, { label: `Error ${h.props.status}` }],
-      content: h.div
-        .class("card")
-        .children(
-          h.div.class("card-header").children(`${h.props.status} · ${h.props.title}`),
-          h.div
-            .class("card-body")
-            .children(
-              h.p.children(h.props.message),
-              h.a.class("btn").attr("href", "/").children("Back to Explore"),
-            ),
-        ),
+      content: PanelCard(h, {
+        title: `${h.props.status} · ${h.props.title}`,
+        body: [
+          h.p.children(h.props.message),
+          h.a.class("btn").attr("href", "/").children("Back to Explore"),
+        ],
+      }),
     }),
 });

@@ -29,6 +29,7 @@ import { IssueDetailPageComponent, IssuesListPageComponent } from "./IssuesPage.
 import { ErrorPageComponent, renderPage } from "./Layout.js";
 import { PullDetailPageComponent, PullsListPageComponent } from "./PullsPage.js";
 import { BlobPageComponent, RepoPageComponent } from "./RepoPage.js";
+import { ZooPageComponent } from "./ZooPage.js";
 import {
   clearSessionCookie,
   createSessionCookie,
@@ -308,6 +309,17 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
     const forge = yield* ForgeService;
     const actionsOpt = yield* Effect.serviceOption(ActionsService);
     const sessionSecret = yield* resolveSessionSecret;
+
+    // Design System Zoo
+    yield* router.add("GET", "/ui", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const html = yield* renderPage(ZooPageComponent, { currentUser });
+          return htmlResponse(html);
+        }),
+      ),
+    );
 
     // Home / Explore
     yield* router.add("GET", "/", (req) =>
