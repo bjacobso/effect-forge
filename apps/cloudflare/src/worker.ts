@@ -6,9 +6,14 @@ import {
   makeEffectStepRunnerLayer,
 } from "@effect-forge/actions";
 import {
+  type CloudflareQueueBatchLike,
+  type CloudflareQueueLike,
   type D1DatabaseLike,
   type DurableObjectNamespaceLike,
+  handleActionRunnerDurableObjectRequest,
+  handleActionsQueueBatch,
   handleRepoDurableObjectRequest,
+  makeActionRunnerDoGitEventDispatcherLayer,
   makeD1ActionsStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
@@ -17,12 +22,14 @@ import {
   makeD1MultiTenantStoreLayer,
   makeD1PackageIndexStoreLayer,
   makeDurableObjectGitBackendLayer,
+  makeQueueGitEventDispatcherLayer,
   makeR2BlobStoreLayer,
   migrateAllD1Schemas,
   type R2BucketLike,
   type SqlStorageLike,
 } from "@effect-forge/cloudflare";
 import {
+  type ForgeGitEvent,
   ForgeService,
   ForgeServiceLive,
   HttpWebhookDispatcherLive,
@@ -41,6 +48,8 @@ export interface ForgeWorkerEnv {
   readonly FORGE_DB: D1DatabaseLike;
   readonly FORGE_OBJECTS: R2BucketLike;
   readonly REPO_DO: DurableObjectNamespaceLike;
+  readonly ACTION_RUNNER_DO?: DurableObjectNamespaceLike | undefined;
+  readonly ACTIONS_QUEUE?: CloudflareQueueLike | undefined;
 }
 
 interface DurableObjectStateLike {
@@ -48,6 +57,56 @@ interface DurableObjectStateLike {
     readonly sql: SqlStorageLike;
   };
 }
+
+let migrated = false;
+
+const ensureMigrated = async (db: D1DatabaseLike): Promise<void> => {
+  if (!migrated) {
+    await Effect.runPromise(migrateAllD1Schemas(db));
+    migrated = true;
+  }
+};
+
+const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
+  const d1MetadataLayer = makeD1MetadataStoreLayer(env.FORGE_DB);
+  const d1CollabLayer = makeD1CollaborationStoreLayer(env.FORGE_DB);
+  const d1MultiTenantLayer = makeD1MultiTenantStoreLayer(env.FORGE_DB);
+  const d1PackageIndexLayer = makeD1PackageIndexStoreLayer(env.FORGE_DB);
+  const d1FederationLayer = makeD1FederationStoreLayer(env.FORGE_DB);
+  const d1ActionsStoreLayer = makeD1ActionsStoreLayer(env.FORGE_DB);
+  const d1CommitStatusLayer = makeD1CommitStatusStoreLayer(env.FORGE_DB);
+  const r2BlobLayer = makeR2BlobStoreLayer(env.FORGE_OBJECTS);
+  const gitBackendLayer = makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS);
+  const authLayer = TokenAuthServiceLive.pipe(Layer.provide(d1MetadataLayer));
+  const lfsLayer = LfsServiceLive.pipe(Layer.provide(r2BlobLayer));
+  const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(d1MetadataLayer));
+
+  const actionsLayer = ActionsServiceLive.pipe(
+    Layer.provide(Layer.merge(makeEffectStepRunnerLayer(), d1ActionsStoreLayer)),
+  );
+
+  const forgeBaseDeps = Layer.mergeAll(
+    d1MetadataLayer,
+    d1CollabLayer,
+    d1MultiTenantLayer,
+    d1CommitStatusLayer,
+    gitBackendLayer,
+    webhookLayer,
+    authLayer,
+    r2BlobLayer,
+  );
+
+  return {
+    d1PackageIndexLayer,
+    d1FederationLayer,
+    r2BlobLayer,
+    gitBackendLayer,
+    authLayer,
+    lfsLayer,
+    actionsLayer,
+    forgeBaseDeps,
+  };
+};
 
 /**
  * Per-repository SQLite Durable Object.
@@ -65,48 +124,62 @@ export class RepoDurableObject {
   }
 }
 
-let migrated = false;
+/**
+ * Dedicated Durable Object for asynchronous workflow execution.
+ * Receives `POST https://action-runner-do/dispatch` with a `ForgeGitEvent`,
+ * discovers `.forge/workflows/*.yml`, runs in-isolate Effect steps, and persists
+ * runs, logs, and commit statuses in D1.
+ */
+export class ActionRunnerDurableObject {
+  constructor(
+    private readonly _ctx: DurableObjectStateLike,
+    private readonly env: ForgeWorkerEnv,
+  ) {}
+
+  async fetch(request: Request): Promise<Response> {
+    await ensureMigrated(this.env.FORGE_DB);
+    const { actionsLayer, forgeBaseDeps } = buildWorkerRuntimeServices(this.env);
+    const forgeLayer = ForgeServiceLive.pipe(Layer.provide(forgeBaseDeps));
+    const runtimeLayer = Layer.merge(actionsLayer, forgeLayer);
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const actions = yield* ActionsService;
+        const forge = yield* ForgeService;
+        return yield* Effect.promise(() =>
+          handleActionRunnerDurableObjectRequest(request, actions, forge),
+        );
+      }).pipe(Effect.provide(runtimeLayer)),
+    );
+  }
+}
 
 export default {
   async fetch(request: Request, env: ForgeWorkerEnv): Promise<Response> {
-    if (!migrated) {
-      await Effect.runPromise(migrateAllD1Schemas(env.FORGE_DB));
-      migrated = true;
-    }
+    await ensureMigrated(env.FORGE_DB);
 
-    const d1MetadataLayer = makeD1MetadataStoreLayer(env.FORGE_DB);
-    const d1CollabLayer = makeD1CollaborationStoreLayer(env.FORGE_DB);
-    const d1MultiTenantLayer = makeD1MultiTenantStoreLayer(env.FORGE_DB);
-    const d1PackageIndexLayer = makeD1PackageIndexStoreLayer(env.FORGE_DB);
-    const d1FederationLayer = makeD1FederationStoreLayer(env.FORGE_DB);
-    const d1ActionsStoreLayer = makeD1ActionsStoreLayer(env.FORGE_DB);
-    const d1CommitStatusLayer = makeD1CommitStatusStoreLayer(env.FORGE_DB);
-    const r2BlobLayer = makeR2BlobStoreLayer(env.FORGE_OBJECTS);
-    const gitBackendLayer = makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS);
-    const authLayer = TokenAuthServiceLive.pipe(Layer.provide(d1MetadataLayer));
-    const lfsLayer = LfsServiceLive.pipe(Layer.provide(r2BlobLayer));
-    const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(d1MetadataLayer));
+    const {
+      d1PackageIndexLayer,
+      d1FederationLayer,
+      r2BlobLayer,
+      gitBackendLayer,
+      authLayer,
+      lfsLayer,
+      actionsLayer,
+      forgeBaseDeps,
+    } = buildWorkerRuntimeServices(env);
+
     const gitEventBridge = makeMutableGitEventDispatcher();
+    const dispatcherLayer = env.ACTIONS_QUEUE
+      ? makeQueueGitEventDispatcherLayer(env.ACTIONS_QUEUE)
+      : env.ACTION_RUNNER_DO
+        ? makeActionRunnerDoGitEventDispatcherLayer(env.ACTION_RUNNER_DO)
+        : gitEventBridge.layer;
 
     const forgeServiceLayer = ForgeServiceLive.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          d1MetadataLayer,
-          d1CollabLayer,
-          d1MultiTenantLayer,
-          d1CommitStatusLayer,
-          gitBackendLayer,
-          webhookLayer,
-          authLayer,
-          r2BlobLayer,
-          gitEventBridge.layer,
-        ),
-      ),
+      Layer.provide(Layer.merge(forgeBaseDeps, dispatcherLayer)),
     );
 
-    const actionsLayer = ActionsServiceLive.pipe(
-      Layer.provide(Layer.merge(makeEffectStepRunnerLayer(), d1ActionsStoreLayer)),
-    );
+    const useInlineFallback = !env.ACTIONS_QUEUE && !env.ACTION_RUNNER_DO;
 
     const appLayer = Layer.mergeAll(
       forgeServiceLayer,
@@ -119,14 +192,16 @@ export default {
       actionsLayer,
     ).pipe(
       Layer.tap((ctx) =>
-        Effect.provide(
-          Effect.gen(function* () {
-            const actions = yield* ActionsService;
-            const forge = yield* ForgeService;
-            gitEventBridge.setDispatcher(makeActionsGitEventDispatcher(actions, forge));
-          }),
-          ctx,
-        ),
+        useInlineFallback
+          ? Effect.provide(
+              Effect.gen(function* () {
+                const actions = yield* ActionsService;
+                const forge = yield* ForgeService;
+                gitEventBridge.setDispatcher(makeActionsGitEventDispatcher(actions, forge));
+              }),
+              ctx,
+            )
+          : Effect.void,
       ),
     );
 
@@ -144,5 +219,19 @@ export default {
     } finally {
       await web.dispose();
     }
+  },
+
+  async queue(batch: CloudflareQueueBatchLike<ForgeGitEvent>, env: ForgeWorkerEnv): Promise<void> {
+    await ensureMigrated(env.FORGE_DB);
+    const { actionsLayer, forgeBaseDeps } = buildWorkerRuntimeServices(env);
+    const forgeLayer = ForgeServiceLive.pipe(Layer.provide(forgeBaseDeps));
+    const runtimeLayer = Layer.merge(actionsLayer, forgeLayer);
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const actions = yield* ActionsService;
+        const forge = yield* ForgeService;
+        yield* Effect.promise(() => handleActionsQueueBatch(batch, actions, forge));
+      }).pipe(Effect.provide(runtimeLayer)),
+    );
   },
 };

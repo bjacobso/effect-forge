@@ -8,6 +8,7 @@ import { migrateD1Schema } from "./D1MetadataStore.js";
 import { migrateD1MultiTenantSchema } from "./D1MultiTenantStore.js";
 import { migrateD1PackageIndexSchema } from "./D1PackageIndexStore.js";
 
+export * from "./AsyncActions.js";
 export * from "./Bindings.js";
 export * from "./D1ActionsStore.js";
 export * from "./D1CollaborationStore.js";

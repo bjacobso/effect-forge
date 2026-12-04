@@ -254,6 +254,14 @@ export const ActionRunDetailPageComponent = Html.component({
   view: (h) => {
     const { repo, run, logs, currentUser } = h.props;
     const actionsHref = `/${repo.owner}/${repo.name}/actions`;
+    const encodedOwner = encodeURIComponent(repo.owner);
+    const encodedRepo = encodeURIComponent(repo.name);
+    const encodedRunId = encodeURIComponent(run.id);
+    const rawLogsHref = `/api/v1/repos/${encodedOwner}/${encodedRepo}/actions/runs/${encodedRunId}/logs?format=text`;
+    const streamLogsUrl = `/api/v1/repos/${encodedOwner}/${encodedRepo}/actions/runs/${encodedRunId}/logs/stream`;
+    const isActive = run.status === "queued" || run.status === "running";
+
+    const liveStreamScript = `(function(){if(typeof EventSource==="undefined")return;var term=document.getElementById("action-log-terminal");if(!term)return;var badge=document.getElementById("live-log-badge");var es=new EventSource(${JSON.stringify(streamLogsUrl)});es.onmessage=function(ev){try{var entry=JSON.parse(ev.data);var row=document.createElement("div");row.className=entry.stream==="stderr"?"log-line log-stderr":entry.stream==="system"?"log-line log-system":"log-line";var ts=document.createElement("span");ts.className="log-time";ts.textContent=entry.timestamp||"";var msg=document.createElement("span");msg.textContent="["+entry.jobId+"/"+entry.stepName+"] "+entry.message;row.appendChild(ts);row.appendChild(msg);term.appendChild(row);}catch(_){}};es.addEventListener("done",function(){es.close();if(badge){badge.textContent="Completed";}});es.onerror=function(){es.close();};})();`;
 
     return pageShell(h, {
       currentUser: currentUser ?? null,
@@ -281,13 +289,24 @@ export const ActionRunDetailPageComponent = Html.component({
                 .class("branch-selector")
                 .children(
                   h.span.class(runStatusBadgeClass(run.status)).children(run.status),
+                  isActive
+                    ? h.span
+                        .attr("id", "live-log-badge")
+                        .class("badge badge-accent")
+                        .children("Live")
+                    : undefined,
                   h.span.class("badge").children(run.event),
                   h.span.class("badge badge-accent mono").children(run.ref),
                   run.sha ? h.span.class("badge mono").children(run.sha.slice(0, 7)) : undefined,
                   h.span.class("muted").children(`Created ${run.createdAt}`),
                 ),
             ),
-            h.a.class("btn").attr("href", actionsHref).children("Back to Actions"),
+            h.div
+              .class("branch-selector")
+              .children(
+                h.a.class("btn").attr("href", rawLogsHref).children("Raw Logs"),
+                h.a.class("btn").attr("href", actionsHref).children("Back to Actions"),
+              ),
           ),
         ...run.jobs.map((job) =>
           h.section
@@ -334,36 +353,36 @@ export const ActionRunDetailPageComponent = Html.component({
                     ),
             ),
         ),
-        h.section
-          .class("card")
-          .children(
-            h.div
-              .class("card-header")
-              .children(
-                h.span.children("Step Logs"),
-                h.span.class("badge").children(`${logs.length}`),
-              ),
-            logs.length === 0
-              ? h.div.class("empty-state").children("No logs captured for this run.")
-              : h.pre
-                  .class("log-terminal")
-                  .children(
-                    ...logs.map((entry) =>
-                      h.div
-                        .class(
-                          entry.stream === "stderr"
-                            ? "log-line log-stderr"
-                            : entry.stream === "system"
-                              ? "log-line log-system"
-                              : "log-line",
-                        )
-                        .children(
-                          h.span.class("log-time").children(entry.timestamp),
-                          h.span.children(`[${entry.jobId}/${entry.stepName}] ${entry.message}`),
-                        ),
-                    ),
+        h.section.class("card").children(
+          h.div
+            .class("card-header")
+            .children(
+              h.span.children("Step Logs"),
+              h.span.class("badge").children(`${logs.length}`),
+            ),
+          logs.length === 0 && !isActive
+            ? h.div.class("empty-state").children("No logs captured for this run.")
+            : h.pre
+                .attr("id", "action-log-terminal")
+                .class("log-terminal")
+                .children(
+                  ...logs.map((entry) =>
+                    h.div
+                      .class(
+                        entry.stream === "stderr"
+                          ? "log-line log-stderr"
+                          : entry.stream === "system"
+                            ? "log-line log-system"
+                            : "log-line",
+                      )
+                      .children(
+                        h.span.class("log-time").children(entry.timestamp),
+                        h.span.children(`[${entry.jobId}/${entry.stepName}] ${entry.message}`),
+                      ),
                   ),
-          ),
+                ),
+        ),
+        isActive ? h.el("script", liveStreamScript) : undefined,
       ),
     });
   },

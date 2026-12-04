@@ -13,7 +13,7 @@ import {
 import { Effect, Layer } from "effect";
 import { HttpRouter } from "effect/http";
 import { describe, expect, it } from "vitest";
-import { ForgeUiRoutesLive } from "../src/index.js";
+import { ActionRunDetailPageComponent, ForgeUiRoutesLive, renderPage } from "../src/index.js";
 
 const makeBaseForgeLayer = () => {
   const gitLayer = PureTsGitBackendLive.pipe(
@@ -245,5 +245,96 @@ jobs:
     } finally {
       await dispose();
     }
+  });
+
+  it("renders SSE EventSource live streaming hook for active runs and raw log link on run detail", async () => {
+    const repo = {
+      id: "r1",
+      owner: "alice",
+      name: "factory",
+      description: "Factory repo",
+      defaultBranch: "main",
+      isPrivate: false,
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+    };
+
+    const runningHtml = await Effect.runPromise(
+      renderPage(ActionRunDetailPageComponent, {
+        repo,
+        run: {
+          id: "run-live-1",
+          executionId: "exec-1",
+          owner: "alice",
+          repo: "factory",
+          workflowName: "Validate Config",
+          event: "push",
+          ref: "main",
+          status: "running",
+          jobs: [],
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+        logs: [],
+      }),
+    );
+
+    expect(runningHtml).toContain('id="live-log-badge"');
+    expect(runningHtml).toContain(">Live<");
+    expect(runningHtml).toContain('id="action-log-terminal"');
+    expect(runningHtml).toContain(
+      'new EventSource("/api/v1/repos/alice/factory/actions/runs/run-live-1/logs/stream")',
+    );
+    expect(runningHtml).toContain('addEventListener("done"');
+    expect(runningHtml).toContain(
+      'href="/api/v1/repos/alice/factory/actions/runs/run-live-1/logs?format=text"',
+    );
+
+    const queuedHtml = await Effect.runPromise(
+      renderPage(ActionRunDetailPageComponent, {
+        repo,
+        run: {
+          id: "run-queued-2",
+          executionId: "exec-2",
+          owner: "alice",
+          repo: "factory",
+          workflowName: "Validate Config",
+          event: "push",
+          ref: "main",
+          status: "queued",
+          jobs: [],
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+        logs: [],
+      }),
+    );
+
+    expect(queuedHtml).toContain(
+      'new EventSource("/api/v1/repos/alice/factory/actions/runs/run-queued-2/logs/stream")',
+    );
+
+    const completedHtml = await Effect.runPromise(
+      renderPage(ActionRunDetailPageComponent, {
+        repo,
+        run: {
+          id: "run-done-3",
+          executionId: "exec-3",
+          owner: "alice",
+          repo: "factory",
+          workflowName: "Validate Config",
+          event: "push",
+          ref: "main",
+          status: "success",
+          jobs: [],
+          createdAt: "2026-01-01T00:00:00Z",
+        },
+        logs: [],
+      }),
+    );
+
+    expect(completedHtml).toContain(
+      'href="/api/v1/repos/alice/factory/actions/runs/run-done-3/logs?format=text"',
+    );
+    expect(completedHtml).not.toContain("new EventSource(");
+    expect(completedHtml).not.toContain('id="live-log-badge"');
   });
 });

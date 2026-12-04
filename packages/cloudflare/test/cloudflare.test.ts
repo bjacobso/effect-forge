@@ -1,11 +1,22 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { ActionsStore, type StepLog, type WorkflowRun } from "@effect-forge/actions";
+import {
+  ActionsService,
+  ActionsServiceLive,
+  ActionsStore,
+  makeEffectStepRunnerLayer,
+  type StepLog,
+  type WorkflowRun,
+} from "@effect-forge/actions";
 import {
   BlobStore,
   CollaborationStore,
   CommitStatusStore,
+  type ForgeGitEvent,
+  ForgeService,
+  ForgeServiceLive,
   MetadataStore,
   MultiTenantStore,
+  NoopWebhookDispatcherLive,
 } from "@effect-forge/core";
 import { FederationStore } from "@effect-forge/federation";
 import {
@@ -23,13 +34,17 @@ import {
   ZERO_OID,
 } from "@effect-forge/git";
 import { PackageIndexStore } from "@effect-forge/registry";
-import { Effect, Exit } from "effect";
+import { Effect, Exit, Layer } from "effect";
 import { describe, expect, it } from "vitest";
 import {
+  type CloudflareQueueLike,
   type D1DatabaseLike,
   type D1PreparedStatementLike,
   type DurableObjectNamespaceLike,
+  handleActionRunnerDurableObjectRequest,
+  handleActionsQueueBatch,
   handleRepoDurableObjectRequest,
+  makeActionRunnerDoGitEventDispatcherLayer,
   makeD1ActionsStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
@@ -38,6 +53,7 @@ import {
   makeD1MultiTenantStoreLayer,
   makeD1PackageIndexStoreLayer,
   makeDurableObjectGitBackendLayer,
+  makeQueueGitEventDispatcherLayer,
   makeR2BlobStoreLayer,
   makeR2GitObjectStoreLayer,
   makeSqlGitRefStoreLayer,
@@ -1146,6 +1162,209 @@ describe("RepoDurableObject & DurableObjectGitBackend", () => {
       expect(badRpcRes.status).toBe(500);
     } finally {
       closeAll();
+    }
+  });
+});
+
+describe("AsyncActions (Cloudflare Queue & ActionRunnerDurableObject)", () => {
+  const VALIDATE_WORKFLOW = [
+    "name: Validate JSON",
+    "on: [push]",
+    "jobs:",
+    "  validate:",
+    "    runs-on: effect-worker",
+    "    steps:",
+    "      - name: Validate JSON files",
+    "        uses: effect/validate-json",
+    "",
+  ].join("\n");
+
+  it("enqueues ForgeGitEvent to a Cloudflare Queue and executes workflows in handleActionsQueueBatch", async () => {
+    const { db, close } = createMockD1();
+    const bucket = createMockR2Bucket();
+    const { ns: repoNs, closeAll } = createMockDurableObjectNamespace(bucket);
+    try {
+      await Effect.runPromise(migrateAllD1Schemas(db));
+
+      const queued: Array<ForgeGitEvent> = [];
+      const mockQueue: CloudflareQueueLike = {
+        send: async (body) => {
+          queued.push(body as ForgeGitEvent);
+        },
+      };
+
+      const gitLayer = makeDurableObjectGitBackendLayer(repoNs, bucket);
+      const forgeLayer = ForgeServiceLive.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            makeD1MetadataStoreLayer(db),
+            makeD1CommitStatusStoreLayer(db),
+            gitLayer,
+            NoopWebhookDispatcherLive,
+            makeQueueGitEventDispatcherLayer(mockQueue),
+          ),
+        ),
+      );
+      const actionsLayer = ActionsServiceLive.pipe(
+        Layer.provide(Layer.merge(makeEffectStepRunnerLayer(), makeD1ActionsStoreLayer(db))),
+      );
+
+      const { commitOid, acked, runs, statuses } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const forgeSvc = yield* ForgeService;
+          const actionsSvc = yield* ActionsService;
+          const provisioned = yield* forgeSvc.provisionRepo({
+            owner: "acme",
+            name: "queue-demo",
+            files: {
+              "config/ok.json": '{"ok":true}\n',
+              ".forge/workflows/validate.yml": VALIDATE_WORKFLOW,
+            },
+          });
+
+          let ackCount = 0;
+          const batchRuns = yield* Effect.promise(() =>
+            handleActionsQueueBatch(
+              {
+                queue: "effect-forge-actions",
+                messages: queued.map((body, idx) => ({
+                  id: `msg-${idx}`,
+                  body,
+                  ack: () => {
+                    ackCount += 1;
+                  },
+                })),
+              },
+              actionsSvc,
+              forgeSvc,
+            ),
+          );
+
+          const commitStatuses = yield* forgeSvc.listCommitStatuses(
+            "acme",
+            "queue-demo",
+            provisioned.commitOid,
+          );
+          return {
+            commitOid: provisioned.commitOid,
+            acked: ackCount,
+            runs: batchRuns,
+            statuses: commitStatuses,
+          };
+        }).pipe(Effect.provide(Layer.merge(forgeLayer, actionsLayer))),
+      );
+
+      expect(commitOid).toMatch(/^[0-9a-f]{40}$/);
+      expect(queued).toHaveLength(1);
+      expect(queued[0]?._tag).toBe("Push");
+      expect(acked).toBe(1);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.status).toBe("success");
+      expect(statuses).toHaveLength(1);
+      expect(statuses[0]?.state).toBe("success");
+    } finally {
+      closeAll();
+      close();
+    }
+  });
+
+  it("dispatches ForgeGitEvent asynchronously to ActionRunnerDurableObject", async () => {
+    const { db, close } = createMockD1();
+    const bucket = createMockR2Bucket();
+    const { ns: repoNs, closeAll } = createMockDurableObjectNamespace(bucket);
+    try {
+      await Effect.runPromise(migrateAllD1Schemas(db));
+
+      const gitLayer = makeDurableObjectGitBackendLayer(repoNs, bucket);
+      const actionsLayer = ActionsServiceLive.pipe(
+        Layer.provide(Layer.merge(makeEffectStepRunnerLayer(), makeD1ActionsStoreLayer(db))),
+      );
+      const runnerForgeLayer = ForgeServiceLive.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            makeD1MetadataStoreLayer(db),
+            makeD1CommitStatusStoreLayer(db),
+            gitLayer,
+            NoopWebhookDispatcherLive,
+          ),
+        ),
+      );
+
+      let dispatchedCount = 0;
+      const actionRunnerNs: DurableObjectNamespaceLike = {
+        idFromName: (name) => name,
+        get: () => ({
+          fetch: async (input, init) => {
+            dispatchedCount += 1;
+            const request = input instanceof Request ? input : new Request(input, init);
+            return Effect.runPromise(
+              Effect.gen(function* () {
+                const actions = yield* ActionsService;
+                const runnerForge = yield* ForgeService;
+                return yield* Effect.promise(() =>
+                  handleActionRunnerDurableObjectRequest(request, actions, runnerForge),
+                );
+              }).pipe(Effect.provide(Layer.merge(actionsLayer, runnerForgeLayer))),
+            );
+          },
+        }),
+      };
+
+      const forgeLayer = ForgeServiceLive.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            makeD1MetadataStoreLayer(db),
+            makeD1CommitStatusStoreLayer(db),
+            gitLayer,
+            NoopWebhookDispatcherLive,
+            makeActionRunnerDoGitEventDispatcherLayer(actionRunnerNs),
+          ),
+        ),
+      );
+
+      const { runs, statuses, notFoundStatus } = await Effect.runPromise(
+        Effect.gen(function* () {
+          const forge = yield* ForgeService;
+          const actions = yield* ActionsService;
+          const provisioned = yield* forge.provisionRepo({
+            owner: "acme",
+            name: "do-runner-demo",
+            files: {
+              "config/bad.json": "{ invalid json\n",
+              ".forge/workflows/validate.yml": VALIDATE_WORKFLOW,
+            },
+          });
+
+          const listedRuns = yield* actions.listRuns("acme", "do-runner-demo");
+          const listedStatuses = yield* forge.listCommitStatuses(
+            "acme",
+            "do-runner-demo",
+            provisioned.commitOid,
+          );
+          const notFound = yield* Effect.promise(() =>
+            handleActionRunnerDurableObjectRequest(
+              new Request("https://action-runner-do/unknown", { method: "GET" }),
+              actions,
+              forge,
+            ),
+          );
+          return {
+            runs: listedRuns,
+            statuses: listedStatuses,
+            notFoundStatus: notFound.status,
+          };
+        }).pipe(Effect.provide(Layer.merge(forgeLayer, actionsLayer))),
+      );
+
+      expect(dispatchedCount).toBe(1);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]?.status).toBe("failure");
+      expect(statuses).toHaveLength(1);
+      expect(statuses[0]?.state).toBe("failure");
+      expect(notFoundStatus).toBe(404);
+    } finally {
+      closeAll();
+      close();
     }
   });
 });

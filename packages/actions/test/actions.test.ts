@@ -441,6 +441,51 @@ jobs:
         new Request("http://localhost/api/v1/repos/alice/demo/actions/runs/run-999/logs"),
       );
       expect(missingLogsRes.status).toBe(404);
+
+      const missingStreamRes = await handler(
+        new Request("http://localhost/api/v1/repos/alice/demo/actions/runs/run-999/logs/stream"),
+      );
+      expect(missingStreamRes.status).toBe(404);
+    });
+
+    it("streams live SSE log events and a done event on GET .../logs/stream", async () => {
+      const handler = createHandler();
+
+      const dispatchRes = await handler(
+        jsonRequest("/api/v1/repos/alice/demo/actions/dispatch", {
+          method: "POST",
+          body: { yaml: CI_WORKFLOW_YAML },
+        }),
+      );
+      expect(dispatchRes.status).toBe(201);
+      const created = (await dispatchRes.json()) as WorkflowRun;
+
+      const sseRes = await handler(
+        new Request(
+          `http://localhost/api/v1/repos/alice/demo/actions/runs/${created.id}/logs/stream`,
+        ),
+      );
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      expect(sseRes.headers.get("cache-control")).toBe("no-cache");
+
+      const body = await sseRes.text();
+      const blocks = body
+        .trim()
+        .split("\n\n")
+        .filter((b) => b.length > 0);
+      expect(blocks.length).toBeGreaterThanOrEqual(2);
+
+      const logBlocks = blocks.filter((b) => b.startsWith("data: "));
+      expect(logBlocks.length).toBeGreaterThan(0);
+      const parsedLogs = logBlocks.map((b) => JSON.parse(b.slice("data: ".length)) as StepLog);
+      expect(parsedLogs.some((l) => l.message === "Building project")).toBe(true);
+      expect(parsedLogs.some((l) => l.message === "Deployed successfully")).toBe(true);
+
+      const lastBlock = blocks[blocks.length - 1] ?? "";
+      expect(lastBlock).toContain("event: done");
+      const doneDataLine = lastBlock.split("\n").find((line) => line.startsWith("data: ")) ?? "";
+      expect(JSON.parse(doneDataLine.slice("data: ".length))).toEqual({ status: "success" });
     });
   });
 });

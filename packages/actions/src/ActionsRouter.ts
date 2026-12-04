@@ -1,4 +1,4 @@
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Stream } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { type ActionsError, ActionsService, type StepLog } from "./Engine.js";
 
@@ -56,6 +56,7 @@ const formatLogsAsText = (logs: ReadonlyArray<StepLog>): string =>
  * - `POST /api/v1/repos/:owner/:repo/actions/dispatch`
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId`
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId/logs`
+ * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId/logs/stream` (SSE)
  */
 export const ActionsRoutesLive = HttpRouter.use((router) =>
   Effect.gen(function* () {
@@ -134,6 +135,48 @@ export const ActionsRoutesLive = HttpRouter.use((router) =>
             });
           }
           return HttpServerResponse.jsonUnsafe({ runId, logs });
+        }),
+      ),
+    );
+
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/actions/runs/:runId/logs/stream", () =>
+      handleActions(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repo = params.repo ?? "";
+          const runId = params.runId ?? "";
+          const initialRun = yield* actions.getRun(owner, repo, runId);
+          const encoder = new TextEncoder();
+
+          const logEvents = actions.streamRunLogs(owner, repo, runId).pipe(
+            Stream.map((entry) => encoder.encode(`data: ${JSON.stringify(entry)}\n\n`)),
+            Stream.catch(() => Stream.empty),
+          );
+
+          const doneEvent = Stream.fromEffect(
+            actions.getRun(owner, repo, runId).pipe(
+              Effect.map((r) =>
+                encoder.encode(`event: done\ndata: ${JSON.stringify({ status: r.status })}\n\n`),
+              ),
+              Effect.catch(() =>
+                Effect.succeed(
+                  encoder.encode(
+                    `event: done\ndata: ${JSON.stringify({ status: initialRun.status })}\n\n`,
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          const sseStream = Stream.concat(logEvents, doneEvent);
+          return HttpServerResponse.stream(sseStream, {
+            contentType: "text/event-stream; charset=utf-8",
+            headers: {
+              "cache-control": "no-cache",
+              connection: "keep-alive",
+            },
+          });
         }),
       ),
     );

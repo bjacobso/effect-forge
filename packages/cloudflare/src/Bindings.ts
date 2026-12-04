@@ -70,3 +70,19 @@ export interface DurableObjectNamespaceLike {
   idFromName(name: string): unknown;
   get(id: unknown): DurableObjectStubLike;
 }
+
+export interface CloudflareQueueLike {
+  send(body: unknown): Promise<void>;
+}
+
+export interface CloudflareQueueMessageLike<T = unknown> {
+  readonly id?: string | undefined;
+  readonly body: T;
+  readonly ack?: (() => void) | undefined;
+  readonly retry?: (() => void) | undefined;
+}
+
+export interface CloudflareQueueBatchLike<T = unknown> {
+  readonly queue?: string | undefined;
+  readonly messages: ReadonlyArray<CloudflareQueueMessageLike<T>>;
+}

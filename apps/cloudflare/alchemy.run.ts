@@ -31,6 +31,10 @@ const repoDo = DurableObjectNamespace("repo-do", {
   sqlite: true,
 });
 
+const actionRunnerDo = DurableObjectNamespace("action-runner-do", {
+  className: "ActionRunnerDurableObject",
+});
+
 const forgeObjects = await R2Bucket("forge-objects", {
   name: `effect-forge-objects-${stage}`,
 });
@@ -46,6 +50,7 @@ export const worker = await Worker("forge-worker", {
   compatibilityFlags: ["nodejs_compat"],
   bindings: {
     REPO_DO: repoDo,
+    ACTION_RUNNER_DO: actionRunnerDo,
     FORGE_OBJECTS: forgeObjects,
     FORGE_DB: forgeDb,
   },
