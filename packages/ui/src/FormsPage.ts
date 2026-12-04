@@ -3,6 +3,7 @@ import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
 import { pageShell } from "./Layout.js";
+import { Button, FormError, inputClass, textareaClass, x } from "./primitives.js";
 
 export const LoginPagePropsSchema = Schema.Struct({
   users: Schema.Array(UserSchema),
@@ -26,18 +27,18 @@ export const LoginPageComponent = Html.component({
     return pageShell(h, {
       currentUser: currentUser ?? null,
       breadcrumbs: [{ label: "Explore", href: "/" }, { label: "Sign In" }],
-      content: h.section.class("card").children(
-        h.div.class("card-header").children("Sign In to effect-forge"),
-        h.div.class("card-body").children(
-          error ? h.div.class("form-error").children(error) : undefined,
+      content: h.section.class(x("panelCard", "authCard")).children(
+        h.div.class(x("panelHeader")).children("Sign in to effect-forge"),
+        h.div.class(x("panelBody")).children(
+          FormError(h, error),
           h.form
             .attr("method", "post")
             .attr("action", "/login")
             .children(
-              h.div.class("form-group").children(
-                h.label.class("form-label").attr("for", "username").children("Username"),
+              h.div.class(x("formGroup")).children(
+                h.label.class(x("formLabel")).attr("for", "username").children("Username"),
                 h.input
-                  .class("form-input")
+                  .class(inputClass())
                   .attr("id", "username")
                   .attr("name", "username")
                   .attr("type", "text")
@@ -45,14 +46,12 @@ export const LoginPageComponent = Html.component({
                   .attr("placeholder", users[0]?.username ?? "alice"),
               ),
               h.div
-                .class("form-actions")
-                .children(
-                  h.button.class("btn btn-primary").attr("type", "submit").children("Sign In"),
-                ),
+                .class(x("formActions"))
+                .children(Button(h, { label: "Sign In", type: "submit", variant: "primary" })),
             ),
           users.length > 0
             ? h.p
-                .class("muted")
+                .class(x("muted"))
                 .children(`Registered users: ${users.map((u) => `@${u.username}`).join(", ")}`)
             : undefined,
         ),
@@ -84,20 +83,20 @@ export const NewRepoPageComponent = Html.component({
     return pageShell(h, {
       currentUser: currentUser ?? null,
       breadcrumbs: [{ label: "Explore", href: "/" }, { label: "New Repository" }],
-      content: h.section.class("card").children(
-        h.div.class("card-header").children("Create a New Repository"),
-        h.div.class("card-body").children(
-          error ? h.div.class("form-error").children(error) : undefined,
+      content: h.section.class(x("panelCard", "narrow")).children(
+        h.div.class(x("panelHeader")).children("Create a new repository"),
+        h.div.class(x("panelBody")).children(
+          FormError(h, error),
           h.form
             .attr("method", "post")
             .attr("action", "/new")
             .children(
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.class("form-label").attr("for", "owner").children("Owner"),
+                  h.label.class(x("formLabel")).attr("for", "owner").children("Owner"),
                   h.input
-                    .class("form-input")
+                    .class(inputClass())
                     .attr("id", "owner")
                     .attr("name", "owner")
                     .attr("type", "text")
@@ -105,11 +104,11 @@ export const NewRepoPageComponent = Html.component({
                     .value(defaultOwner),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.class("form-label").attr("for", "name").children("Repository Name"),
+                  h.label.class(x("formLabel")).attr("for", "name").children("Repository Name"),
                   h.input
-                    .class("form-input")
+                    .class(inputClass())
                     .attr("id", "name")
                     .attr("name", "name")
                     .attr("type", "text")
@@ -117,58 +116,62 @@ export const NewRepoPageComponent = Html.component({
                     .attr("placeholder", "my-effect-repo"),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.class("form-label").attr("for", "description").children("Description"),
+                  h.label.class(x("formLabel")).attr("for", "description").children("Description"),
                   h.input
-                    .class("form-input")
+                    .class(inputClass())
                     .attr("id", "description")
                     .attr("name", "description")
                     .attr("type", "text")
                     .attr("placeholder", "Optional repository description"),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
                   h.label
-                    .class("form-label")
+                    .class(x("formLabel"))
                     .attr("for", "defaultBranch")
                     .children("Default Branch"),
                   h.input
-                    .class("form-input")
+                    .class(inputClass())
                     .attr("id", "defaultBranch")
                     .attr("name", "defaultBranch")
                     .attr("type", "text")
                     .value("main"),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.children(
-                    h.input
-                      .attr("type", "checkbox")
-                      .attr("name", "autoInit")
-                      .attr("value", "on")
-                      .checked(true),
-                    " Initialize repository with README.md",
-                  ),
+                  h.label
+                    .class(x("formCheckbox"))
+                    .children(
+                      h.input
+                        .attr("type", "checkbox")
+                        .attr("name", "autoInit")
+                        .attr("value", "on")
+                        .checked(true),
+                      "Initialize repository with README.md",
+                    ),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.children(
-                    h.input.attr("type", "checkbox").attr("name", "isPrivate").attr("value", "on"),
-                    " Private repository",
-                  ),
+                  h.label
+                    .class(x("formCheckbox"))
+                    .children(
+                      h.input
+                        .attr("type", "checkbox")
+                        .attr("name", "isPrivate")
+                        .attr("value", "on"),
+                      "Private repository",
+                    ),
                 ),
               h.div
-                .class("form-actions")
+                .class(x("formActions"))
                 .children(
-                  h.button
-                    .class("btn btn-primary")
-                    .attr("type", "submit")
-                    .children("Create Repository"),
-                  h.a.class("btn").attr("href", "/").children("Cancel"),
+                  Button(h, { label: "Create Repository", type: "submit", variant: "primary" }),
+                  Button(h, { label: "Cancel", href: "/", variant: "ghost" }),
                 ),
             ),
         ),
@@ -216,20 +219,20 @@ export const NewIssuePageComponent = Html.component({
         { label: "Issues", href: issuesHref },
         { label: "New Issue" },
       ],
-      content: h.section.class("card").children(
-        h.div.class("card-header").children("Open New Issue"),
-        h.div.class("card-body").children(
-          error ? h.div.class("form-error").children(error) : undefined,
+      content: h.section.class(x("panelCard", "narrow")).children(
+        h.div.class(x("panelHeader")).children("Open a new issue"),
+        h.div.class(x("panelBody")).children(
+          FormError(h, error),
           h.form
             .attr("method", "post")
             .attr("action", `${issuesHref}/new`)
             .children(
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.class("form-label").attr("for", "title").children("Title"),
+                  h.label.class(x("formLabel")).attr("for", "title").children("Title"),
                   h.input
-                    .class("form-input")
+                    .class(inputClass())
                     .attr("id", "title")
                     .attr("name", "title")
                     .attr("type", "text")
@@ -237,28 +240,28 @@ export const NewIssuePageComponent = Html.component({
                     .attr("placeholder", "Issue title"),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
                   h.label
-                    .class("form-label")
+                    .class(x("formLabel"))
                     .attr("for", "body")
                     .children("Description (Markdown)"),
                   h.textarea
-                    .class("form-textarea")
+                    .class(textareaClass())
                     .attr("id", "body")
                     .attr("name", "body")
                     .attr("rows", "6")
                     .attr("placeholder", "Describe the issue..."),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
                   h.label
-                    .class("form-label")
+                    .class(x("formLabel"))
                     .attr("for", "labels")
                     .children("Labels (comma-separated)"),
                   h.input
-                    .class("form-input")
+                    .class(inputClass())
                     .attr("id", "labels")
                     .attr("name", "labels")
                     .attr("type", "text")
@@ -266,11 +269,14 @@ export const NewIssuePageComponent = Html.component({
                 ),
               !currentUser
                 ? h.div
-                    .class("form-group")
+                    .class(x("formGroup"))
                     .children(
-                      h.label.class("form-label").attr("for", "authorUsername").children("Author"),
+                      h.label
+                        .class(x("formLabel"))
+                        .attr("for", "authorUsername")
+                        .children("Author"),
                       h.input
-                        .class("form-input")
+                        .class(inputClass())
                         .attr("id", "authorUsername")
                         .attr("name", "authorUsername")
                         .attr("type", "text")
@@ -278,10 +284,10 @@ export const NewIssuePageComponent = Html.component({
                     )
                 : undefined,
               h.div
-                .class("form-actions")
+                .class(x("formActions"))
                 .children(
-                  h.button.class("btn btn-primary").attr("type", "submit").children("Submit Issue"),
-                  h.a.class("btn").attr("href", issuesHref).children("Cancel"),
+                  Button(h, { label: "Submit Issue", type: "submit", variant: "primary" }),
+                  Button(h, { label: "Cancel", href: issuesHref, variant: "ghost" }),
                 ),
             ),
         ),
@@ -336,22 +342,22 @@ export const EditFilePageComponent = Html.component({
         { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
         { label: `Edit ${filePath || "file"}` },
       ],
-      content: h.section.class("card").children(
+      content: h.section.class(x("panelCard")).children(
         h.div
-          .class("card-header")
-          .children(h.span.class("mono").children(`Editing ${filePath} on ${ref}`)),
-        h.div.class("card-body").children(
-          error ? h.div.class("form-error").children(error) : undefined,
+          .class(x("panelHeader"))
+          .children(h.span.class(x("mono")).children(`Editing ${filePath} on ${ref}`)),
+        h.div.class(x("panelBody")).children(
+          FormError(h, error),
           h.form
             .attr("method", "post")
             .attr("action", `/${repo.owner}/${repo.name}/edit/${encodedRef}`)
             .children(
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.class("form-label").attr("for", "path").children("File Path"),
+                  h.label.class(x("formLabel")).attr("for", "path").children("File Path"),
                   h.input
-                    .class("form-input mono")
+                    .class(inputClass(true))
                     .attr("id", "path")
                     .attr("name", "path")
                     .attr("type", "text")
@@ -359,20 +365,20 @@ export const EditFilePageComponent = Html.component({
                     .value(filePath),
                 ),
               h.div
-                .class("form-group")
+                .class(x("formGroup"))
                 .children(
-                  h.label.class("form-label").attr("for", "content").children("Content"),
+                  h.label.class(x("formLabel")).attr("for", "content").children("Content"),
                   h.textarea
-                    .class("form-textarea mono")
+                    .class(textareaClass(true))
                     .attr("id", "content")
                     .attr("name", "content")
                     .attr("rows", "16")
                     .value(content),
                 ),
-              h.div.class("form-group").children(
-                h.label.class("form-label").attr("for", "message").children("Commit Message"),
+              h.div.class(x("formGroup")).children(
+                h.label.class(x("formLabel")).attr("for", "message").children("Commit Message"),
                 h.input
-                  .class("form-input")
+                  .class(inputClass())
                   .attr("id", "message")
                   .attr("name", "message")
                   .attr("type", "text")
@@ -380,13 +386,10 @@ export const EditFilePageComponent = Html.component({
                   .value(`Update ${filePath || "file"}`),
               ),
               h.div
-                .class("form-actions")
+                .class(x("formActions"))
                 .children(
-                  h.button
-                    .class("btn btn-primary")
-                    .attr("type", "submit")
-                    .children("Commit Changes"),
-                  h.a.class("btn").attr("href", cancelHref).children("Cancel"),
+                  Button(h, { label: "Commit Changes", type: "submit", variant: "primary" }),
+                  Button(h, { label: "Cancel", href: cancelHref, variant: "ghost" }),
                 ),
             ),
         ),

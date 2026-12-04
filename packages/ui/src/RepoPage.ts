@@ -3,9 +3,18 @@ import { Schema } from "effect";
 import { Head } from "effect/ui";
 import type { View } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
-import { highlightCodeLine } from "./DiffRenderer.js";
+import { highlightCodeLine, isHighlightable } from "./DiffRenderer.js";
 import { type Breadcrumb, pageShell, renderMarkdown } from "./Layout.js";
-import { FileTree, type FileTreeItem, PanelCard, SplitPane } from "./primitives.js";
+import {
+  Button,
+  EmptyState,
+  FileTree,
+  type FileTreeItem,
+  PanelCard,
+  PillGroup,
+  SplitPane,
+  x,
+} from "./primitives.js";
 
 export const TreeEntrySchema = Schema.Struct({
   mode: Schema.String,
@@ -69,14 +78,15 @@ const renderBranchSelector = <Msg>(
 ): View.Content<Msg> => {
   const list = branches.includes(currentRef) ? branches : [currentRef, ...branches];
   const query = path ? `?path=${encodeURIComponent(path)}` : "";
-  return h.div.class("branch-selector").children(
-    h.span.class("muted").children("Branch:"),
-    ...list.map((branch) =>
-      h.a
-        .class(branch === currentRef ? "branch-pill active" : "branch-pill")
-        .attr("href", `/${owner}/${repo}/${target}/${encodeURIComponent(branch)}${query}`)
-        .children(branch),
-    ),
+  return PillGroup(
+    h,
+    "Branch",
+    list.map((branch) => ({
+      label: branch,
+      href: `/${owner}/${repo}/${target}/${encodeURIComponent(branch)}${query}`,
+      active: branch === currentRef,
+      mono: true,
+    })),
   );
 };
 
@@ -129,12 +139,12 @@ export const RepoPageComponent = Html.component({
       },
       breadcrumbs: buildPathBreadcrumbs(repo.owner, repo.name, ref, subpath),
       content: h.div.children(
-        h.div.class("toolbar").children(
+        h.div.class(x("pageToolbar")).children(
           renderBranchSelector(h, repo.owner, repo.name, ref, branches, "tree", subpath),
-          h.a
-            .class("btn")
-            .attr("href", `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(ref)}`)
-            .children("Commit History"),
+          Button(h, {
+            label: "Commit History",
+            href: `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(ref)}`,
+          }),
         ),
         SplitPane(h, {
           sidebar: [
@@ -148,37 +158,39 @@ export const RepoPageComponent = Html.component({
           main: [
             PanelCard(h, {
               title: subpath ? `${ref}:${subpath}` : ref,
-              headerRight: h.span.class("muted").children(`${sortedEntries.length} items`),
+              headerRight: h.span.class(x("muted")).children(`${sortedEntries.length} items`),
               noPadding: true,
               body:
                 sortedEntries.length === 0 && !subpath
-                  ? h.div.class("empty-state").children("This repository is empty.")
-                  : h.table.class("table").children(
+                  ? EmptyState(h, "This repository is empty.")
+                  : h.table.class(x("table")).children(
                       h.thead.children(
                         h.tr.children(
-                          h.th.children("Name"),
-                          h.th.children("Type"),
-                          h.th.children("Mode"),
-                          h.th.children("OID"),
+                          h.th.class(x("th")).children("Name"),
+                          h.th.class(x("th", "colMeta")).children("Mode"),
+                          h.th.class(x("th", "colMeta")).children("OID"),
                         ),
                       ),
                       h.tbody.children(
                         subpath
-                          ? h.tr.children(
-                              h.td.children(
-                                h.a
-                                  .attr(
-                                    "href",
-                                    parentPath
-                                      ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(parentPath)}`
-                                      : `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}`,
-                                  )
-                                  .children(".."),
-                              ),
-                              h.td.class("muted").children("parent"),
-                              h.td.class("mono muted").children(""),
-                              h.td.class("mono muted").children(""),
-                            )
+                          ? h.tr
+                              .class(x("tr"))
+                              .children(
+                                h.td
+                                  .class(x("td"))
+                                  .children(
+                                    h.a
+                                      .attr(
+                                        "href",
+                                        parentPath
+                                          ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(parentPath)}`
+                                          : `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}`,
+                                      )
+                                      .children(".."),
+                                  ),
+                                h.td.class(x("td", "colMeta")).children(""),
+                                h.td.class(x("td", "colMeta")).children(""),
+                              )
                           : undefined,
                         ...sortedEntries.map((entry) => {
                           const entryPath = subpath ? `${subpath}/${entry.name}` : entry.name;
@@ -186,20 +198,23 @@ export const RepoPageComponent = Html.component({
                             entry.kind === "tree"
                               ? `/${repo.owner}/${repo.name}/tree/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`
                               : `/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(entryPath)}`;
-                          return h.tr.children(
-                            h.td.children(
-                              h.a
-                                .attr("href", href)
-                                .children(entry.kind === "tree" ? `${entry.name}/` : entry.name),
-                            ),
-                            h.td.children(
-                              h.span
-                                .class(entry.kind === "tree" ? "badge badge-accent" : "badge")
-                                .children(entry.kind === "tree" ? "dir" : "file"),
-                            ),
-                            h.td.class("mono muted").children(entry.mode),
-                            h.td.class("mono muted").children(entry.oid.slice(0, 7)),
-                          );
+                          return h.tr
+                            .class(x("tr"))
+                            .children(
+                              h.td
+                                .class(x("td"))
+                                .children(
+                                  h.a
+                                    .attr("href", href)
+                                    .children(
+                                      entry.kind === "tree" ? `${entry.name}/` : entry.name,
+                                    ),
+                                ),
+                              h.td.class(x("td", "colMeta", "mono", "muted")).children(entry.mode),
+                              h.td
+                                .class(x("td", "colMeta", "mono", "muted"))
+                                .children(entry.oid.slice(0, 7)),
+                            );
                         }),
                       ),
                     ),
@@ -249,6 +264,7 @@ export const BlobPageComponent = Html.component({
     }
 
     const parentDir = filePath.split("/").slice(0, -1).join("/");
+    const highlight = isHighlightable(filePath);
     const fileName = filePath.split("/").pop() ?? filePath;
 
     return pageShell(h, {
@@ -263,25 +279,19 @@ export const BlobPageComponent = Html.component({
       },
       breadcrumbs: buildPathBreadcrumbs(repo.owner, repo.name, ref, filePath),
       content: h.div.children(
-        h.div.class("toolbar").children(
+        h.div.class(x("pageToolbar")).children(
           renderBranchSelector(h, repo.owner, repo.name, ref, branches, "blob", filePath),
-          h.div.class("branch-selector").children(
+          h.div.class(x("inlineRow")).children(
             !isBinary
-              ? h.a
-                  .class("btn")
-                  .attr(
-                    "href",
-                    `/${repo.owner}/${repo.name}/edit/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
-                  )
-                  .children("Edit File")
+              ? Button(h, {
+                  label: "Edit File",
+                  href: `/${repo.owner}/${repo.name}/edit/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
+                })
               : undefined,
-            h.a
-              .class("btn")
-              .attr(
-                "href",
-                `/api/v1/repos/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
-              )
-              .children("Raw"),
+            Button(h, {
+              label: "Raw",
+              href: `/api/v1/repos/${repo.owner}/${repo.name}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
+            }),
           ),
         ),
         SplitPane(h, {
@@ -314,31 +324,38 @@ export const BlobPageComponent = Html.component({
             PanelCard(h, {
               title: filePath,
               headerRight: h.span
-                .class("muted mono")
+                .class(x("muted", "mono"))
                 .children(
                   isBinary ? `Binary · ${byteLength} B` : `${lines.length} lines · ${byteLength} B`,
                 ),
               noPadding: true,
               body: isBinary
                 ? h.div
-                    .class("empty-state")
+                    .class(x("emptyState"))
                     .children(`Binary file (${byteLength} bytes) cannot be displayed inline.`)
-                : h.table.class("code-table").children(
-                    h.tbody.children(
-                      ...lines.map((line, index) => {
-                        const lineNumber = index + 1;
-                        const anchor = `L${lineNumber}`;
-                        return h.tr
-                          .attr("id", anchor)
-                          .children(
-                            h.td
-                              .class("code-ln")
-                              .children(h.a.attr("href", `#${anchor}`).children(`${lineNumber}`)),
-                            h.td
-                              .class("code-line")
-                              .children(line ? highlightCodeLine(h, line) : " "),
-                          );
-                      }),
+                : h.div.class(x("codeScroll")).children(
+                    h.table.class(x("codeTable")).children(
+                      h.tbody.children(
+                        ...lines.map((line, index) => {
+                          const lineNumber = index + 1;
+                          const anchor = `L${lineNumber}`;
+                          return h.tr
+                            .attr("id", anchor)
+                            .children(
+                              h.td
+                                .class(x("codeLn"))
+                                .children(
+                                  h.a
+                                    .class(x("codeLnLink"))
+                                    .attr("href", `#${anchor}`)
+                                    .children(`${lineNumber}`),
+                                ),
+                              h.td
+                                .class(x("codeLine"))
+                                .children(line ? highlightCodeLine(h, line, highlight) : " "),
+                            );
+                        }),
+                      ),
                     ),
                   ),
             }),

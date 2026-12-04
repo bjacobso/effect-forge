@@ -7,29 +7,41 @@ import {
 import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
-import { CommitStatusViewSchema, DiffFileViewSchema, renderCommitStatuses } from "./CommitsPage.js";
+import { CommitStatusViewSchema, DiffFileViewSchema } from "./CommitsPage.js";
 import { countDiffStats, renderMultiFileDiff } from "./DiffRenderer.js";
-import { pageShell, renderMarkdown } from "./Layout.js";
+import { CommentCard, formatTimestamp, pageShell, pluralize, shortRef } from "./Layout.js";
 import {
+  Badge,
+  type BadgeTone,
+  Button,
   type CheckRowItem,
   ChecksCard,
+  EmptyState,
+  Field,
   FileTree,
   type FileTreeItem,
+  PageHeader,
   PanelCard,
+  PillGroup,
   type RuneStatus,
+  SectionTitle,
+  selectClass,
   SplitPane,
+  textareaClass,
+  x,
 } from "./primitives.js";
 
-const prStateBadgeClass = (state: "open" | "closed" | "merged"): string => {
-  switch (state) {
-    case "open":
-      return "badge badge-open";
-    case "merged":
-      return "badge badge-merged";
-    case "closed":
-      return "badge badge-closed";
-  }
-};
+const prStateTone = (state: "open" | "closed" | "merged"): BadgeTone =>
+  state === "open" ? "success" : state === "merged" ? "violet" : "danger";
+
+const PrStateBadge = <Msg>(h: Html.H<Msg>, state: "open" | "closed" | "merged") =>
+  Badge(h, { label: state, tone: prStateTone(state) });
+
+const reviewTone = (state: string): BadgeTone =>
+  state === "approved" ? "success" : state === "changes_requested" ? "danger" : "default";
+
+const BranchFlow = <Msg>(h: Html.H<Msg>, headRef: string, baseRef: string) =>
+  Badge(h, { label: `${shortRef(headRef)} → ${shortRef(baseRef)}`, mono: true });
 
 const toRuneStatus = (state: "pending" | "success" | "failure" | "error"): RuneStatus => {
   switch (state) {
@@ -42,9 +54,6 @@ const toRuneStatus = (state: "pending" | "success" | "failure" | "error"): RuneS
       return "pending";
   }
 };
-
-const shortRef = (ref: string): string =>
-  ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
 
 export const PullsListPagePropsSchema = Schema.Struct({
   repo: RepositorySchema,
@@ -85,60 +94,54 @@ export const PullsListPageComponent = Html.component({
         { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
         { label: "Pull Requests" },
       ],
-      content: h.div.children(
-        h.div.class("toolbar").children(
-          h.div.class("branch-selector").children(
-            h.a
-              .class(stateFilter === null ? "branch-pill active" : "branch-pill")
-              .attr("href", baseHref)
-              .children("All"),
-            h.a
-              .class(stateFilter === "open" ? "branch-pill active" : "branch-pill")
-              .attr("href", `${baseHref}?state=open`)
-              .children("Open"),
-            h.a
-              .class(stateFilter === "merged" ? "branch-pill active" : "branch-pill")
-              .attr("href", `${baseHref}?state=merged`)
-              .children("Merged"),
-            h.a
-              .class(stateFilter === "closed" ? "branch-pill active" : "branch-pill")
-              .attr("href", `${baseHref}?state=closed`)
-              .children("Closed"),
-          ),
-          h.span.class("muted").children(`${pulls.length} pull requests`),
+      content: h.div.class(x("stack")).children(
+        h.div.class(x("pageToolbar")).children(
+          PillGroup(h, undefined, [
+            { label: "All", href: baseHref, active: stateFilter === null },
+            { label: "Open", href: `${baseHref}?state=open`, active: stateFilter === "open" },
+            {
+              label: "Merged",
+              href: `${baseHref}?state=merged`,
+              active: stateFilter === "merged",
+            },
+            {
+              label: "Closed",
+              href: `${baseHref}?state=closed`,
+              active: stateFilter === "closed",
+            },
+          ]),
+          h.span.class(x("muted")).children(pluralize(pulls.length, "pull request")),
         ),
         PanelCard(h, {
           title: "Pull Requests",
           noPadding: true,
           body:
             pulls.length === 0
-              ? h.div.class("empty-state").children("No pull requests match this filter.")
-              : h.ul
-                  .class("list")
-                  .children(
-                    ...pulls.map((pr) =>
-                      h.li
-                        .class("list-item")
-                        .children(
-                          h.div.children(
-                            h.div.children(
-                              h.span.class(prStateBadgeClass(pr.state)).children(pr.state),
-                              " ",
-                              h.a
-                                .attr("href", `${baseHref}/${pr.number}`)
-                                .children(`#${pr.number} ${pr.title}`),
-                              " ",
-                              h.span
-                                .class("badge mono")
-                                .children(`${shortRef(pr.headRef)} -> ${shortRef(pr.baseRef)}`),
+              ? EmptyState(h, "No pull requests match this filter.")
+              : h.ul.class(x("list")).children(
+                  ...pulls.map((pr) =>
+                    h.li.class(x("listItem")).children(
+                      h.div.class(x("listItemMain")).children(
+                        h.div.class(x("inlineRow")).children(
+                          PrStateBadge(h, pr.state),
+                          h.a
+                            .class(x("quietLink"))
+                            .attr("href", `${baseHref}/${pr.number}`)
+                            .children(
+                              h.span.class(x("faint")).children(`#${pr.number} `),
+                              pr.title,
                             ),
-                            h.div
-                              .class("muted")
-                              .children(`Opened by @${pr.authorUsername} · ${pr.createdAt}`),
-                          ),
+                          BranchFlow(h, pr.headRef, pr.baseRef),
                         ),
+                        h.div
+                          .class(x("listItemMeta"))
+                          .children(
+                            `Opened by @${pr.authorUsername} · ${formatTimestamp(pr.createdAt)}`,
+                          ),
+                      ),
                     ),
                   ),
+                ),
         }),
       ),
     });
@@ -218,25 +221,17 @@ export const PullDetailPageComponent = Html.component({
         { label: `#${pull.number}` },
       ],
       content: h.div.children(
-        h.div
-          .class("toolbar")
-          .children(
-            h.div.children(
-              h.h2.children(`#${pull.number} ${pull.title}`),
-              h.div
-                .class("branch-selector")
-                .children(
-                  h.span.class(prStateBadgeClass(pull.state)).children(pull.state),
-                  h.span
-                    .class("badge mono")
-                    .children(`${shortRef(pull.headRef)} -> ${shortRef(pull.baseRef)}`),
-                  h.span
-                    .class("muted")
-                    .children(`Opened by @${pull.authorUsername} on ${pull.createdAt}`),
-                  commitStatuses.length > 0 ? renderCommitStatuses(h, commitStatuses) : undefined,
-                ),
-            ),
-          ),
+        PageHeader(h, {
+          number: `#${pull.number}`,
+          title: pull.title,
+          meta: [
+            PrStateBadge(h, pull.state),
+            BranchFlow(h, pull.headRef, pull.baseRef),
+            h.span
+              .class(x("muted"))
+              .children(`Opened by @${pull.authorUsername} on ${formatTimestamp(pull.createdAt)}`),
+          ],
+        }),
         SplitPane(h, {
           sidebar: [
             ChecksCard(h, {
@@ -257,64 +252,57 @@ export const PullDetailPageComponent = Html.component({
                     ],
             }),
             FileTree(h, {
-              title: "Git changes",
+              title: "Changed files",
               additions: totalAdditions,
               deletions: totalDeletions,
               items: treeItems,
-              showFilter: true,
+              showFilter: diffFiles.length > 6,
               filterPlaceholder: "Filter changed files...",
             }),
           ],
           main: [
-            h.article
-              .class("comment-card")
-              .children(
-                h.div
-                  .class("comment-header")
-                  .children(
-                    h.strong.children(`@${pull.authorUsername}`),
-                    h.span.class("muted").children(pull.createdAt),
-                  ),
-                h.div
-                  .class("comment-body")
-                  .children(
-                    pull.body.trim().length > 0
-                      ? renderMarkdown(h, pull.body)
-                      : h.p.class("muted").children("No description provided."),
-                  ),
-              ),
+            CommentCard(h, {
+              author: pull.authorUsername,
+              createdAt: pull.createdAt,
+              body: pull.body,
+            }),
             pull.state === "open"
               ? PanelCard(h, {
-                  title: "Merge Pull Request",
                   body: h.form
+                    .class(x("callout"))
                     .attr("method", "post")
                     .attr("action", mergeAction)
                     .children(
-                      h.p
-                        .class("muted")
-                        .children(
-                          `Merge ${shortRef(pull.headRef)} into ${shortRef(pull.baseRef)}.`,
-                        ),
-                      h.button
-                        .class("btn btn-primary")
-                        .attr("type", "submit")
-                        .children("Merge Pull Request"),
+                      h.div.children(
+                        h.div.class(x("calloutTitle")).children("Ready to merge"),
+                        h.div
+                          .class(x("muted"))
+                          .children(
+                            `Merge ${shortRef(pull.headRef)} into ${shortRef(pull.baseRef)}.`,
+                          ),
+                      ),
+                      Button(h, {
+                        label: "Merge Pull Request",
+                        type: "submit",
+                        variant: "primary",
+                      }),
                     ),
                 })
               : pull.mergeCommitOid
                 ? PanelCard(h, {
-                    body: h.div.children(
-                      h.span.class("badge badge-merged").children("Merged"),
-                      " ",
-                      h.span
-                        .class("mono muted")
-                        .children(`Merge commit: ${pull.mergeCommitOid.slice(0, 12)}`),
-                    ),
+                    body: h.div
+                      .class(x("inlineRow"))
+                      .children(
+                        Badge(h, { label: "Merged", tone: "violet" }),
+                        h.span
+                          .class(x("muted", "mono"))
+                          .children(`Merge commit ${pull.mergeCommitOid.slice(0, 12)}`),
+                      ),
                   })
                 : undefined,
             diffFiles.length > 0
               ? h.section.children(
-                  h.h3.children(`Files Changed (${diffFiles.length})`),
+                  SectionTitle(h, "Files changed", diffFiles.length),
                   renderMultiFileDiff(
                     h,
                     diffFiles.map((f, idx) => ({
@@ -328,112 +316,75 @@ export const PullDetailPageComponent = Html.component({
                 )
               : undefined,
             h.section.children(
-              h.h3.children(`Reviews (${reviews.length})`),
-              reviews.length === 0
-                ? PanelCard(h, {
-                    noPadding: true,
-                    body: h.div.class("empty-state").children("No reviews yet."),
-                  })
-                : h.div.children(
-                    ...reviews.map((review) =>
-                      h.article
-                        .class("comment-card")
-                        .children(
-                          h.div
-                            .class("comment-header")
-                            .children(
-                              h.span.children(
-                                h.strong.children(`@${review.authorUsername}`),
-                                " ",
-                                h.span
-                                  .class(
-                                    review.state === "approved"
-                                      ? "badge badge-open"
-                                      : review.state === "changes_requested"
-                                        ? "badge badge-closed"
-                                        : "badge",
-                                  )
-                                  .children(review.state),
-                              ),
-                              h.span.class("muted").children(review.createdAt),
-                            ),
-                          review.body.trim().length > 0
-                            ? h.div.class("comment-body").children(renderMarkdown(h, review.body))
-                            : undefined,
-                        ),
-                    ),
-                  ),
-              PanelCard(h, {
-                title: "Submit Review",
-                body: h.form
-                  .attr("method", "post")
-                  .attr("action", `${pullHref}/reviews`)
-                  .children(
-                    h.div
-                      .class("form-group")
-                      .children(
-                        h.label
-                          .class("form-label")
-                          .attr("for", "review-state")
-                          .children("Decision"),
-                        h.select
-                          .class("form-select")
-                          .attr("id", "review-state")
-                          .attr("name", "state")
-                          .children(
-                            h.option.attr("value", "approved").children("Approve"),
-                            h.option.attr("value", "commented").children("Comment"),
-                            h.option.attr("value", "changes_requested").children("Request Changes"),
-                          ),
-                      ),
-                    h.div
-                      .class("form-group")
-                      .children(
-                        h.label
-                          .class("form-label")
-                          .attr("for", "review-body")
-                          .children("Review Comment"),
-                        h.textarea
-                          .class("form-textarea")
-                          .attr("id", "review-body")
-                          .attr("name", "body")
-                          .attr("rows", "3")
-                          .attr("placeholder", "Leave a review comment..."),
-                      ),
-                    h.div
-                      .class("form-actions")
-                      .children(
-                        h.button
-                          .class("btn btn-primary")
-                          .attr("type", "submit")
-                          .children("Submit Review"),
-                      ),
-                  ),
-              }),
+              SectionTitle(h, "Reviews", reviews.length),
+              h.div.class(x("stack")).children(
+                ...(reviews.length === 0
+                  ? [PanelCard(h, { noPadding: true, body: EmptyState(h, "No reviews yet.") })]
+                  : reviews.map((review) =>
+                      CommentCard(h, {
+                        author: review.authorUsername,
+                        createdAt: review.createdAt,
+                        body: review.body,
+                        emptyText: "No comment.",
+                        badge: Badge(h, {
+                          label: review.state.replace("_", " "),
+                          tone: reviewTone(review.state),
+                        }),
+                      }),
+                    )),
+              ),
             ),
             h.section.children(
-              h.h3.children(`Comments (${comments.length})`),
-              comments.length === 0
-                ? PanelCard(h, {
-                    noPadding: true,
-                    body: h.div.class("empty-state").children("No comments yet."),
-                  })
-                : h.div.children(
-                    ...comments.map((comment) =>
-                      h.article
-                        .class("comment-card")
-                        .children(
-                          h.div
-                            .class("comment-header")
-                            .children(
-                              h.strong.children(`@${comment.authorUsername}`),
-                              h.span.class("muted").children(comment.createdAt),
-                            ),
-                          h.div.class("comment-body").children(renderMarkdown(h, comment.body)),
-                        ),
-                    ),
-                  ),
+              SectionTitle(h, "Comments", comments.length),
+              h.div.class(x("stack")).children(
+                ...(comments.length === 0
+                  ? [PanelCard(h, { noPadding: true, body: EmptyState(h, "No comments yet.") })]
+                  : comments.map((comment) =>
+                      CommentCard(h, {
+                        author: comment.authorUsername,
+                        createdAt: comment.createdAt,
+                        body: comment.body,
+                      }),
+                    )),
+              ),
             ),
+            PanelCard(h, {
+              title: "Submit Review",
+              body: h.form
+                .attr("method", "post")
+                .attr("action", `${pullHref}/reviews`)
+                .children(
+                  Field(h, {
+                    label: "Decision",
+                    htmlFor: "review-state",
+                    control: h.select
+                      .class(selectClass())
+                      .attr("id", "review-state")
+                      .attr("name", "state")
+                      .children(
+                        h.option.attr("value", "approved").children("Approve"),
+                        h.option.attr("value", "commented").children("Comment"),
+                        h.option.attr("value", "changes_requested").children("Request Changes"),
+                      ),
+                  }),
+                  Field(h, {
+                    label: "Review comment",
+                    htmlFor: "review-body",
+                    hint: "Markdown supported.",
+                    control: h.textarea
+                      .class(textareaClass())
+                      .attr("id", "review-body")
+                      .attr("name", "body")
+                      .attr("rows", "3")
+                      .attr("placeholder", "Leave a review comment..."),
+                  }),
+                  h.div
+                    .class(x("formActions"))
+                    .children(
+                      Button(h, { label: "Submit Review", type: "submit", variant: "primary" }),
+                    ),
+                ),
+            }),
           ],
         }),
       ),

@@ -57,6 +57,16 @@ export const sx = (...styles: ReadonlyArray<RuneStyleInput>): SxResult => {
 
 export const sxClass = (...styles: ReadonlyArray<RuneStyleInput>): string => sx(...styles).class;
 
+/** Every compiled StyleX style name (primitives + app styles). */
+export type StyleName = keyof typeof compiledStyles;
+
+/**
+ * Compose compiled StyleX styles by name — later names win, exactly like
+ * `stylex.props(a, b)`. This is the one way pages apply styling.
+ */
+export const x = (...names: ReadonlyArray<StyleName | false | null | undefined>): string =>
+  sxClass(...names.map((name) => (name ? (compiledStyles[name] as RuneStyleInput) : undefined)));
+
 export const joinClasses = (...classes: ReadonlyArray<string | false | null | undefined>): string =>
   classes.filter((c): c is string => typeof c === "string" && c.length > 0).join(" ");
 
@@ -162,6 +172,13 @@ export const RUNE_TOKEN_SWATCHES: ReadonlyArray<TokenSwatch> = [
     group: "semantic",
   },
   {
+    name: "violet",
+    dark: "#c084fc",
+    light: "#7c3aed",
+    cssVar: compiledTokens.violet,
+    group: "semantic",
+  },
+  {
     name: "diffAddBg",
     dark: "#11251a",
     light: "#eafaf0",
@@ -236,7 +253,7 @@ export const WorkspaceBar = <Msg>(h: Html.H<Msg>, props: WorkspaceBarProps<Msg>)
     h.div.class(sxClass(compiledStyles.workspaceLeft)).children(
       props.brand
         ? h.a
-            .class(sxClass(compiledStyles.workspaceTab, compiledStyles.workspaceTabActive))
+            .class(sxClass(compiledStyles.workspaceTab, compiledStyles.workspaceBrand))
             .attr("href", props.brandHref ?? "/")
             .children(LetterBadge(h, props.brand[0] ?? "F"), h.span.children(props.brand))
         : undefined,
@@ -258,6 +275,7 @@ export const WorkspaceBar = <Msg>(h: Html.H<Msg>, props: WorkspaceBarProps<Msg>)
     ),
     h.div.class(sxClass(compiledStyles.workspaceRight)).children(
       ...(props.right ?? []),
+      ThemeToggle(h),
       showZoo
         ? h.a
             .class(
@@ -267,14 +285,34 @@ export const WorkspaceBar = <Msg>(h: Html.H<Msg>, props: WorkspaceBarProps<Msg>)
               ),
             )
             .attr("href", "/ui")
-            .children(LetterBadge(h, "U"), h.span.children("UI Zoo"))
+            .children(h.span.children("UI Zoo"))
         : undefined,
     ),
   );
 };
 
+// ── Theme ────────────────────────────────────────────────────────
+
+/** Runs in <head> before paint so a pinned theme never flashes. */
+export const THEME_BOOT_SCRIPT = `(function(){try{var t=localStorage.getItem("ef-theme");if(t==="light"||t==="dark")document.documentElement.setAttribute("data-theme",t);}catch(e){}})();`;
+
+/** Delegated handler for every [data-theme-toggle] button. */
+export const THEME_TOGGLE_SCRIPT = `(function(){var root=document.documentElement;var mq=window.matchMedia?window.matchMedia("(prefers-color-scheme: light)"):null;function current(){var t=root.getAttribute("data-theme");if(t==="light"||t==="dark")return t;return mq&&mq.matches?"light":"dark";}function sync(){var next=current()==="light"?"dark":"light";document.querySelectorAll("[data-theme-toggle]").forEach(function(b){b.setAttribute("aria-label","Switch to "+next+" theme");b.setAttribute("title","Switch to "+next+" theme");b.textContent=next==="light"?"Light":"Dark";});}document.addEventListener("click",function(ev){var el=ev.target;var btn=el&&el.closest?el.closest("[data-theme-toggle]"):null;if(!btn)return;var next=current()==="light"?"dark":"light";root.setAttribute("data-theme",next);try{localStorage.setItem("ef-theme",next);}catch(e){}sync();});if(mq&&mq.addEventListener)mq.addEventListener("change",sync);sync();})();`;
+
+export const ThemeToggle = <Msg>(h: Html.H<Msg>): RuneNode<Msg> =>
+  h.button
+    .class(x("navLink"))
+    .attr("type", "button")
+    .attr("id", "theme-toggle")
+    .attr("data-theme-toggle", "true")
+    .attr("aria-label", "Toggle color theme")
+    .children("Theme");
+
 export interface PanelCardProps<Msg = never> {
   readonly title?: string | undefined;
+  /** Custom header content (replaces `title`) — e.g. author + badge. */
+  readonly header?: RuneNode<Msg> | ReadonlyArray<RuneNode<Msg> | undefined> | undefined;
+  readonly id?: string | undefined;
   readonly headerRight?: RuneNode<Msg> | undefined;
   readonly body?: RuneNode<Msg> | ReadonlyArray<RuneNode<Msg> | undefined> | undefined;
   readonly noPadding?: boolean | undefined;
@@ -292,18 +330,24 @@ const toNodeArray = <Msg>(
 
 export const PanelCard = <Msg>(h: Html.H<Msg>, props: PanelCardProps<Msg>): RuneNode<Msg> => {
   const bodyChildren = toNodeArray(props.body);
-  return h.section
-    .class(joinClasses(sxClass(compiledStyles.panelCard), props.className))
-    .children(
-      props.title || props.headerRight
-        ? h.div
-            .class(sxClass(compiledStyles.panelHeader))
-            .children(props.title ? h.span.children(props.title) : h.span, props.headerRight)
-        : undefined,
-      props.noPadding
-        ? h.div.children(...bodyChildren)
-        : h.div.class(sxClass(compiledStyles.panelBody)).children(...bodyChildren),
-    );
+  const section = h.section.class(joinClasses(sxClass(compiledStyles.panelCard), props.className));
+  return (props.id ? section.attr("id", props.id) : section).children(
+    props.title || props.header || props.headerRight
+      ? h.div
+          .class(sxClass(compiledStyles.panelHeader))
+          .children(
+            props.header
+              ? h.div.class(x("inlineRow")).children(...toNodeArray(props.header))
+              : props.title
+                ? h.span.children(props.title)
+                : h.span,
+            props.headerRight,
+          )
+      : undefined,
+    props.noPadding
+      ? h.div.children(...bodyChildren)
+      : h.div.class(sxClass(compiledStyles.panelBody)).children(...bodyChildren),
+  );
 };
 
 export interface SplitPaneProps<Msg = never> {
@@ -434,7 +478,7 @@ export const FileTree = <Msg>(h: Html.H<Msg>, props: FileTreeProps): RuneNode<Ms
     const rowChildren = [
       h.span
         .class(sxClass(compiledStyles.fileTreeChevron))
-        .children(item.kind === "dir" ? "▾" : ""),
+        .children(item.kind === "dir" ? (item.href ? "▸" : "▾") : ""),
       item.kind === "file"
         ? h.span.class(sxClass(compiledStyles.fileExtBadge)).children(getExtBadge(item.name))
         : undefined,
@@ -445,6 +489,7 @@ export const FileTree = <Msg>(h: Html.H<Msg>, props: FileTreeProps): RuneNode<Ms
     ];
     const rowClass = sxClass(
       compiledStyles.fileTreeRow,
+      item.href ? compiledStyles.fileTreeRowHover : undefined,
       item.active ? compiledStyles.fileTreeRowActive : undefined,
     );
     return item.href
@@ -500,18 +545,19 @@ export interface DagCardProps {
   readonly nodes: ReadonlyArray<DagNodeItem>;
 }
 
-const statusHexColor = (status: RuneStatus): string => {
+// SVG presentation attributes can't read CSS variables, so token colors go in `style`.
+const statusTokenColor = (status: RuneStatus): string => {
   switch (status) {
     case "success":
-      return "#4ade80";
+      return compiledTokens.emerald;
     case "running":
-      return "#60a5fa";
+      return compiledTokens.accent;
     case "failure":
-      return "#f87171";
+      return compiledTokens.rose;
     case "pending":
-      return "#fbbf24";
+      return compiledTokens.amber;
     case "muted":
-      return "#63636b";
+      return compiledTokens.textFaint;
   }
 };
 
@@ -590,7 +636,7 @@ export const DagCard = <Msg>(h: Html.H<Msg>, props: DagCardProps): RuneNode<Msg>
         h.path
           .attr("d", `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`)
           .attr("fill", "none")
-          .attr("stroke", "#34343d")
+          .attr("style", `stroke:${compiledTokens.borderStrong}`)
           .attr("stroke-width", "1.5")
           .attr("marker-end", "url(#rune-dag-arrow)"),
       );
@@ -601,7 +647,7 @@ export const DagCard = <Msg>(h: Html.H<Msg>, props: DagCardProps): RuneNode<Msg>
   for (const node of props.nodes) {
     const pos = posById.get(node.id);
     if (!pos) continue;
-    const dotColor = statusHexColor(node.status);
+    const dotColor = statusTokenColor(node.status);
     nodeShapes.push(
       h.rect
         .attr("x", String(pos.x))
@@ -609,8 +655,7 @@ export const DagCard = <Msg>(h: Html.H<Msg>, props: DagCardProps): RuneNode<Msg>
         .attr("width", String(nodeW))
         .attr("height", String(nodeH))
         .attr("rx", "8")
-        .attr("fill", "#18181b")
-        .attr("stroke", "#26262c")
+        .attr("style", `fill:${compiledTokens.card};stroke:${compiledTokens.border}`)
         .attr("stroke-width", "1"),
       h.rect
         .attr("x", String(pos.x + 12))
@@ -618,11 +663,11 @@ export const DagCard = <Msg>(h: Html.H<Msg>, props: DagCardProps): RuneNode<Msg>
         .attr("width", "6")
         .attr("height", "6")
         .attr("rx", "1.5")
-        .attr("fill", dotColor),
+        .attr("style", `fill:${dotColor}`),
       h.svgText
         .attr("x", String(pos.x + 25))
         .attr("y", String(pos.y + 22))
-        .attr("fill", "#ececef")
+        .attr("style", `fill:${compiledTokens.text};font-family:${compiledTokens.fontSans}`)
         .attr("font-size", "12")
         .attr("font-weight", "600")
         .children(node.label),
@@ -632,7 +677,7 @@ export const DagCard = <Msg>(h: Html.H<Msg>, props: DagCardProps): RuneNode<Msg>
         h.svgText
           .attr("x", String(pos.x + 25))
           .attr("y", String(pos.y + 39))
-          .attr("fill", "#8b8b93")
+          .attr("style", `fill:${compiledTokens.textMuted};font-family:${compiledTokens.fontSans}`)
           .attr("font-size", "10.5")
           .children(node.subtitle),
       );
@@ -655,7 +700,11 @@ export const DagCard = <Msg>(h: Html.H<Msg>, props: DagCardProps): RuneNode<Msg>
           .attr("markerWidth", "6")
           .attr("markerHeight", "6")
           .attr("orient", "auto-start-reverse")
-          .children(h.path.attr("d", "M 0 1 L 8 5 L 0 9 z").attr("fill", "#63636b")),
+          .children(
+            h.path
+              .attr("d", "M 0 1 L 8 5 L 0 9 z")
+              .attr("style", `fill:${compiledTokens.textFaint}`),
+          ),
       ),
       ...edges,
       ...nodeShapes,
@@ -668,11 +717,16 @@ export const DagCard = <Msg>(h: Html.H<Msg>, props: DagCardProps): RuneNode<Msg>
   });
 };
 
+export type BadgeTone = "default" | "accent" | "success" | "danger" | "warning" | "violet";
+
 export interface BadgeProps {
   readonly label: string;
-  readonly tone?: "default" | "accent" | "success" | "danger" | "warning" | undefined;
+  readonly tone?: BadgeTone | undefined;
   readonly mono?: boolean | undefined;
   readonly dot?: RuneStatus | undefined;
+  readonly href?: string | undefined;
+  readonly title?: string | undefined;
+  readonly id?: string | undefined;
 }
 
 export const Badge = <Msg>(h: Html.H<Msg>, props: BadgeProps): RuneNode<Msg> => {
@@ -685,12 +739,20 @@ export const Badge = <Msg>(h: Html.H<Msg>, props: BadgeProps): RuneNode<Msg> => 
           ? compiledStyles.badgeDanger
           : props.tone === "warning"
             ? compiledStyles.badgeWarning
-            : undefined;
-  return h.span
-    .class(
-      sxClass(compiledStyles.badge, toneStyle, props.mono ? compiledStyles.badgeMono : undefined),
-    )
-    .children(props.dot ? StatusDot(h, props.dot) : undefined, props.label);
+            : props.tone === "violet"
+              ? compiledStyles.badgeViolet
+              : undefined;
+  const cls = sxClass(
+    compiledStyles.badge,
+    toneStyle,
+    props.mono ? compiledStyles.badgeMono : undefined,
+  );
+  let el = (props.href ? h.a.attr("href", props.href) : h.span)
+    .class(cls)
+    .attr("data-tone", props.tone ?? "default");
+  if (props.title) el = el.attr("title", props.title);
+  if (props.id) el = el.attr("id", props.id);
+  return el.children(props.dot ? StatusDot(h, props.dot) : undefined, props.label);
 };
 
 export interface ButtonProps {
@@ -700,6 +762,8 @@ export interface ButtonProps {
   readonly href?: string | undefined;
   readonly type?: "button" | "submit" | "reset" | undefined;
   readonly onClick?: string | undefined;
+  readonly name?: string | undefined;
+  readonly value?: string | undefined;
 }
 
 export const Button = <Msg>(h: Html.H<Msg>, props: ButtonProps): RuneNode<Msg> => {
@@ -719,8 +783,11 @@ export const Button = <Msg>(h: Html.H<Msg>, props: ButtonProps): RuneNode<Msg> =
   if (props.href) {
     return h.a.class(cls).attr("href", props.href).children(props.label);
   }
-  const btn = h.button.class(cls).attr("type", props.type ?? "button");
-  return (props.onClick ? btn.attr("onclick", props.onClick) : btn).children(props.label);
+  let btn = h.button.class(cls).attr("type", props.type ?? "button");
+  if (props.onClick) btn = btn.attr("onclick", props.onClick);
+  if (props.name) btn = btn.attr("name", props.name);
+  if (props.value !== undefined) btn = btn.attr("value", props.value);
+  return btn.children(props.label);
 };
 
 export interface ToolbarTab {
@@ -741,25 +808,27 @@ export const Toolbar = <Msg>(h: Html.H<Msg>, props: ToolbarProps<Msg>): RuneNode
   const leftNodes = toNodeArray(props.left);
   const rightNodes = toNodeArray(props.right);
   return h.div.class(sxClass(compiledStyles.toolbar)).children(
-    h.div.children(...leftNodes),
-    props.tabs && props.tabs.length > 0
-      ? h.div.class(sxClass(compiledStyles.toolbarGroup)).children(
-          ...props.tabs.map((tab) => {
-            const cls = sxClass(
-              compiledStyles.toolbarTab,
-              tab.active ? compiledStyles.toolbarTabActive : undefined,
-            );
-            if (tab.href) {
-              return h.a.class(cls).attr("href", tab.href).children(tab.label);
-            }
-            let el = h.button.class(cls).attr("type", "button");
-            if (tab.dataValue) el = el.attr("data-toolbar-value", tab.dataValue);
-            if (tab.onClick) el = el.attr("onclick", tab.onClick);
-            return el.children(tab.label);
-          }),
-        )
-      : undefined,
-    rightNodes.length > 0 ? h.div.children(...rightNodes) : undefined,
+    h.div.class(sxClass(compiledStyles.toolbarLeft)).children(...leftNodes),
+    h.div.class(sxClass(compiledStyles.toolbarRight)).children(
+      props.tabs && props.tabs.length > 0
+        ? h.div.class(sxClass(compiledStyles.toolbarGroup)).children(
+            ...props.tabs.map((tab) => {
+              const cls = sxClass(
+                compiledStyles.toolbarTab,
+                tab.active ? compiledStyles.toolbarTabActive : undefined,
+              );
+              if (tab.href) {
+                return h.a.class(cls).attr("href", tab.href).children(tab.label);
+              }
+              let el = h.button.class(cls).attr("type", "button");
+              if (tab.dataValue) el = el.attr("data-toolbar-value", tab.dataValue);
+              if (tab.onClick) el = el.attr("onclick", tab.onClick);
+              return el.children(tab.label);
+            }),
+          )
+        : undefined,
+      rightNodes.length > 0 ? h.div.children(...rightNodes) : undefined,
+    ),
   );
 };
 
@@ -816,3 +885,106 @@ export const Terminal = <Msg>(h: Html.H<Msg>, props: TerminalProps): RuneNode<Ms
       ),
     );
 };
+
+// ── Page-level building blocks ───────────────────────────────────
+
+export interface PageHeaderProps<Msg = never> {
+  readonly title: string;
+  /** Rendered muted before the title, e.g. "#12". */
+  readonly number?: string | undefined;
+  readonly meta?: ReadonlyArray<RuneNode<Msg> | undefined> | undefined;
+  readonly actions?: ReadonlyArray<RuneNode<Msg> | undefined> | undefined;
+}
+
+export const PageHeader = <Msg>(h: Html.H<Msg>, props: PageHeaderProps<Msg>): RuneNode<Msg> =>
+  h.div
+    .class(x("pageHead"))
+    .children(
+      h.div
+        .class(x("pageHeadMain"))
+        .children(
+          h.h2
+            .class(x("pageTitle"))
+            .children(
+              props.number
+                ? h.span.class(x("pageTitleNumber")).children(`${props.number} `)
+                : undefined,
+              props.title,
+            ),
+          props.meta && props.meta.length > 0
+            ? h.div.class(x("inlineRow")).children(...props.meta)
+            : undefined,
+        ),
+      props.actions && props.actions.length > 0
+        ? h.div.class(x("inlineRow")).children(...props.actions)
+        : undefined,
+    );
+
+export const SectionTitle = <Msg>(
+  h: Html.H<Msg>,
+  title: string,
+  count?: number | undefined,
+): RuneNode<Msg> =>
+  h.h3
+    .class(x("sectionTitle"))
+    .children(
+      title,
+      count !== undefined ? h.span.class(x("sectionCount")).children(String(count)) : undefined,
+    );
+
+export interface PillLinkProps {
+  readonly label: string;
+  readonly href: string;
+  readonly active?: boolean | undefined;
+  readonly mono?: boolean | undefined;
+}
+
+export const PillLink = <Msg>(h: Html.H<Msg>, props: PillLinkProps): RuneNode<Msg> => {
+  const el = h.a
+    .class(x("pillLink", props.mono && "pillLinkMono", props.active && "pillLinkActive"))
+    .attr("href", props.href);
+  return (props.active ? el.attr("aria-current", "page") : el).children(props.label);
+};
+
+export const PillGroup = <Msg>(
+  h: Html.H<Msg>,
+  label: string | undefined,
+  pills: ReadonlyArray<PillLinkProps>,
+): RuneNode<Msg> =>
+  h.div
+    .class(x("inlineRow"))
+    .children(
+      label ? h.span.class(x("pillLabel")).children(label) : undefined,
+      ...pills.map((pill) => PillLink(h, pill)),
+    );
+
+export const EmptyState = <Msg>(h: Html.H<Msg>, text: string): RuneNode<Msg> =>
+  h.div.class(x("emptyState")).children(text);
+
+export const FormError = <Msg>(
+  h: Html.H<Msg>,
+  text: string | null | undefined,
+): RuneNode<Msg> | undefined =>
+  text ? h.div.class(x("formError")).attr("role", "alert").children(text) : undefined;
+
+export interface FieldProps<Msg = never> {
+  readonly label: string;
+  readonly htmlFor: string;
+  readonly control: RuneNode<Msg>;
+  readonly hint?: string | undefined;
+}
+
+export const Field = <Msg>(h: Html.H<Msg>, props: FieldProps<Msg>): RuneNode<Msg> =>
+  h.div
+    .class(x("formGroup"))
+    .children(
+      h.label.class(x("formLabel")).attr("for", props.htmlFor).children(props.label),
+      props.control,
+      props.hint ? h.div.class(x("formHint")).children(props.hint) : undefined,
+    );
+
+/** Class names for native form controls. */
+export const inputClass = (mono = false): string => x("formInput", mono && "formMono");
+export const textareaClass = (mono = false): string =>
+  x("formInput", "formTextarea", mono && "formMono");
+export const selectClass = (): string => x("formInput");

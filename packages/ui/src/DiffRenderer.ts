@@ -137,11 +137,53 @@ const KEYWORDS = new Set([
 const TOKEN_RE =
   /(\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Z][A-Za-z0-9_]*\b|\b[a-z_$][A-Za-z0-9_$]*\b(?=\s*\()|\b[a-z_$][A-Za-z0-9_$]*\b)/g;
 
+const HIGHLIGHT_EXTENSIONS = new Set([
+  "ts",
+  "tsx",
+  "mts",
+  "cts",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "json",
+  "jsonc",
+  "yml",
+  "yaml",
+  "toml",
+  "css",
+  "sh",
+  "bash",
+  "py",
+  "rs",
+  "go",
+  "java",
+  "kt",
+  "swift",
+  "c",
+  "h",
+  "cpp",
+  "cs",
+  "rb",
+  "php",
+  "sql",
+  "graphql",
+]);
+
+/** Only code-like files get the lightweight JS-flavoured highlighter (not .txt/.md). */
+export const isHighlightable = (path: string): boolean => {
+  const name = path.split("/").pop() ?? path;
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && HIGHLIGHT_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+};
+
 export const highlightCodeLine = <Msg>(
   h: Html.H<Msg>,
   line: string,
+  enabled = true,
 ): ReadonlyArray<RuneNode<Msg> | string> => {
   if (line.length === 0) return [" "];
+  if (!enabled) return [line];
   const parts: Array<RuneNode<Msg> | string> = [];
   let lastIndex = 0;
 
@@ -180,6 +222,7 @@ const renderInlineDiffLine = <Msg>(
   text: string,
   otherText: string,
   kind: "add" | "del",
+  highlight: boolean,
 ): ReadonlyArray<RuneNode<Msg> | string> => {
   let prefixLen = 0;
   const minLen = Math.min(text.length, otherText.length);
@@ -196,7 +239,7 @@ const renderInlineDiffLine = <Msg>(
 
   const changedEnd = text.length - suffixLen;
   if (prefixLen === 0 && suffixLen === 0) {
-    return highlightCodeLine(h, text);
+    return highlightCodeLine(h, text, highlight);
   }
   const before = text.slice(0, prefixLen);
   const changed = text.slice(prefixLen, changedEnd);
@@ -205,9 +248,9 @@ const renderInlineDiffLine = <Msg>(
     kind === "add" ? compiledStyles.diffInlineAdd : compiledStyles.diffInlineDel,
   );
   return [
-    ...(before.length > 0 ? highlightCodeLine(h, before) : []),
+    ...(before.length > 0 ? highlightCodeLine(h, before, highlight) : []),
     changed.length > 0 ? h.span.class(hlClass).children(changed) : "",
-    ...(after.length > 0 ? highlightCodeLine(h, after) : []),
+    ...(after.length > 0 ? highlightCodeLine(h, after, highlight) : []),
   ];
 };
 
@@ -268,6 +311,7 @@ const buildSplitRows = (hunks: ReadonlyArray<ParsedHunk>): ReadonlyArray<SplitDi
 export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneNode<Msg> => {
   const mode: DiffMode = input.defaultMode ?? "split";
   const hunks = parseUnifiedDiff(input.unifiedDiff);
+  const highlight = isHighlightable(input.path);
   const stats = countDiffStats(input.unifiedDiff);
   const splitRows = buildSplitRows(hunks);
 
@@ -326,14 +370,14 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
             const leftContent = !left
               ? [" "]
               : isModifiedPair && right
-                ? renderInlineDiffLine(h, left.text, right.text, "del")
-                : highlightCodeLine(h, left.text);
+                ? renderInlineDiffLine(h, left.text, right.text, "del", highlight)
+                : highlightCodeLine(h, left.text, highlight);
 
             const rightContent = !right
               ? [" "]
               : isModifiedPair && left
-                ? renderInlineDiffLine(h, right.text, left.text, "add")
-                : highlightCodeLine(h, right.text);
+                ? renderInlineDiffLine(h, right.text, left.text, "add", highlight)
+                : highlightCodeLine(h, right.text, highlight);
 
             return h.tr.children(
               h.td
@@ -353,12 +397,14 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
   const unifiedRows: Array<RuneNode<Msg>> = [];
   for (const hunk of hunks) {
     unifiedRows.push(
-      h.tr.children(
-        h.td
-          .class(sxClass(compiledStyles.diffCollapseCell))
-          .attr("colspan", "3")
-          .children(hunk.header),
-      ),
+      h.tr
+        .attr("data-line", "hunk")
+        .children(
+          h.td
+            .class(sxClass(compiledStyles.diffCollapseCell))
+            .attr("colspan", "3")
+            .children(hunk.header),
+        ),
     );
     for (const line of hunk.lines) {
       const numCls = sxClass(
@@ -371,6 +417,7 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
       );
       const codeCls = sxClass(
         compiledStyles.diffCodeCell,
+        compiledStyles.diffCodeCellUnified,
         line.kind === "add"
           ? compiledStyles.diffCodeAdd
           : line.kind === "del"
@@ -379,13 +426,15 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
       );
       const prefix = line.kind === "add" ? "+" : line.kind === "del" ? "-" : " ";
       unifiedRows.push(
-        h.tr.children(
-          h.td.class(numCls).children(line.oldNum !== undefined ? String(line.oldNum) : ""),
-          h.td
-            .class(sxClass(compiledStyles.diffLineNum))
-            .children(line.newNum !== undefined ? String(line.newNum) : ""),
-          h.td.class(codeCls).children(prefix, ...highlightCodeLine(h, line.text)),
-        ),
+        h.tr
+          .attr("data-line", line.kind)
+          .children(
+            h.td.class(numCls).children(line.oldNum !== undefined ? String(line.oldNum) : ""),
+            h.td
+              .class(sxClass(compiledStyles.diffLineNum))
+              .children(line.newNum !== undefined ? String(line.newNum) : ""),
+            h.td.class(codeCls).children(prefix, ...highlightCodeLine(h, line.text, highlight)),
+          ),
       );
     }
   }
@@ -393,7 +442,9 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
   const unifiedTable = h.div
     .class(joinClasses("rune-diff-unified", sxClass(compiledStyles.diffScroll)))
     .children(
-      h.table.class(sxClass(compiledStyles.diffTable)).children(h.tbody.children(...unifiedRows)),
+      h.table
+        .class(sxClass(compiledStyles.diffTable, compiledStyles.diffTableUnified))
+        .children(h.tbody.children(...unifiedRows)),
     );
 
   const root = h.section
@@ -442,7 +493,12 @@ export const renderMultiFileDiff = <Msg>(
     ...files.map((file, idx) =>
       renderDiffView(h, {
         ...file,
-        defaultMode: file.defaultMode ?? options?.defaultMode ?? "split",
+        // A one-sided diff (added/deleted file) wastes half the width in split mode.
+        defaultMode:
+          file.defaultMode ??
+          (file.status === "added" || file.status === "deleted"
+            ? "unified"
+            : (options?.defaultMode ?? "split")),
         id: file.id ?? `diff-file-${idx}`,
       }),
     ),

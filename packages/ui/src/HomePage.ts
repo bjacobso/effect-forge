@@ -3,7 +3,7 @@ import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
 import { pageShell } from "./Layout.js";
-import { LetterBadge, PanelCard } from "./primitives.js";
+import { Badge, EmptyState, LetterBadge, PanelCard, x } from "./primitives.js";
 
 export const HomePagePropsSchema = Schema.Struct({
   users: Schema.Array(UserSchema),
@@ -34,84 +34,78 @@ export const HomePageComponent = Html.component({
     return pageShell(h, {
       currentUser: currentUser ?? null,
       breadcrumbs: [{ label: "Explore" }],
-      content: h.div.class("grid-2").children(
+      content: h.div.class(x("gridMainSide")).children(
         PanelCard(h, {
           title: "Repositories",
-          headerRight: h.span.class("badge").children(`${repositories.length}`),
+          headerRight: Badge(h, { label: `${repositories.length}` }),
           noPadding: true,
           body:
             repositories.length === 0
-              ? h.div.class("empty-state").children("No repositories yet.")
-              : h.ul.class("list").children(
-                  ...repositories.map((repo) =>
-                    h.li.class("list-item").children(
-                      h.div.children(
-                        h.div
-                          .class("branch-selector")
-                          .children(
-                            LetterBadge(h, repo.name[0] ?? "R"),
-                            h.a
-                              .attr("href", `/${repo.owner}/${repo.name}`)
-                              .children(`${repo.owner} / ${repo.name}`),
-                            h.span.class("badge").children(repo.isPrivate ? "Private" : "Public"),
-                            h.span.class("badge badge-accent mono").children(repo.defaultBranch),
-                          ),
-                        repo.description
-                          ? h.div.class("muted").children(repo.description)
-                          : undefined,
-                      ),
-                      h.div.class("branch-selector").children(
+              ? EmptyState(h, "No repositories yet.")
+              : h.ul.class(x("list")).children(
+                  ...repositories.map((repo) => {
+                    const base = `/${repo.owner}/${repo.name}`;
+                    return h.li.class(x("listItem")).children(
+                      h.div
+                        .class(x("listItemMain"))
+                        .children(
+                          h.div
+                            .class(x("inlineRow"))
+                            .children(
+                              LetterBadge(h, repo.name[0] ?? "R"),
+                              h.a
+                                .class(x("quietLink"))
+                                .attr("href", base)
+                                .children(`${repo.owner} / ${repo.name}`),
+                              Badge(h, { label: repo.isPrivate ? "Private" : "Public" }),
+                              Badge(h, { label: repo.defaultBranch, tone: "accent", mono: true }),
+                            ),
+                          repo.description
+                            ? h.div.class(x("listItemMeta")).children(repo.description)
+                            : undefined,
+                        ),
+                      h.div.class(x("rowLinks")).children(
                         h.a
-                          .class("branch-pill")
-                          .attr(
-                            "href",
-                            `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(repo.defaultBranch)}`,
-                          )
+                          .class(x("rowLink"))
+                          .attr("href", `${base}/commits/${encodeURIComponent(repo.defaultBranch)}`)
                           .children("Commits"),
-                        h.a
-                          .class("branch-pill")
-                          .attr("href", `/${repo.owner}/${repo.name}/issues`)
-                          .children("Issues"),
-                        h.a
-                          .class("branch-pill")
-                          .attr("href", `/${repo.owner}/${repo.name}/pulls`)
-                          .children("PRs"),
-                        h.a
-                          .class("branch-pill")
-                          .attr("href", `/${repo.owner}/${repo.name}/actions`)
-                          .children("Actions"),
+                        h.a.class(x("rowLink")).attr("href", `${base}/issues`).children("Issues"),
+                        h.a.class(x("rowLink")).attr("href", `${base}/pulls`).children("PRs"),
+                        h.a.class(x("rowLink")).attr("href", `${base}/actions`).children("Actions"),
                       ),
-                    ),
-                  ),
+                    );
+                  }),
                 ),
         }),
         PanelCard(h, {
           title: "Users",
-          headerRight: h.span.class("badge").children(`${users.length}`),
+          headerRight: Badge(h, { label: `${users.length}` }),
           noPadding: true,
           body:
             users.length === 0
-              ? h.div.class("empty-state").children("No users registered yet.")
+              ? EmptyState(h, "No users registered yet.")
               : h.ul
-                  .class("list")
+                  .class(x("list"))
                   .children(
                     ...users.map((user) =>
                       h.li
-                        .class("list-item")
+                        .class(x("listItem"))
                         .children(
-                          h.div.children(
-                            h.div
-                              .class("branch-selector")
-                              .children(
-                                LetterBadge(h, user.username[0] ?? "U"),
-                                h.strong.children(user.displayName || user.username),
-                                h.span.class("muted mono").children(`@${user.username}`),
-                                user.isAdmin
-                                  ? h.span.class("badge badge-warn").children("Admin")
-                                  : undefined,
-                              ),
-                            h.div.class("muted mono").children(user.email),
-                          ),
+                          h.div
+                            .class(x("listItemMain"))
+                            .children(
+                              h.div
+                                .class(x("inlineRow"))
+                                .children(
+                                  LetterBadge(h, user.username[0] ?? "U"),
+                                  h.strong.children(user.displayName || user.username),
+                                  h.span.class(x("muted", "mono")).children(`@${user.username}`),
+                                  user.isAdmin
+                                    ? Badge(h, { label: "Admin", tone: "warning" })
+                                    : undefined,
+                                ),
+                              h.div.class(x("listItemMeta", "mono")).children(user.email),
+                            ),
                         ),
                     ),
                   ),

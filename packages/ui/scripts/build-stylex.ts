@@ -50,14 +50,20 @@ const transformStylexFile = (filePath: string) => {
   };
 };
 
-// Transform tokens.stylex.ts and primitives.stylex.ts
+// Transform tokens.stylex.ts, primitives.stylex.ts and app.stylex.ts
 const tokensFile = path.join(srcDir, "tokens.stylex.ts");
 const primitivesFile = path.join(srcDir, "primitives.stylex.ts");
+const appFile = path.join(srcDir, "app.stylex.ts");
 
 const tokensTransformed = transformStylexFile(tokensFile);
 const primitivesTransformed = transformStylexFile(primitivesFile);
+const appTransformed = transformStylexFile(appFile);
 
-const allRules = [...tokensTransformed.rules, ...primitivesTransformed.rules];
+const allRules = [
+  ...tokensTransformed.rules,
+  ...primitivesTransformed.rules,
+  ...appTransformed.rules,
+];
 const rawAtomicCss: string = (
   stylexBabelPlugin as unknown as {
     processStylexRules: (rules: ReadonlyArray<unknown>, useLayers?: boolean) => string;
@@ -98,38 +104,75 @@ const primitivesExports = evalCompiledEsmAsCjs(primitivesTransformed.code, "prim
   "./tokens.stylex": tokensExports,
 });
 
+const appExports = evalCompiledEsmAsCjs(appTransformed.code, "app.stylex.js", {
+  "./tokens.stylex.js": tokensExports,
+  "./tokens.stylex": tokensExports,
+});
+
 const compiledTokens = tokensExports.tokens as Record<string, string>;
 const compiledLightTheme = tokensExports.lightTheme as Record<string, unknown>;
-const compiledStyles = primitivesExports.primitiveStyles as Record<string, Record<string, unknown>>;
+const primitiveStyles = primitivesExports.primitiveStyles as Record<
+  string,
+  Record<string, unknown>
+>;
+const appStyles = appExports.appStyles as Record<string, Record<string, unknown>>;
+
+// One merged style map: names must be unique across primitives + app styles.
+const collisions = Object.keys(appStyles).filter((key) => key in primitiveStyles);
+if (collisions.length > 0) {
+  throw new Error(`[build-stylex] Duplicate style names: ${collisions.join(", ")}`);
+}
+const compiledStyles = { ...primitiveStyles, ...appStyles };
 
 // Extract the generated light theme class name so [data-theme="light"] also activates the same vars
 const lightThemeClass = Object.entries(compiledLightTheme).find(
   ([k, v]) => k !== "$$css" && typeof v === "string",
 )?.[1] as string | undefined;
 
-// Extract light theme variable declarations from the generated CSS for [data-theme="light"] support
-let lightDataThemeRule = "";
+// Theme rules. Dark is the defineVars default on :root. Light applies when the
+// OS prefers light (unless the user pinned dark) or when the user pinned light.
+const extractRuleBody = (selectorPattern: string): string | undefined =>
+  rawAtomicCss.match(new RegExp(`${selectorPattern}[^{]*\\{([^}]+)\\}`))?.[1];
+
+let themeCss = "";
 if (lightThemeClass) {
   const primaryClass = lightThemeClass.split(/\s+/)[0] ?? lightThemeClass;
   const escaped = primaryClass.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = rawAtomicCss.match(new RegExp(`\\.${escaped}[^{]*\\{([^}]+)\\}`));
-  if (match?.[1]) {
-    lightDataThemeRule = `\n:root[data-theme="light"], [data-theme="light"] { ${match[1]} }\n`;
+  const lightBody = extractRuleBody(`\\.${escaped}`);
+  if (lightBody) {
+    themeCss = `
+:root { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; ${lightBody} }
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) { color-scheme: light; ${lightBody} }
+}
+`;
   }
 }
 
+const v = (name: string): string => compiledTokens[name] ?? `var(--${name})`;
+
+// Global layer: only element-level rules StyleX cannot express (document
+// defaults, focus rings, and descendants of rendered Markdown). Every value
+// references a design token so light/dark stay in sync.
 const baseResetCss = `
 *, *::before, *::after { box-sizing: border-box; }
 html, body {
   margin: 0;
   padding: 0;
-  background-color: var(${compiledTokens.canvas?.replace(/^var\(|\)$/g, "") ?? "--canvas"}, #0c0c0e);
-  color: var(${compiledTokens.text?.replace(/^var\(|\)$/g, "") ?? "--text"}, #ececef);
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background-color: ${v("canvas")};
+  color: ${v("text")};
+  font-family: ${v("fontSans")};
   font-size: 13px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
 }
+a { color: ${v("accent")}; text-decoration: none; }
+a:hover { color: ${v("accentHover")}; }
+:focus-visible { outline: 2px solid ${v("accent")}; outline-offset: 1px; }
+input:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; }
+::placeholder { color: ${v("textFaint")}; }
+::selection { background-color: ${v("accentSubtle")}; }
 .rune-split-pane {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
@@ -143,9 +186,39 @@ html, body {
 }
 .rune-diff-view[data-diff-mode="split"] .rune-diff-unified { display: none; }
 .rune-diff-view[data-diff-mode="unified"] .rune-diff-split { display: none; }
+.prose > :first-child { margin-top: 0; }
+.prose > :last-child { margin-bottom: 0; }
+.prose h1, .prose h2, .prose h3 { margin: 1em 0 0.45em; line-height: 1.25; font-weight: 600; }
+.prose h1 { font-size: 20px; letter-spacing: -0.01em; }
+.prose h2 { font-size: 16px; }
+.prose h3 { font-size: 14px; }
+.prose p, .prose ul, .prose ol, .prose pre, .prose blockquote { margin: 0 0 0.75em; }
+.prose ul, .prose ol { padding-left: 1.5em; }
+.prose li + li { margin-top: 0.25em; }
+.prose code {
+  font-family: ${v("fontMono")};
+  font-size: 0.9em;
+  background: ${v("elevated")};
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.prose pre {
+  background: ${v("codeBg")};
+  border: 1px solid ${v("border")};
+  border-radius: ${v("radiusSm")};
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-family: ${v("fontMono")};
+  font-size: 12px;
+}
+.prose pre code { background: transparent; padding: 0; }
+.prose blockquote { border-left: 3px solid ${v("borderStrong")}; padding-left: 12px; color: ${v("textMuted")}; }
+.prose hr { border: 0; border-top: 1px solid ${v("border")}; margin: 1.25em 0; }
+.prose table { border-collapse: collapse; }
+.prose th, .prose td { border: 1px solid ${v("border")}; padding: 4px 8px; }
 `;
 
-const fullCss = `${baseResetCss}\n${rawAtomicCss}\n${lightDataThemeRule}`.trim();
+const fullCss = `${baseResetCss}\n${rawAtomicCss}\n${themeCss}`.trim();
 
 const generatedTs = `// Auto-generated by scripts/build-stylex.ts — do not edit manually.
 // Deterministic StyleX atomic CSS + compiled style maps (Cloudflare Workers safe).

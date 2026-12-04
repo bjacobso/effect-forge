@@ -2,14 +2,23 @@ import { RepositorySchema } from "@effect-forge/core";
 import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
-import { pageShell } from "./Layout.js";
+import { formatTimestamp, pageShell, shortRef } from "./Layout.js";
 import {
+  Badge,
+  type BadgeTone,
+  Button,
   type CheckRowItem,
   ChecksCard,
   DagCard,
+  EmptyState,
+  Field,
+  FormError,
+  inputClass,
+  PageHeader,
   PanelCard,
   type RuneStatus,
   SplitPane,
+  x,
 } from "./primitives.js";
 
 export const RunStatusSchema = Schema.Literals(["queued", "running", "success", "failure"]);
@@ -73,21 +82,34 @@ export const WorkflowRunViewSchema = Schema.Struct({
 });
 export type WorkflowRunView = typeof WorkflowRunViewSchema.Type;
 
-const runStatusBadgeClass = (
-  status: "queued" | "running" | "success" | "failure" | "skipped",
-): string => {
+type AnyRunStatus = "queued" | "running" | "success" | "failure" | "skipped";
+
+const runStatusTone = (status: AnyRunStatus): BadgeTone => {
   switch (status) {
     case "success":
-      return "badge badge-open";
+      return "success";
     case "failure":
-      return "badge badge-closed";
+      return "danger";
     case "running":
-      return "badge badge-accent";
+      return "accent";
     case "queued":
-      return "badge badge-warn";
+      return "warning";
     case "skipped":
-      return "badge";
+      return "default";
   }
+};
+
+const RunStatusBadge = <Msg>(h: Html.H<Msg>, status: AnyRunStatus) =>
+  Badge(h, { label: status, tone: runStatusTone(status) });
+
+/** "1.2s" / "340ms" between two ISO timestamps, if both are present. */
+const formatDuration = (startedAt?: string, completedAt?: string): string | undefined => {
+  if (!startedAt || !completedAt) return undefined;
+  const ms = new Date(completedAt).getTime() - new Date(startedAt).getTime();
+  if (!Number.isFinite(ms) || ms < 0) return undefined;
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
 };
 
 const toRuneStatus = (
@@ -150,104 +172,106 @@ export const ActionsListPageComponent = Html.component({
         { label: `${repo.owner}/${repo.name}`, href: `/${repo.owner}/${repo.name}` },
         { label: "Actions" },
       ],
-      content: h.div.children(
-        error ? h.div.class("form-error").children(error) : undefined,
+      content: h.div.class(x("stack")).children(
+        FormError(h, error),
         !actionsEnabled
           ? PanelCard(h, {
               title: "Actions Unavailable",
               noPadding: true,
-              body: h.div
-                .class("empty-state")
-                .children("ActionsService is not enabled on this server instance."),
+              body: EmptyState(h, "ActionsService is not enabled on this server instance."),
             })
-          : h.div.children(
-              PanelCard(h, {
-                title: "Dispatch Workflow",
-                body: h.form
-                  .attr("method", "post")
-                  .attr("action", `${baseHref}/dispatch`)
-                  .children(
-                    h.div.class("grid-2").children(
-                      h.div.class("form-group").children(
-                        h.label
-                          .class("form-label")
-                          .attr("for", "workflow")
-                          .children("Workflow Name / Path"),
-                        h.input
-                          .class("form-input")
-                          .attr("id", "workflow")
-                          .attr("name", "workflow")
-                          .attr("type", "text")
-                          .attr("placeholder", workflows[0] ?? "validate.yml")
-                          .value(workflows[0] ?? ""),
-                      ),
-                      h.div
-                        .class("form-group")
-                        .children(
-                          h.label.class("form-label").attr("for", "ref").children("Ref / Branch"),
-                          h.input
-                            .class("form-input mono")
-                            .attr("id", "ref")
-                            .attr("name", "ref")
-                            .attr("type", "text")
-                            .value(repo.defaultBranch),
-                        ),
-                    ),
-                    h.div
-                      .class("form-actions")
-                      .children(
-                        h.button
-                          .class("btn btn-primary")
-                          .attr("type", "submit")
-                          .children("Dispatch Workflow"),
-                      ),
-                  ),
-              }),
-              PanelCard(h, {
-                title: "Workflow Runs",
-                headerRight: h.span.class("badge").children(`${runs.length}`),
-                noPadding: true,
-                body:
-                  runs.length === 0
-                    ? h.div.class("empty-state").children("No workflow runs recorded yet.")
-                    : h.ul.class("list").children(
-                        ...runs.map((run) =>
-                          h.li.class("list-item").children(
-                            h.div.children(
-                              h.div.children(
-                                h.span.class(runStatusBadgeClass(run.status)).children(run.status),
-                                " ",
-                                h.a
-                                  .attr("href", `${baseHref}/runs/${encodeURIComponent(run.id)}`)
-                                  .children(run.workflowName),
-                                " ",
-                                h.span.class("badge").children(run.event),
-                                " ",
-                                h.span.class("badge badge-accent mono").children(run.ref),
-                                run.sha ? " " : undefined,
-                                run.sha
-                                  ? h.span.class("badge mono").children(run.sha.slice(0, 7))
-                                  : undefined,
+          : undefined,
+        actionsEnabled
+          ? PanelCard(h, {
+              title: "Workflow Runs",
+              headerRight: Badge(h, { label: `${runs.length}` }),
+              noPadding: true,
+              body:
+                runs.length === 0
+                  ? EmptyState(h, "No workflow runs recorded yet.")
+                  : h.ul.class(x("list")).children(
+                      ...runs.map((run) => {
+                        const runHref = `${baseHref}/runs/${encodeURIComponent(run.id)}`;
+                        return h.li
+                          .class(x("listItem"))
+                          .children(
+                            h.div
+                              .class(x("listItemMain"))
+                              .children(
+                                h.div
+                                  .class(x("inlineRow"))
+                                  .children(
+                                    RunStatusBadge(h, run.status),
+                                    h.a
+                                      .class(x("quietLink"))
+                                      .attr("href", runHref)
+                                      .children(run.workflowName),
+                                    Badge(h, { label: shortRef(run.ref), mono: true }),
+                                  ),
+                                h.div
+                                  .class(x("listItemMeta"))
+                                  .children(
+                                    [
+                                      run.event,
+                                      run.sha ? run.sha.slice(0, 7) : undefined,
+                                      formatTimestamp(run.createdAt),
+                                      run.workflowPath,
+                                    ]
+                                      .filter((part) => part !== undefined && part !== "")
+                                      .join(" · "),
+                                  ),
                               ),
-                              h.div
-                                .class("muted")
-                                .children(
-                                  `Run ${run.id} · ${run.createdAt}${run.workflowPath ? ` · ${run.workflowPath}` : ""}`,
-                                ),
-                            ),
-                            h.a
-                              .class("btn")
-                              .attr("href", `${baseHref}/runs/${encodeURIComponent(run.id)}`)
-                              .children("View Logs"),
-                          ),
-                        ),
-                      ),
-              }),
-            ),
+                            Button(h, { label: "View Logs", href: runHref, size: "sm" }),
+                          );
+                      }),
+                    ),
+            })
+          : undefined,
+        actionsEnabled
+          ? PanelCard(h, {
+              title: "Dispatch Workflow",
+              body: h.form
+                .attr("method", "post")
+                .attr("action", `${baseHref}/dispatch`)
+                .children(
+                  h.div.class(x("grid2")).children(
+                    Field(h, {
+                      label: "Workflow name or path",
+                      htmlFor: "workflow",
+                      control: h.input
+                        .class(inputClass(true))
+                        .attr("id", "workflow")
+                        .attr("name", "workflow")
+                        .attr("type", "text")
+                        .attr("placeholder", workflows[0] ?? "validate.yml")
+                        .value(workflows[0] ?? ""),
+                    }),
+                    Field(h, {
+                      label: "Ref or branch",
+                      htmlFor: "ref",
+                      control: h.input
+                        .class(inputClass(true))
+                        .attr("id", "ref")
+                        .attr("name", "ref")
+                        .attr("type", "text")
+                        .value(repo.defaultBranch),
+                    }),
+                  ),
+                  h.div
+                    .class(x("formActions"))
+                    .children(
+                      Button(h, { label: "Dispatch Workflow", type: "submit", variant: "primary" }),
+                    ),
+                ),
+            })
+          : undefined,
       ),
     });
   },
 });
+
+/** "2026-12-04T22:59:33.199Z" -> "22:59:33.199" for dense log gutters. */
+const logTime = (timestamp: string): string => timestamp.replace(/^.*T/, "").replace(/Z$/, "");
 
 export const ActionRunDetailPagePropsSchema = Schema.Struct({
   repo: RepositorySchema,
@@ -281,7 +305,15 @@ export const ActionRunDetailPageComponent = Html.component({
     const streamLogsUrl = `/api/v1/repos/${encodedOwner}/${encodedRepo}/actions/runs/${encodedRunId}/logs/stream`;
     const isActive = run.status === "queued" || run.status === "running";
 
-    const liveStreamScript = `(function(){if(typeof EventSource==="undefined")return;var term=document.getElementById("action-log-terminal");if(!term)return;var badge=document.getElementById("live-log-badge");var es=new EventSource(${JSON.stringify(streamLogsUrl)});es.onmessage=function(ev){try{var entry=JSON.parse(ev.data);var row=document.createElement("div");row.className=entry.stream==="stderr"?"log-line log-stderr":entry.stream==="system"?"log-line log-system":"log-line";var ts=document.createElement("span");ts.className="log-time";ts.textContent=entry.timestamp||"";var msg=document.createElement("span");msg.textContent="["+entry.jobId+"/"+entry.stepName+"] "+entry.message;row.appendChild(ts);row.appendChild(msg);term.appendChild(row);}catch(_){}};es.addEventListener("done",function(){es.close();if(badge){badge.textContent="Completed";}});es.onerror=function(){es.close();};})();`;
+    const logLineClass = {
+      stdout: x("logLine"),
+      stderr: x("logLine", "logStderr"),
+      system: x("logLine", "logSystem"),
+    } as const;
+    const logTimeClass = x("logTime");
+    const logScopeClass = x("logScope");
+
+    const liveStreamScript = `(function(){if(typeof EventSource==="undefined")return;var term=document.getElementById("action-log-terminal");if(!term)return;var cls=${JSON.stringify(logLineClass)};var badge=document.getElementById("live-log-badge");var es=new EventSource(${JSON.stringify(streamLogsUrl)});es.onmessage=function(ev){try{var entry=JSON.parse(ev.data);var row=document.createElement("div");row.className=cls[entry.stream]||cls.stdout;row.setAttribute("data-stream",entry.stream||"stdout");var ts=document.createElement("span");ts.className=${JSON.stringify(logTimeClass)};ts.textContent=(entry.timestamp||"").replace(/^.*T/,"").replace(/Z$/,"");ts.title=entry.timestamp||"";var scope=document.createElement("span");scope.className=${JSON.stringify(logScopeClass)};scope.textContent=entry.jobId+" / "+entry.stepName;var msg=document.createElement("span");msg.textContent=entry.message;row.appendChild(ts);row.appendChild(scope);row.appendChild(msg);term.appendChild(row);}catch(_){}};es.addEventListener("done",function(){es.close();if(badge){badge.textContent="Completed";}});es.onerror=function(){es.close();};})();`;
 
     const dagNodes = run.jobs.map((job, idx) => ({
       id: job.jobId,
@@ -291,18 +323,38 @@ export const ActionRunDetailPageComponent = Html.component({
       dependsOn: idx > 0 ? [run.jobs[idx - 1]!.jobId] : [],
     }));
 
-    const stepChecks: Array<CheckRowItem> = run.jobs.flatMap((job) =>
-      job.steps.map((step) => ({
-        title: `${step.index + 1}. ${step.name}`,
-        subtitle: step.uses
-          ? `uses: ${step.uses}`
-          : step.command
-            ? `run: ${step.command}`
-            : job.name,
-        status: toRuneStatus(step.status),
-        ...(step.exitCode !== undefined ? { meta: `exit ${step.exitCode}` } : {}),
-      })),
-    );
+    const passedSteps = (job: (typeof run.jobs)[number]) =>
+      job.steps.filter((step) => step.status === "success").length;
+
+    const jobRows: Array<CheckRowItem> = run.jobs.map((job) => ({
+      title: job.name,
+      subtitle: `${job.runsOn} · ${passedSteps(job)}/${job.steps.length} steps`,
+      status: toRuneStatus(job.status),
+      href: `#job-${job.jobId}`,
+      ...(formatDuration(job.startedAt, job.completedAt)
+        ? { meta: formatDuration(job.startedAt, job.completedAt) }
+        : {}),
+    }));
+
+    const stepRows = (job: (typeof run.jobs)[number]): Array<CheckRowItem> =>
+      job.steps.map((step) => {
+        const meta = [
+          step.exitCode !== undefined ? `exit ${step.exitCode}` : undefined,
+          formatDuration(step.startedAt, step.completedAt),
+        ]
+          .filter((part): part is string => part !== undefined)
+          .join(" · ");
+        return {
+          title: `${step.index + 1}. ${step.name}`,
+          subtitle: step.uses
+            ? `uses: ${step.uses}`
+            : step.command
+              ? `run: ${step.command}`
+              : undefined,
+          status: toRuneStatus(step.status),
+          ...(meta ? { meta } : {}),
+        };
+      });
 
     return pageShell(h, {
       currentUser: currentUser ?? null,
@@ -321,119 +373,79 @@ export const ActionRunDetailPageComponent = Html.component({
         { label: run.id },
       ],
       content: h.div.children(
-        h.div
-          .class("toolbar")
-          .children(
-            h.div.children(
-              h.h2.children(run.workflowName),
-              h.div
-                .class("branch-selector")
-                .children(
-                  h.span.class(runStatusBadgeClass(run.status)).children(run.status),
-                  isActive
-                    ? h.span
-                        .attr("id", "live-log-badge")
-                        .class("badge badge-accent")
-                        .children("Live")
-                    : undefined,
-                  h.span.class("badge").children(run.event),
-                  h.span.class("badge badge-accent mono").children(run.ref),
-                  run.sha ? h.span.class("badge mono").children(run.sha.slice(0, 7)) : undefined,
-                  h.span.class("muted").children(`Created ${run.createdAt}`),
-                ),
-            ),
-            h.div
-              .class("branch-selector")
-              .children(
-                h.a.class("btn").attr("href", rawLogsHref).children("Raw Logs"),
-                h.a.class("btn").attr("href", actionsHref).children("Back to Actions"),
-              ),
-          ),
+        PageHeader(h, {
+          title: run.workflowName,
+          meta: [
+            RunStatusBadge(h, run.status),
+            isActive
+              ? Badge(h, { label: "Live", tone: "accent", id: "live-log-badge" })
+              : undefined,
+            Badge(h, { label: run.event }),
+            Badge(h, { label: shortRef(run.ref), mono: true }),
+            run.sha ? Badge(h, { label: run.sha.slice(0, 7), mono: true }) : undefined,
+            h.span.class(x("muted")).children(formatTimestamp(run.createdAt)),
+          ],
+          actions: [
+            Button(h, { label: "Raw Logs", href: rawLogsHref }),
+            Button(h, { label: "All runs", href: actionsHref, variant: "ghost" }),
+          ],
+        }),
         SplitPane(h, {
           sidebar: [
             ChecksCard(h, {
-              title: "Steps",
-              summary: `${stepChecks.filter((c) => c.status === "success").length}/${stepChecks.length} passed`,
+              title: "Jobs",
+              summary: `${run.jobs.filter((job) => job.status === "success").length}/${run.jobs.length} passed`,
               checks:
-                stepChecks.length > 0
-                  ? stepChecks
-                  : [{ title: "Waiting for steps", status: toRuneStatus(run.status) }],
+                jobRows.length > 0
+                  ? jobRows
+                  : [{ title: "Waiting for jobs", status: toRuneStatus(run.status) }],
             }),
           ],
           main: [
-            dagNodes.length > 0
-              ? DagCard(h, {
-                  title: "Workflow DAG",
-                  nodes: dagNodes,
-                })
+            // A graph only says something once there is more than one job.
+            dagNodes.length > 1
+              ? DagCard(h, { title: "Workflow graph", nodes: dagNodes })
               : undefined,
             ...run.jobs.map((job) =>
-              PanelCard(h, {
-                title: job.name,
-                headerRight: h.span
-                  .class("branch-selector")
-                  .children(
-                    h.span.class(runStatusBadgeClass(job.status)).children(job.status),
-                    h.span.class("badge mono").children(job.runsOn),
-                  ),
-                noPadding: true,
-                body:
-                  job.steps.length === 0
-                    ? h.div.class("empty-state").children("No steps in this job.")
-                    : h.ul
-                        .class("list")
-                        .children(
-                          ...job.steps.map((step) =>
-                            h.li
-                              .class("list-item")
-                              .children(
-                                h.div.children(
-                                  h.div.children(
-                                    h.span
-                                      .class(runStatusBadgeClass(step.status))
-                                      .children(step.status),
-                                    " ",
-                                    h.strong.children(`${step.index + 1}. ${step.name}`),
-                                  ),
-                                  step.uses
-                                    ? h.div.class("muted mono").children(`uses: ${step.uses}`)
-                                    : step.command
-                                      ? h.div.class("muted mono").children(`run: ${step.command}`)
-                                      : undefined,
-                                ),
-                                step.exitCode !== undefined
-                                  ? h.span.class("badge mono").children(`exit ${step.exitCode}`)
-                                  : undefined,
-                              ),
-                          ),
-                        ),
-              }),
+              h.div.attr("id", `job-${job.jobId}`).children(
+                job.steps.length === 0
+                  ? PanelCard(h, {
+                      title: job.name,
+                      headerRight: RunStatusBadge(h, job.status),
+                      noPadding: true,
+                      body: EmptyState(h, "No steps in this job."),
+                    })
+                  : ChecksCard(h, {
+                      title: job.name,
+                      summary: `${job.runsOn} · ${passedSteps(job)}/${job.steps.length} passed`,
+                      checks: stepRows(job),
+                    }),
+              ),
             ),
             PanelCard(h, {
-              title: "Step Logs",
-              headerRight: h.span.class("badge").children(`${logs.length}`),
+              title: "Logs",
+              headerRight: Badge(h, { label: `${logs.length}` }),
               noPadding: true,
               body:
                 logs.length === 0 && !isActive
-                  ? h.div.class("empty-state").children("No logs captured for this run.")
+                  ? EmptyState(h, "No logs captured for this run.")
                   : h.pre
                       .attr("id", "action-log-terminal")
-                      .class("log-terminal")
+                      .class(x("logTerminal"))
                       .children(
                         ...logs.map((entry) =>
                           h.div
-                            .class(
-                              entry.stream === "stderr"
-                                ? "log-line log-stderr"
-                                : entry.stream === "system"
-                                  ? "log-line log-system"
-                                  : "log-line",
-                            )
+                            .class(logLineClass[entry.stream])
+                            .attr("data-stream", entry.stream)
                             .children(
-                              h.span.class("log-time").children(entry.timestamp),
-                              h.span.children(
-                                `[${entry.jobId}/${entry.stepName}] ${entry.message}`,
-                              ),
+                              h.span
+                                .class(logTimeClass)
+                                .attr("title", entry.timestamp)
+                                .children(logTime(entry.timestamp)),
+                              h.span
+                                .class(logScopeClass)
+                                .children(`${entry.jobId} / ${entry.stepName}`),
+                              h.span.children(entry.message),
                             ),
                         ),
                       ),
