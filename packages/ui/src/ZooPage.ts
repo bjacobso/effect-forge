@@ -54,7 +54,7 @@ const TOKEN_GROUPS: ReadonlyArray<{
 ];
 
 /**
- * Comprehensive OpenCode / Anomaly Rune Design System Zoo (`GET /ui`).
+ * Comprehensive effect-forge Obsidian Design System Zoo (`GET /ui`).
  * Showcases all StyleX tokens, typography, controls, ChecksCard, FileTree,
  * Split & Unified DiffRenderer, Workflow DagCard, Terminal, and SplitPane.
  */
@@ -71,7 +71,7 @@ export const ZooPageComponent = Html.component({
     HtmlHead.lang("en"),
     HtmlHead.meta({
       name: "description",
-      content: "OpenCode / Anomaly Rune Design System Zoo built with effect/ui and StyleX",
+      content: "effect-forge Obsidian Design System Zoo built with effect/ui and StyleX",
     }),
   ],
   view: (h) => {
@@ -97,7 +97,7 @@ export const ZooPageComponent = Html.component({
           .class(x("zooHero"))
           .children(
             h.div.children(
-              h.h1.class(x("zooHeroTitle")).children("OpenCode / Anomaly Rune Design System"),
+              h.h1.class(x("zooHeroTitle")).children("effect-forge Design System"),
               h.p
                 .class(x("zooHeroSub"))
                 .children(

@@ -251,7 +251,7 @@ const renderRepoTree = (
   });
 
 /**
- * Registers all Forgejo-inspired SSR HTML UI routes and interactive form flows
+ * Registers all effect-forge SSR HTML UI routes and interactive form flows
  * (rendered via `effect/ui`) onto an Effect `HttpRouter`.
  *
  * Mounts:

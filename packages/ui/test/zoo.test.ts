@@ -5,11 +5,11 @@ import { RUNE_TOKEN_SWATCHES } from "../src/primitives.js";
 import { ZooPageComponent } from "../src/ZooPage.js";
 
 describe("@effect-forge/ui Design System Zoo (GET /ui)", () => {
-  it("renders all OpenCode / Anomaly Rune zoo sections, tokens, theme toggle, split diff, checks, file tree, and DAG SVG", async () => {
+  it("renders all effect-forge Design System zoo sections, tokens, theme toggle, split diff, checks, file tree, and DAG SVG", async () => {
     const html = await Effect.runPromise(renderPage(ZooPageComponent, { currentUser: "ben" }));
 
     // Theme toggle & StyleX CSS
-    expect(html).toContain("OpenCode / Anomaly Rune Design System");
+    expect(html).toContain("effect-forge Design System");
     expect(html).toContain('id="theme-toggle"');
     expect(html).toContain("data-theme");
     expect(html).toContain("@ben");
