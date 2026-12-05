@@ -1,5 +1,6 @@
 import {
   AgentEventSchema,
+  AgentRunnerDescriptorSchema,
   AgentSessionSchema,
   type AgentSessionStatus,
 } from "@effect-forge/agents";
@@ -26,6 +27,7 @@ import {
   PageHeader,
   PanelCard,
   type RuneStatus,
+  selectClass,
   SplitPane,
   StatusDot,
   textareaClass,
@@ -82,6 +84,7 @@ const readString = (obj: Readonly<Record<string, unknown>>, key: string): string
 export const AgentsListPagePropsSchema = Schema.Struct({
   repo: RepositorySchema,
   sessions: Schema.Array(AgentSessionSchema),
+  runners: Schema.optional(Schema.Array(AgentRunnerDescriptorSchema)),
   agentsEnabled: Schema.optional(Schema.Boolean),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
   error: Schema.optional(Schema.NullOr(Schema.String)),
@@ -102,6 +105,7 @@ export const AgentsListPageComponent = Html.component({
   ],
   view: (h) => {
     const { repo, sessions, currentUser, error } = h.props;
+    const runners = h.props.runners ?? [];
     const agentsEnabled = h.props.agentsEnabled ?? true;
     const baseHref = `/${repo.owner}/${repo.name}/agents`;
 
@@ -147,6 +151,23 @@ export const AgentsListPageComponent = Html.component({
                         .attr(
                           "placeholder",
                           "Describe the change to build, test, and verify on a dedicated branch...",
+                        ),
+                    }),
+                    Field(h, {
+                      htmlFor: "agent-runner",
+                      label: "Runner / Provider",
+                      control: h.select
+                        .class(selectClass())
+                        .attr("id", "agent-runner")
+                        .attr("name", "runner")
+                        .children(
+                          ...(runners.length > 0
+                            ? runners.map((r) =>
+                                h.option
+                                  .attr("value", r.id)
+                                  .children(r.model ? `${r.name} (${r.model})` : r.name),
+                              )
+                            : [h.option.attr("value", "scripted").children("scripted")]),
                         ),
                     }),
                     h.div.class(x("grid2")).children(

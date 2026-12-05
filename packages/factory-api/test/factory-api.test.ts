@@ -6,8 +6,9 @@ import {
 } from "@effect-forge/actions";
 import {
   AgentServiceLive,
+  defaultScriptedAgentRunner,
   InMemoryAgentStoreLive,
-  makeScriptedAgentRunnerLayer,
+  makeAgentRunnerRegistryLayer,
 } from "@effect-forge/agents";
 import {
   ForgeService,
@@ -35,6 +36,7 @@ import {
   type CreateRepoResponse,
   type FactoryRepo,
   type FilesView,
+  type ListAgentRunnersResponse,
   type ListAgentSessionsResponse,
   makeFactoryApiWebHandler,
   type MergeChangeResponse,
@@ -104,6 +106,17 @@ describe("@effect-forge/factory-api", () => {
         ),
       ),
     );
+    const runnerRegistryLayer = makeAgentRunnerRegistryLayer(
+      {
+        scripted: defaultScriptedAgentRunner,
+        "custom-claude": {
+          name: "acp:claude",
+          model: "claude-sonnet-4",
+          runTurn: defaultScriptedAgentRunner.runTurn,
+        },
+      },
+      "scripted",
+    );
     const agentLayer = AgentServiceLive.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -111,7 +124,7 @@ describe("@effect-forge/factory-api", () => {
           actionsLayer,
           eventStoreLayer,
           InMemoryAgentStoreLive,
-          makeScriptedAgentRunnerLayer(),
+          runnerRegistryLayer,
         ),
       ),
     );
@@ -483,7 +496,18 @@ describe("@effect-forge/factory-api", () => {
     });
     expect(createRes.status).toBe(201);
 
-    // 1. Start agent session via service delegation on behalf of alice
+    // 0. List available runners via GET /api/factory/v1/agents/runners
+    const runnersRes = await api("GET", "/api/factory/v1/agents/runners", {
+      token: aliceToken,
+    });
+    expect(runnersRes.status).toBe(200);
+    const runnersBody = (await runnersRes.json()) as ListAgentRunnersResponse;
+    expect(runnersBody.runners.map((r) => r.id)).toEqual(["scripted", "custom-claude"]);
+    expect(runnersBody.runners.find((r) => r.id === "custom-claude")?.model).toBe(
+      "claude-sonnet-4",
+    );
+
+    // 1. Start agent session via service delegation on behalf of alice with explicit runner & model
     const startRes = await api("POST", "/api/factory/v1/repos/alice/agent-demo/agents", {
       token: serviceToken,
       onBehalfOf: "alice",
@@ -493,12 +517,16 @@ describe("@effect-forge/factory-api", () => {
         baseBranch: "main",
         title: "Enable feature flag",
         autoOpenChange: true,
+        runner: "custom-claude",
+        model: "claude-sonnet-4",
       },
     });
     expect(startRes.status).toBe(201);
     const started = (await startRes.json()) as AgentTurnResponse;
     expect(started.session.createdBy).toBe("alice");
     expect(started.session.branch).toBe("agent/enable-flag");
+    expect(started.session.runner).toBe("custom-claude");
+    expect(started.session.model).toBe("claude-sonnet-4");
     expect(started.session.changeNumber).toBe(1);
     expect(started.events.length).toBeGreaterThan(0);
 

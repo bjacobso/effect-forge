@@ -1,4 +1,9 @@
-import { AgentServiceLive, makeScriptedAgentRunnerLayer } from "@effect-forge/agents";
+import {
+  AgentServiceLive,
+  defaultScriptedAgentRunner,
+  makeAgentRunnerRegistryLayer,
+  makeScriptedAgentRunnerLayer,
+} from "@effect-forge/agents";
 import {
   ForgeService,
   ForgeServiceLive,
@@ -71,8 +76,19 @@ describe("@effect-forge/ui Coding Agents Workspace UI", () => {
   it("starts a session, renders the split-pane Agent Workspace with transcript/checks/diff/gate, handles follow-up and cancel", async () => {
     const forgeLayer = makeBaseForgeLayer();
     const runnerLayer = makeScriptedAgentRunnerLayer();
+    const registryLayer = makeAgentRunnerRegistryLayer(
+      {
+        scripted: defaultScriptedAgentRunner,
+        "acp:claude": {
+          name: "acp:claude",
+          model: "claude-sonnet-4",
+          runTurn: (ctx) => defaultScriptedAgentRunner.runTurn(ctx),
+        },
+      },
+      "scripted",
+    );
     const agentLayer = AgentServiceLive.pipe(
-      Layer.provide(Layer.mergeAll(forgeLayer, runnerLayer)),
+      Layer.provide(Layer.mergeAll(forgeLayer, runnerLayer, registryLayer)),
     );
 
     const seedLayer = Layer.effectDiscard(
@@ -98,17 +114,22 @@ describe("@effect-forge/ui Coding Agents Workspace UI", () => {
     );
 
     try {
-      // 1. Agents list page
+      // 1. Agents list page includes Runner / Provider selector
       const listRes = await handler(new Request("http://localhost/acme/sf-config/agents"));
       expect(listRes.status).toBe(200);
       const listHtml = await listRes.text();
       expect(listHtml).toContain("Start Agent Session");
       expect(listHtml).toContain('action="/acme/sf-config/agents"');
+      expect(listHtml).toContain('name="runner"');
+      expect(listHtml).toContain('value="scripted"');
+      expect(listHtml).toContain('value="acp:claude"');
+      expect(listHtml).toContain("acp:claude (claude-sonnet-4)");
 
-      // 2. Start Agent Session via form POST
+      // 2. Start Agent Session via form POST selecting a specific runner
       const startRes = await handler(
         formPost("http://localhost/acme/sf-config/agents", {
           prompt: "Add lead scoring config and verify",
+          runner: "acp:claude",
           baseBranch: "main",
           autoOpenChange: "on",
         }),
@@ -117,10 +138,11 @@ describe("@effect-forge/ui Coding Agents Workspace UI", () => {
       const sessionLocation = startRes.headers.get("location");
       expect(sessionLocation).toMatch(/^\/acme\/sf-config\/agents\/.+/);
 
-      // 3. Split-Pane Agent Workspace renders transcript, checks, FileTree, Split Diff, and Change & Merge Gate
+      // 3. Split-Pane Agent Workspace renders selected runner, transcript, checks, FileTree, Split Diff, and Change & Merge Gate
       const wsRes = await handler(new Request(`http://localhost${sessionLocation}`));
       expect(wsRes.status).toBe(200);
       const wsHtml = await wsRes.text();
+      expect(wsHtml).toContain("acp:claude:claude-sonnet-4");
       expect(wsHtml).toContain("Add lead scoring config and verify");
       expect(wsHtml).toContain("Change &amp; Merge Gate");
       expect(wsHtml).toContain("Git changes");

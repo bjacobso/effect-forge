@@ -1,5 +1,6 @@
 import {
   type AgentEvent,
+  type AgentRunnerDescriptor,
   AgentService,
   type AgentServiceShape,
   type AgentSession,
@@ -50,6 +51,8 @@ export const handleAgentSessionDurableObjectRequest = async (
               payload.args[0] as string,
               typeof payload.args[1] === "number" ? payload.args[1] : undefined,
             );
+          case "listRunners":
+            return agentService.listRunners();
           default:
             return Effect.fail(
               new AgentStorageError({
@@ -99,6 +102,10 @@ export const makeAgentSessionDoLayer = (
     });
 
   return Layer.succeed(AgentService, {
+    listRunners: () =>
+      callRpc<ReadonlyArray<AgentRunnerDescriptor>>("global", "listRunners", []).pipe(
+        Effect.orElseSucceed(() => [] as ReadonlyArray<AgentRunnerDescriptor>),
+      ),
     startSession: (input) =>
       callRpc<{ readonly session: AgentSession; readonly events: ReadonlyArray<AgentEvent> }>(
         `${input.owner}/${input.repo}`,

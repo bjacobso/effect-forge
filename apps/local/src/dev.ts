@@ -4,7 +4,14 @@ import {
   ActionsRoutesLive,
   ActionsServiceLive,
 } from "@effect-forge/actions";
-import { AgentService, AgentServiceLive, makeScriptedAgentRunnerLayer } from "@effect-forge/agents";
+import {
+  type AgentRunnerShape,
+  AgentService,
+  AgentServiceLive,
+  defaultScriptedAgentRunner,
+  makeAgentRunnerRegistryLayer,
+  makeOpenRouterAgentRunner,
+} from "@effect-forge/agents";
 import {
   ForgeService,
   ForgeServiceLive,
@@ -19,6 +26,7 @@ import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { FederationRoutesLive } from "@effect-forge/federation";
 import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
 import {
+  makeNodeAcpAgentRunner,
   makeNodeCliAgentRunnerLayer,
   makeNodeForgeServerScoped,
   makeNodeFsBlobStoreLayer,
@@ -347,9 +355,38 @@ const main = Effect.scoped(
       ),
     );
 
-    const agentRunnerLayer = process.env.FORGE_AGENT_CLI
+    const runners: Record<string, AgentRunnerShape> = {
+      scripted: defaultScriptedAgentRunner,
+    };
+    let defaultRunnerId = "scripted";
+
+    if (process.env.OPENROUTER_API_KEY) {
+      const openRouterModel = process.env.OPENROUTER_MODEL ?? "anthropic/claude-sonnet-4";
+      runners.openrouter = yield* makeOpenRouterAgentRunner({
+        apiKey: process.env.OPENROUTER_API_KEY,
+        model: openRouterModel,
+        appName: "effect-forge",
+      });
+      defaultRunnerId = "openrouter";
+    }
+
+    if (process.env.FORGE_ACP_COMMAND) {
+      const acpArgs = process.env.FORGE_ACP_ARGS
+        ? process.env.FORGE_ACP_ARGS.split(/\s+/).filter((arg) => arg.length > 0)
+        : [];
+      runners.acp = makeNodeAcpAgentRunner({
+        name: `ACP (${path.basename(process.env.FORGE_ACP_COMMAND)})`,
+        command: process.env.FORGE_ACP_COMMAND,
+        args: acpArgs,
+        model: process.env.FORGE_ACP_MODEL,
+      });
+      defaultRunnerId = "acp";
+    }
+
+    const runnerRegistryLayer = makeAgentRunnerRegistryLayer(runners, defaultRunnerId);
+    const cliRunnerLayer = process.env.FORGE_AGENT_CLI
       ? makeNodeCliAgentRunnerLayer({ command: process.env.FORGE_AGENT_CLI })
-      : makeScriptedAgentRunnerLayer();
+      : undefined;
 
     const agentServiceLayer = AgentServiceLive.pipe(
       Layer.provide(
@@ -357,7 +394,8 @@ const main = Effect.scoped(
           forgeServiceLayer,
           actionsLayer,
           agentStoreLayer,
-          agentRunnerLayer,
+          runnerRegistryLayer,
+          ...(cliRunnerLayer ? [cliRunnerLayer] : []),
           factoryEventStoreLayer,
         ),
       ),

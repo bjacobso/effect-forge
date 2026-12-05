@@ -644,6 +644,16 @@ export const FactoryApiHandlersLive = HttpApiBuilder.group(FactoryHttpApi, "fact
             .join("\n");
         }),
       )
+      .handle("listAgentRunners", ({ request }) =>
+        Effect.gen(function* () {
+          yield* resolveRequestActor(request, auth);
+          if (!agents) {
+            return { runners: [] };
+          }
+          const runners = yield* agents.listRunners();
+          return { runners: [...runners] };
+        }),
+      )
       .handle("startAgentSession", ({ params, payload, request }) =>
         Effect.gen(function* () {
           const actor = yield* resolveRequestActor(request, auth);
@@ -665,6 +675,8 @@ export const FactoryApiHandlersLive = HttpApiBuilder.group(FactoryHttpApi, "fact
               ...(payload.autoOpenChange !== undefined
                 ? { autoOpenChange: payload.autoOpenChange }
                 : {}),
+              ...(payload.runner !== undefined ? { runner: payload.runner } : {}),
+              ...(payload.model !== undefined ? { model: payload.model } : {}),
               actor: actor.login,
             })
             .pipe(Effect.mapError(mapAgentOrForgeError));

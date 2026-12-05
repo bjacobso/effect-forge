@@ -7,7 +7,8 @@ import {
   nextId,
 } from "@effect-forge/core";
 import { Context, Effect, Layer, Option, Queue, Stream } from "effect";
-import { AgentRunner, defaultScriptedAgentRunner } from "./Runners.js";
+import { type AgentRunnerDescriptor, AgentRunnerRegistry } from "./Registry.js";
+import { AgentRunner, type AgentRunnerShape, defaultScriptedAgentRunner } from "./Runners.js";
 import {
   type AgentError,
   type AgentEvent,
@@ -83,6 +84,8 @@ export interface StartAgentSessionInput {
   readonly branch?: string | undefined;
   readonly baseBranch?: string | undefined;
   readonly title?: string | undefined;
+  readonly runner?: string | undefined;
+  readonly model?: string | undefined;
   readonly autoOpenChange?: boolean | undefined;
   readonly actor: string;
 }
@@ -93,6 +96,7 @@ export interface AgentSessionTurnOutput {
 }
 
 export interface AgentServiceShape {
+  readonly listRunners: () => Effect.Effect<ReadonlyArray<AgentRunnerDescriptor>>;
   readonly startSession: (
     input: StartAgentSessionInput,
   ) => Effect.Effect<AgentSessionTurnOutput, AgentError | ForgeError>;
@@ -135,10 +139,45 @@ export const AgentServiceLive: Layer.Layer<AgentService, never, ForgeService> = 
     const forge = yield* ForgeService;
     const maybeStore = yield* Effect.serviceOption(AgentStore);
     const store = Option.isSome(maybeStore) ? maybeStore.value : yield* makeInMemoryAgentStore;
+    const maybeRegistry = yield* Effect.serviceOption(AgentRunnerRegistry);
     const maybeRunner = yield* Effect.serviceOption(AgentRunner);
-    const runner = Option.isSome(maybeRunner) ? maybeRunner.value : defaultScriptedAgentRunner;
+    const fallbackRunner = Option.isSome(maybeRunner)
+      ? maybeRunner.value
+      : defaultScriptedAgentRunner;
     const maybeActions = yield* Effect.serviceOption(ActionsService);
     const maybeEventStore = yield* Effect.serviceOption(FactoryEventStore);
+
+    const resolveRunner = (
+      requestedId?: string | undefined,
+    ): Effect.Effect<
+      { readonly id: string; readonly runner: AgentRunnerShape },
+      AgentValidationError
+    > => {
+      if (Option.isSome(maybeRegistry)) {
+        const reg = maybeRegistry.value;
+        if (requestedId !== undefined && requestedId.trim() !== "") {
+          const found = reg.getRunner(requestedId.trim());
+          if (!found) {
+            return Effect.fail(
+              new AgentValidationError({ message: `Unknown agent runner: ${requestedId}` }),
+            );
+          }
+          return Effect.succeed({ id: requestedId.trim(), runner: found });
+        }
+        const defaultFound = reg.getRunner(reg.defaultRunnerId) ?? fallbackRunner;
+        return Effect.succeed({ id: reg.defaultRunnerId, runner: defaultFound });
+      }
+      if (
+        requestedId !== undefined &&
+        requestedId.trim() !== "" &&
+        requestedId.trim() !== fallbackRunner.name
+      ) {
+        return Effect.fail(
+          new AgentValidationError({ message: `Unknown agent runner: ${requestedId}` }),
+        );
+      }
+      return Effect.succeed({ id: fallbackRunner.name, runner: fallbackRunner });
+    };
 
     const emitFactoryAgentUpdated = (
       session: AgentSession,
@@ -174,6 +213,7 @@ export const AgentServiceLive: Layer.Layer<AgentService, never, ForgeService> = 
 
     const executeTurn = (params: {
       readonly session: AgentSession;
+      readonly runner: AgentRunnerShape;
       readonly prompt: string;
       readonly actor: string;
       readonly autoOpenChange?: boolean | undefined;
@@ -200,7 +240,7 @@ export const AgentServiceLive: Layer.Layer<AgentService, never, ForgeService> = 
           branchRef,
         );
 
-        const turnOutcome = yield* runner
+        const turnOutcome = yield* params.runner
           .runTurn({
             session: runningSession,
             prompt: params.prompt,
@@ -258,6 +298,20 @@ export const AgentServiceLive: Layer.Layer<AgentService, never, ForgeService> = 
       });
 
     return {
+      listRunners: () =>
+        Effect.sync(() => {
+          if (Option.isSome(maybeRegistry)) {
+            return maybeRegistry.value.listRunners();
+          }
+          return [
+            {
+              id: fallbackRunner.name,
+              name: fallbackRunner.name,
+              model: fallbackRunner.model ?? null,
+            },
+          ];
+        }),
+
       startSession: (input) =>
         Effect.gen(function* () {
           const prompt = input.prompt.trim();
@@ -267,6 +321,9 @@ export const AgentServiceLive: Layer.Layer<AgentService, never, ForgeService> = 
             );
           }
 
+          const { id: resolvedRunnerId, runner: selectedRunner } = yield* resolveRunner(
+            input.runner,
+          );
           const repo = yield* forge.getRepo(input.owner, input.repo);
           const baseBranch = input.baseBranch?.trim() || repo.defaultBranch || "main";
           const shortId = (yield* nextId).slice(0, 8);
@@ -283,14 +340,15 @@ export const AgentServiceLive: Layer.Layer<AgentService, never, ForgeService> = 
             baseBranch,
             title,
             status: "idle",
-            runner: runner.name,
-            model: runner.model ?? null,
+            runner: resolvedRunnerId,
+            model: input.model?.trim() || selectedRunner.model || null,
             headSha: initialSha,
             createdBy: input.actor,
           });
 
           return yield* executeTurn({
             session,
+            runner: selectedRunner,
             prompt,
             actor: input.actor,
             ...(input.autoOpenChange !== undefined ? { autoOpenChange: input.autoOpenChange } : {}),
@@ -318,7 +376,10 @@ export const AgentServiceLive: Layer.Layer<AgentService, never, ForgeService> = 
               }),
             );
           }
-          return yield* executeTurn({ session, prompt, actor });
+          const resolved = yield* resolveRunner(session.runner).pipe(
+            Effect.catch(() => Effect.succeed({ id: fallbackRunner.name, runner: fallbackRunner })),
+          );
+          return yield* executeTurn({ session, runner: resolved.runner, prompt, actor });
         }),
 
       cancelSession: (sessionId) =>

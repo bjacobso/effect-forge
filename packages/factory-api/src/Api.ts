@@ -1,4 +1,8 @@
-import { AgentEventSchema, AgentSessionSchema } from "@effect-forge/agents";
+import {
+  AgentEventSchema,
+  AgentRunnerDescriptorSchema,
+  AgentSessionSchema,
+} from "@effect-forge/agents";
 import {
   CheckSchema,
   FactoryReviewSchema,
@@ -218,8 +222,15 @@ export const StartAgentPayloadSchema = Schema.Struct({
   baseBranch: Schema.optional(Schema.String),
   title: Schema.optional(Schema.String),
   autoOpenChange: Schema.optional(Schema.Boolean),
+  runner: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
 });
 export type StartAgentPayload = typeof StartAgentPayloadSchema.Type;
+
+export const ListAgentRunnersResponseSchema = Schema.Struct({
+  runners: Schema.Array(AgentRunnerDescriptorSchema),
+});
+export type ListAgentRunnersResponse = typeof ListAgentRunnersResponseSchema.Type;
 
 export const AgentTurnResponseSchema = Schema.Struct({
   session: AgentSessionSchema,
@@ -409,6 +420,12 @@ export const FactoryApiGroup = HttpApiGroup.make("factory")
         id: Schema.String,
       },
       success: Schema.String.pipe(HttpApiSchema.asText()),
+      error: CommonFactoryErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("listAgentRunners", "/api/factory/v1/agents/runners", {
+      success: ListAgentRunnersResponseSchema,
       error: CommonFactoryErrors,
     }),
   )
