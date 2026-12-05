@@ -5,10 +5,12 @@ import {
   CollaborationStore,
   CommitStatusStore,
   EnvironmentStore,
+  FactoryEventStore,
   makeSequenceIdGeneratorLayer,
   MetadataStore,
   MultiTenantStore,
   SecretsStore,
+  type SequencedFactoryEvent,
 } from "@effect-forge/core";
 import { FederationStore } from "@effect-forge/federation";
 import { GitRefStore, ZERO_OID } from "@effect-forge/git";
@@ -22,6 +24,7 @@ import {
   makeSqliteCollaborationStoreLayer,
   makeSqliteCommitStatusStoreLayer,
   makeSqliteEnvironmentStoreLayer,
+  makeSqliteFactoryEventStoreLayer,
   makeSqliteFederationStoreLayer,
   makeSqliteMetadataStoreLayer,
   makeSqliteMultiTenantStoreLayer,
@@ -119,6 +122,7 @@ describe("@effect-forge/sqlite", () => {
         makeSqliteSecretsStoreLayer(db, "sqlite-test-key"),
         makeSqliteEnvironmentStoreLayer(db),
         makeSqliteAuditStoreLayer(db),
+        makeSqliteFactoryEventStoreLayer(db),
       );
 
       await Effect.runPromise(
@@ -133,6 +137,7 @@ describe("@effect-forge/sqlite", () => {
           const secrets = yield* SecretsStore;
           const envs = yield* EnvironmentStore;
           const audit = yield* AuditStore;
+          const factoryEvents = yield* FactoryEventStore;
 
           const user = yield* meta.createUser({ username: "alice", email: "alice@example.com" });
           expect(user.id).toBe("sq-1");
@@ -221,11 +226,14 @@ describe("@effect-forge/sqlite", () => {
             name: "bot-token",
             tokenHash: "hash-1",
             scopes: ["repo"],
+            isService: true,
             createdAt: "2026-01-01T00:00:00.000Z",
           });
-          expect(yield* meta.listAccessTokens!(user.id)).toHaveLength(1);
-          yield* meta.deleteAccessToken!(user.id, "tok-1");
-          expect(yield* meta.listAccessTokens!(user.id)).toHaveLength(0);
+          const savedTokens = yield* meta.listAccessTokens(user.id);
+          expect(savedTokens).toHaveLength(1);
+          expect(savedTokens[0]?.isService).toBe(true);
+          yield* meta.deleteAccessToken(user.id, "tok-1");
+          expect(yield* meta.listAccessTokens(user.id)).toHaveLength(0);
 
           const pr = yield* meta.createPullRequest({
             repoId: repo.id,
@@ -283,8 +291,33 @@ describe("@effect-forge/sqlite", () => {
           expect(sysHook.isSystem).toBe(true);
           expect(sysHook.secret).toBe("hook-secret");
           expect(yield* meta.listSystemWebhooks!()).toHaveLength(1);
-          const updatedHook = yield* meta.updateWebhook!(sysHook.id, { active: false });
+          const updatedHook = yield* meta.updateWebhook(sysHook.id, { active: false });
           expect(updatedHook.active).toBe(false);
+
+          // SqliteFactoryEventStore: append, listSince resume, scoped subscribe
+          const liveEvents: Array<SequencedFactoryEvent> = [];
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* factoryEvents.subscribe((e) =>
+                Effect.sync(() => {
+                  liveEvents.push(e);
+                }),
+              );
+              const e1 = yield* factoryEvents.append({ type: "repo.created", repo: "alice/demo" });
+              const e2 = yield* factoryEvents.append({
+                type: "branch.updated",
+                repo: "alice/demo",
+                branch: "main",
+                sha: "a".repeat(40),
+              });
+              expect(e1.seq).toBe(1);
+              expect(e2.seq).toBe(2);
+            }),
+          );
+          expect(liveEvents).toHaveLength(2);
+          const resumed = yield* factoryEvents.listSince(1);
+          expect(resumed).toHaveLength(1);
+          expect(resumed[0]?.event.type).toBe("branch.updated");
         }).pipe(Effect.provide(allStores)),
       );
     } finally {

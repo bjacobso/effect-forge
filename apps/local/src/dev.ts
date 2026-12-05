@@ -14,9 +14,9 @@ import {
   nowUnixSeconds,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
+import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { FederationRoutesLive } from "@effect-forge/federation";
 import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
-import { makeForgePublicUrlLayer } from "@effect-forge/http";
 import {
   makeNodeForgeServerScoped,
   makeNodeFsBlobStoreLayer,
@@ -33,6 +33,7 @@ import {
   makeSqliteCollaborationStoreLayer,
   makeSqliteCommitStatusStoreLayer,
   makeSqliteEnvironmentStoreLayer,
+  makeSqliteFactoryEventStoreLayer,
   makeSqliteFederationStoreLayer,
   makeSqliteMetadataStoreLayer,
   makeSqliteMultiTenantStoreLayer,
@@ -46,18 +47,18 @@ import { Console, Effect, Layer } from "effect";
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number.parseInt(process.env.PORT ?? "3000", 10);
 const dataDir = path.resolve(process.env.FORGE_DATA_DIR ?? ".effect-forge");
-const publicUrl = process.env.FORGE_PUBLIC_URL;
-const useFactoryApi = process.env.FORGE_FACTORY_API === "true";
 
 const bootstrapEnvUsers = Effect.gen(function* () {
   const forge = yield* ForgeService;
 
-  const ensureUser = (username: string, password: string, isAdmin: boolean) =>
+  const ensureUser = (username: string, password: string | undefined, isAdmin: boolean) =>
     Effect.gen(function* () {
-      const passwordHash = yield* hashPassword(password);
+      const passwordHash = password ? yield* hashPassword(password) : undefined;
       const existing = yield* forge.getUser(username).pipe(Effect.result);
       if (existing._tag === "Success") {
-        yield* forge.updateUser(username, { passwordHash }).pipe(Effect.ignore);
+        if (passwordHash) {
+          yield* forge.updateUser(username, { passwordHash }).pipe(Effect.ignore);
+        }
       } else {
         yield* forge
           .createUser({
@@ -65,7 +66,7 @@ const bootstrapEnvUsers = Effect.gen(function* () {
             email: `${username}@effect-forge.local`,
             displayName: username,
             isAdmin,
-            passwordHash,
+            ...(passwordHash ? { passwordHash } : {}),
           })
           .pipe(Effect.ignore);
       }
@@ -73,14 +74,30 @@ const bootstrapEnvUsers = Effect.gen(function* () {
 
   const adminUser = process.env.FORGE_ADMIN_USER;
   const adminPassword = process.env.FORGE_ADMIN_PASSWORD;
-  if (adminUser && adminPassword) {
+  if (adminUser) {
     yield* ensureUser(adminUser, adminPassword, true);
+    if (process.env.FORGE_SERVICE_TOKEN === "auto") {
+      const created = yield* forge
+        .createServiceToken(adminUser, "local-service-token", ["all"])
+        .pipe(Effect.result);
+      if (created._tag === "Success") {
+        yield* Console.log(`  Service token (${adminUser}): ${created.success.token}`);
+      }
+    }
   }
 
   const botUser = process.env.FORGE_BOT_USER;
   const botPassword = process.env.FORGE_BOT_PASSWORD;
-  if (botUser && botPassword) {
+  if (botUser) {
     yield* ensureUser(botUser, botPassword, false);
+    if (process.env.FORGE_BOT_TOKEN === "auto") {
+      const created = yield* forge
+        .createAccessToken(botUser, "local-bot-token", ["all"])
+        .pipe(Effect.result);
+      if (created._tag === "Success") {
+        yield* Console.log(`  Bot token (${botUser}): ${created.success.token}`);
+      }
+    }
   }
 });
 
@@ -269,6 +286,7 @@ const main = Effect.scoped(
     );
     const environmentStoreLayer = makeSqliteEnvironmentStoreLayer(dbHandle.db);
     const auditStoreLayer = makeSqliteAuditStoreLayer(dbHandle.db);
+    const factoryEventStoreLayer = makeSqliteFactoryEventStoreLayer(dbHandle.db);
 
     const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
     const gitBackendLayer = PureTsGitBackendLive.pipe(
@@ -285,7 +303,12 @@ const main = Effect.scoped(
     const eventBusLayer = InMemoryGitEventBusLive;
     const actionsLayer = ActionsServiceLive.pipe(
       Layer.provide(
-        Layer.mergeAll(makeNodeShellStepRunnerLayer(), actionsStoreLayer, webhookLayer),
+        Layer.mergeAll(
+          makeNodeShellStepRunnerLayer(),
+          actionsStoreLayer,
+          webhookLayer,
+          factoryEventStoreLayer,
+        ),
       ),
     );
 
@@ -299,6 +322,7 @@ const main = Effect.scoped(
           secretsStoreLayer,
           environmentStoreLayer,
           auditStoreLayer,
+          factoryEventStoreLayer,
           eventBusLayer,
           gitBackendLayer,
           webhookLayer,
@@ -317,7 +341,7 @@ const main = Effect.scoped(
       authLayer,
       blobLayer,
       multiTenantLayer,
-      ...(publicUrl ? [makeForgePublicUrlLayer(publicUrl)] : []),
+      metadataLayer,
     );
 
     const appLayer = Layer.merge(
@@ -337,6 +361,7 @@ const main = Effect.scoped(
 
     const extraRoutes = Layer.mergeAll(
       ForgeUiRoutesLive,
+      FactoryApiRoutesLive,
       ActionsRoutesLive.pipe(Layer.provide(actionsLayer)),
       RegistryRoutesLive.pipe(Layer.provide(Layer.merge(blobLayer, packageIndexLayer))),
       FederationRoutesLive.pipe(Layer.provide(federationStoreLayer)),
@@ -346,7 +371,6 @@ const main = Effect.scoped(
       host,
       port,
       extraRoutes,
-      useFactoryApi,
     });
 
     yield* Console.log("");

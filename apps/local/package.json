@@ -10,6 +10,7 @@
   "dependencies": {
     "@effect-forge/actions": "workspace:*",
     "@effect-forge/core": "workspace:*",
+    "@effect-forge/factory-api": "workspace:*",
     "@effect-forge/federation": "workspace:*",
     "@effect-forge/git": "workspace:*",
     "@effect-forge/http": "workspace:*",

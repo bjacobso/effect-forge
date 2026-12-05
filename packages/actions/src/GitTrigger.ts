@@ -13,8 +13,8 @@ import { matchesWorkflowTrigger, parseWorkflowYaml } from "./Parser.js";
 export const formatActionStatusContext = (
   workflowName: string,
   jobName: string,
-  event: string,
-): string => `${workflowName} / ${jobName} (${event})`;
+  _event?: string,
+): string => `${workflowName}/${jobName}`;
 
 const setWorkflowCommitStatuses = (
   forge: ForgeServiceShape,

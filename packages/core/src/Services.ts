@@ -5,6 +5,7 @@ import type {
   ForgeStorageError,
   ForgeUnauthorizedError,
 } from "./Errors.js";
+import type { Actor } from "./FactoryDomain.js";
 import type {
   AccessTokenRecord,
   AuditActorType,
@@ -119,7 +120,7 @@ export interface MetadataStoreShape {
   ) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
   readonly getUserById: (id: string) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
   readonly listUsers: () => Effect.Effect<ReadonlyArray<User>, ForgeStorageError>;
-  readonly updateUser?: (
+  readonly updateUser: (
     username: string,
     patch: UpdateUserInput,
   ) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
@@ -134,7 +135,7 @@ export interface MetadataStoreShape {
   readonly listReposByOwner: (
     owner: string,
   ) => Effect.Effect<ReadonlyArray<Repository>, ForgeStorageError>;
-  readonly listAllRepos?: () => Effect.Effect<ReadonlyArray<Repository>, ForgeStorageError>;
+  readonly listAllRepos: () => Effect.Effect<ReadonlyArray<Repository>, ForgeStorageError>;
 
   readonly createIssue: (input: CreateIssueInput) => Effect.Effect<Issue, ForgeStorageError>;
   readonly listIssues: (
@@ -179,10 +180,10 @@ export interface MetadataStoreShape {
   readonly findAccessTokenByHash: (
     tokenHash: string,
   ) => Effect.Effect<AccessTokenRecord | undefined, ForgeStorageError>;
-  readonly listAccessTokens?: (
+  readonly listAccessTokens: (
     userId: string,
   ) => Effect.Effect<ReadonlyArray<AccessTokenRecord>, ForgeStorageError>;
-  readonly deleteAccessToken?: (
+  readonly deleteAccessToken: (
     userId: string,
     tokenId: string,
   ) => Effect.Effect<void, ForgeStorageError>;
@@ -196,8 +197,8 @@ export interface MetadataStoreShape {
     events: ReadonlyArray<string>,
     options?: CreateWebhookOptions,
   ) => Effect.Effect<Webhook, ForgeStorageError>;
-  readonly listSystemWebhooks?: () => Effect.Effect<ReadonlyArray<Webhook>, ForgeStorageError>;
-  readonly updateWebhook?: (
+  readonly listSystemWebhooks: () => Effect.Effect<ReadonlyArray<Webhook>, ForgeStorageError>;
+  readonly updateWebhook: (
     id: string,
     patch: UpdateWebhookInput,
   ) => Effect.Effect<Webhook, ForgeNotFoundError | ForgeStorageError>;
@@ -231,6 +232,15 @@ export interface AuthServiceShape {
     userId: string,
     name: string,
     scopes?: ReadonlyArray<string>,
+    options?: { readonly isService?: boolean | undefined },
+  ) => Effect.Effect<
+    { readonly token: string; readonly record: AccessTokenRecord },
+    ForgeStorageError
+  >;
+  readonly createServiceToken: (
+    userId: string,
+    name: string,
+    scopes?: ReadonlyArray<string>,
   ) => Effect.Effect<
     { readonly token: string; readonly record: AccessTokenRecord },
     ForgeStorageError
@@ -238,7 +248,10 @@ export interface AuthServiceShape {
   readonly authenticate: (
     authorizationHeader: string | undefined,
   ) => Effect.Effect<User, ForgeUnauthorizedError | ForgeNotFoundError | ForgeStorageError>;
-  readonly authenticateBasic?: (
+  readonly authenticateActor: (
+    authorizationHeader: string | undefined,
+  ) => Effect.Effect<Actor, ForgeUnauthorizedError | ForgeNotFoundError | ForgeStorageError>;
+  readonly authenticateBasic: (
     username: string,
     password: string,
   ) => Effect.Effect<User, ForgeUnauthorizedError | ForgeNotFoundError | ForgeStorageError>;
@@ -295,7 +308,7 @@ export interface CollaborationStoreShape {
     repoId: string,
     pullNumber: number,
   ) => Effect.Effect<ReadonlyArray<PullRequestReview>, ForgeStorageError>;
-  readonly dismissStaleReviews?: (
+  readonly dismissStaleReviews: (
     repoId: string,
     pullNumber: number,
   ) => Effect.Effect<void, ForgeStorageError>;

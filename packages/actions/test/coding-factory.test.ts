@@ -1,7 +1,9 @@
 import {
+  FactoryEventStore,
   ForgeService,
   ForgeServiceLive,
   GitEventDispatcher,
+  InMemoryFactoryEventStoreLive,
   InMemoryGitEventBusLive,
   InMemoryMetadataStoreLive,
   makeMutableGitEventDispatcher,
@@ -326,7 +328,7 @@ jobs:
     expect(typeof firstRun.durationNs).toBe("number");
     expect(firstRun.jobs[0]?.id).toBeTruthy();
     expect(result.statusesAfterProvision).toHaveLength(1);
-    expect(result.statusesAfterProvision[0]?.context).toBe("Validate JSON / validate (push)");
+    expect(result.statusesAfterProvision[0]?.context).toBe("Validate JSON/validate");
     expect(result.statusesAfterProvision[0]?.state).toBe("success");
     expect(result.statusesAfterProvision[0]?.targetUrl).toBe(
       `/acme/sf-config/actions/runs/${firstRun.id}`,
@@ -415,15 +417,30 @@ jobs:
       Layer.provide(Layer.merge(InMemoryGitObjectStoreLive, InMemoryGitRefStoreLive)),
     );
     const busLayer = InMemoryGitEventBusLive;
+    const eventStoreLayer = InMemoryFactoryEventStoreLive;
     const forgeLayer = ForgeServiceLive.pipe(
-      Layer.provide(Layer.mergeAll(InMemoryMetadataStoreLive, gitLayer, webhookLayer, busLayer)),
+      Layer.provide(
+        Layer.mergeAll(
+          InMemoryMetadataStoreLive,
+          gitLayer,
+          webhookLayer,
+          busLayer,
+          eventStoreLayer,
+        ),
+      ),
     );
     const actionsLayer = ActionsServiceLive.pipe(
       Layer.provide(
-        Layer.mergeAll(trackingRunner, webhookLayer, forgeLayer, makeActionsConcurrencyLayer(2)),
+        Layer.mergeAll(
+          trackingRunner,
+          webhookLayer,
+          forgeLayer,
+          eventStoreLayer,
+          makeActionsConcurrencyLayer(2),
+        ),
       ),
     );
-    const fullLayer = Layer.mergeAll(forgeLayer, actionsLayer, busLayer);
+    const fullLayer = Layer.mergeAll(forgeLayer, actionsLayer, busLayer, eventStoreLayer);
 
     const CI_PR_ONLY_YAML = `
 name: ci
@@ -483,8 +500,17 @@ jobs:
           const statusesForCommit2 = yield* forge.listCommitStatuses("acme", "acct", prCommit2);
           const jobId = runsForCommit2[0]?.jobs[0]?.id ?? "";
           const jobLogs = yield* actions.getJobLogs(jobId);
+          const eventStore = yield* FactoryEventStore;
+          const factoryEvents = yield* eventStore.listSince(0);
 
-          return { prCommit1, prCommit2, runsForCommit2, statusesForCommit2, jobLogs };
+          return {
+            prCommit1,
+            prCommit2,
+            runsForCommit2,
+            statusesForCommit2,
+            jobLogs,
+            factoryEvents,
+          };
         }),
       ).pipe(Effect.provide(fullLayer)),
     );
@@ -494,10 +520,19 @@ jobs:
     expect(run.workflowId).toBe("ci.yml");
     expect(run.event).toBe("pull_request");
     expect(typeof run.durationNs).toBe("number");
-    expect(result.statusesForCommit2[0]?.context).toBe("ci / validate (pull_request)");
+    expect(result.statusesForCommit2[0]?.context).toBe("ci/validate");
     expect(result.statusesForCommit2[0]?.state).toBe("success");
     expect(result.jobLogs.some((l) => l.message === "step:actions/checkout@v4")).toBe(true);
     expect(result.jobLogs.some((l) => l.message === "step:echo ok")).toBe(true);
+    expect(
+      result.factoryEvents.some(
+        (e) =>
+          e.event.type === "checks.updated" &&
+          e.event.repo === "acme/acct" &&
+          e.event.sha === result.prCommit2 &&
+          e.event.conclusion === "success",
+      ),
+    ).toBe(true);
 
     // Both steps in a job received the exact same workspaceId, and onJobComplete fired
     expect(seenWorkspaceIds.length).toBeGreaterThanOrEqual(4);

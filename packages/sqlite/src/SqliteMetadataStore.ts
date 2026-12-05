@@ -94,6 +94,7 @@ CREATE TABLE IF NOT EXISTS access_tokens (
   name TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
   scopes_json TEXT NOT NULL DEFAULT '[]',
+  is_service INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 
@@ -187,14 +188,18 @@ const mapComment = (row: Record<string, unknown>): Comment => ({
   createdAt: String(row.created_at),
 });
 
-const mapAccessToken = (row: Record<string, unknown>): AccessTokenRecord => ({
-  id: String(row.id),
-  userId: String(row.user_id),
-  name: String(row.name),
-  tokenHash: String(row.token_hash),
-  scopes: JSON.parse(String(row.scopes_json)) as ReadonlyArray<string>,
-  createdAt: String(row.created_at),
-});
+const mapAccessToken = (row: Record<string, unknown>): AccessTokenRecord => {
+  const isService = Number(row.is_service ?? 0) === 1;
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    name: String(row.name),
+    tokenHash: String(row.token_hash),
+    scopes: JSON.parse(String(row.scopes_json)) as ReadonlyArray<string>,
+    ...(isService ? { isService: true } : {}),
+    createdAt: String(row.created_at),
+  };
+};
 
 const mapWebhook = (row: Record<string, unknown>): Webhook => ({
   id: String(row.id),
@@ -216,6 +221,7 @@ export const migrateSqliteMetadataSchema = (
       await addColumnIfMissing(db, "users", "password_hash TEXT");
       await addColumnIfMissing(db, "users", "visibility TEXT NOT NULL DEFAULT 'public'");
       await addColumnIfMissing(db, "pull_requests", "merged_by TEXT");
+      await addColumnIfMissing(db, "access_tokens", "is_service INTEGER NOT NULL DEFAULT 0");
       await addColumnIfMissing(db, "webhooks", "secret TEXT");
       await addColumnIfMissing(db, "webhooks", "is_system INTEGER NOT NULL DEFAULT 0");
     },
@@ -705,7 +711,7 @@ export const makeSqliteMetadataStoreLayer = (db: SqlDatabaseLike): Layer.Layer<M
       query("saveAccessToken", async () => {
         await db
           .prepare(
-            "INSERT INTO access_tokens (id, user_id, name, token_hash, scopes_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO access_tokens (id, user_id, name, token_hash, scopes_json, is_service, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
           )
           .bind(
             record.id,
@@ -713,6 +719,7 @@ export const makeSqliteMetadataStoreLayer = (db: SqlDatabaseLike): Layer.Layer<M
             record.name,
             record.tokenHash,
             JSON.stringify(record.scopes),
+            record.isService ? 1 : 0,
             record.createdAt,
           )
           .run();

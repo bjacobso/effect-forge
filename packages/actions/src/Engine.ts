@@ -1,4 +1,5 @@
 import {
+  FactoryEventStore,
   ForgeService,
   nextId,
   nowIso,
@@ -541,6 +542,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
     const store = Option.isSome(maybeStore) ? maybeStore.value : makeInMemoryActionsStore();
     const maybeForge = yield* Effect.serviceOption(ForgeService);
     const maybeWebhookDispatcher = yield* Effect.serviceOption(WebhookDispatcher);
+    const maybeFactoryEventStore = yield* Effect.serviceOption(FactoryEventStore);
     const maybeConcurrency = yield* Effect.serviceOption(ActionsConcurrencyConfig);
     const maxConcurrency = Option.isSome(maybeConcurrency)
       ? Math.max(1, maybeConcurrency.value.maxConcurrency)
@@ -911,6 +913,16 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
         const finalSnapshot = snapshotRun(run);
         if (meta.onComplete) {
           yield* meta.onComplete(finalSnapshot).pipe(Effect.ignore);
+        }
+        if (Option.isSome(maybeFactoryEventStore) && finalSnapshot.sha !== undefined) {
+          yield* maybeFactoryEventStore.value
+            .append({
+              type: "checks.updated",
+              repo: `${finalSnapshot.owner}/${finalSnapshot.repo}`,
+              sha: finalSnapshot.sha,
+              conclusion: finalStatus,
+            })
+            .pipe(Effect.ignore);
         }
         yield* emitRunWebhook(finalSnapshot);
         return { runId: payload.runId, status: finalStatus };

@@ -1,6 +1,7 @@
 import { bytesToHex } from "@effect-forge/git";
 import { Effect, Layer, Ref } from "effect";
 import { ForgeConflictError, ForgeNotFoundError, ForgeUnauthorizedError } from "./Errors.js";
+import type { Actor } from "./FactoryDomain.js";
 import { nextId, nowIso } from "./Runtime.js";
 import type {
   AccessTokenRecord,
@@ -950,24 +951,87 @@ export const TokenAuthServiceLive: Layer.Layer<AuthService, never, MetadataStore
   Effect.gen(function* () {
     const metadata = yield* MetadataStore;
 
+    const createTokenInternal = (
+      userId: string,
+      name: string,
+      scopes: ReadonlyArray<string> = ["repo", "user"],
+      isService = false,
+    ) =>
+      Effect.gen(function* () {
+        const rawBytes = new Uint8Array(24);
+        globalThis.crypto.getRandomValues(rawBytes);
+        const token = `ef_${bytesToHex(rawBytes)}`;
+        const tokenHash = yield* sha256Hex(token);
+        const record: AccessTokenRecord = {
+          id: yield* nextId,
+          userId,
+          name,
+          tokenHash,
+          scopes: [...scopes],
+          isService,
+          createdAt: yield* nowIso,
+        };
+        yield* metadata.saveAccessToken(record);
+        return { token, record };
+      });
+
+    const authenticateWithRecord = (authorizationHeader: string | undefined) =>
+      Effect.gen(function* () {
+        if (!authorizationHeader) {
+          return yield* new ForgeUnauthorizedError({ message: "Missing Authorization header" });
+        }
+        if (authorizationHeader.startsWith("Basic ")) {
+          const decoded = atob(authorizationHeader.slice(6).trim());
+          const colon = decoded.indexOf(":");
+          const username = colon >= 0 ? decoded.slice(0, colon) : "";
+          const password = colon >= 0 ? decoded.slice(colon + 1) : decoded;
+          if (!password) {
+            return yield* new ForgeUnauthorizedError({ message: "Missing Basic credentials" });
+          }
+          if (username) {
+            const user = yield* Effect.catch(metadata.getUserByUsername(username), () =>
+              Effect.succeed(undefined),
+            );
+            if (user?.passwordHash) {
+              const ok = yield* verifyPassword(password, user.passwordHash);
+              if (ok) return { user, isService: false };
+            }
+          }
+          const hash = yield* sha256Hex(password);
+          const record = yield* metadata.findAccessTokenByHash(hash);
+          if (!record) {
+            return yield* new ForgeUnauthorizedError({ message: "Invalid credentials" });
+          }
+          const user = yield* metadata.getUserById(record.userId);
+          return { user, isService: record.isService === true };
+        }
+
+        let token: string | undefined;
+        if (authorizationHeader.startsWith("Bearer ")) {
+          token = authorizationHeader.slice(7).trim();
+        } else if (authorizationHeader.startsWith("token ")) {
+          token = authorizationHeader.slice(6).trim();
+        }
+        if (!token) {
+          return yield* new ForgeUnauthorizedError({
+            message: "Unsupported Authorization scheme",
+          });
+        }
+        const hash = yield* sha256Hex(token);
+        const record = yield* metadata.findAccessTokenByHash(hash);
+        if (!record) {
+          return yield* new ForgeUnauthorizedError({ message: "Invalid access token" });
+        }
+        const user = yield* metadata.getUserById(record.userId);
+        return { user, isService: record.isService === true };
+      });
+
     return {
-      createToken: (userId, name, scopes = ["repo", "user"]) =>
-        Effect.gen(function* () {
-          const rawBytes = new Uint8Array(24);
-          globalThis.crypto.getRandomValues(rawBytes);
-          const token = `ef_${bytesToHex(rawBytes)}`;
-          const tokenHash = yield* sha256Hex(token);
-          const record: AccessTokenRecord = {
-            id: yield* nextId,
-            userId,
-            name,
-            tokenHash,
-            scopes: [...scopes],
-            createdAt: yield* nowIso,
-          };
-          yield* metadata.saveAccessToken(record);
-          return { token, record };
-        }),
+      createToken: (userId, name, scopes = ["repo", "user"], options) =>
+        createTokenInternal(userId, name, scopes, options?.isService ?? false),
+
+      createServiceToken: (userId, name, scopes = ["all"]) =>
+        createTokenInternal(userId, name, scopes, true),
 
       authenticateBasic: (username, password) =>
         Effect.gen(function* () {
@@ -990,53 +1054,14 @@ export const TokenAuthServiceLive: Layer.Layer<AuthService, never, MetadataStore
         }),
 
       authenticate: (authorizationHeader) =>
-        Effect.gen(function* () {
-          if (!authorizationHeader) {
-            return yield* new ForgeUnauthorizedError({ message: "Missing Authorization header" });
-          }
-          if (authorizationHeader.startsWith("Basic ")) {
-            const decoded = atob(authorizationHeader.slice(6).trim());
-            const colon = decoded.indexOf(":");
-            const username = colon >= 0 ? decoded.slice(0, colon) : "";
-            const password = colon >= 0 ? decoded.slice(colon + 1) : decoded;
-            if (!password) {
-              return yield* new ForgeUnauthorizedError({ message: "Missing Basic credentials" });
-            }
-            if (username) {
-              const user = yield* Effect.catch(metadata.getUserByUsername(username), () =>
-                Effect.succeed(undefined),
-              );
-              if (user?.passwordHash) {
-                const ok = yield* verifyPassword(password, user.passwordHash);
-                if (ok) return user;
-              }
-            }
-            const hash = yield* sha256Hex(password);
-            const record = yield* metadata.findAccessTokenByHash(hash);
-            if (!record) {
-              return yield* new ForgeUnauthorizedError({ message: "Invalid credentials" });
-            }
-            return yield* metadata.getUserById(record.userId);
-          }
+        Effect.map(authenticateWithRecord(authorizationHeader), ({ user }) => user),
 
-          let token: string | undefined;
-          if (authorizationHeader.startsWith("Bearer ")) {
-            token = authorizationHeader.slice(7).trim();
-          } else if (authorizationHeader.startsWith("token ")) {
-            token = authorizationHeader.slice(6).trim();
-          }
-          if (!token) {
-            return yield* new ForgeUnauthorizedError({
-              message: "Unsupported Authorization scheme",
-            });
-          }
-          const hash = yield* sha256Hex(token);
-          const record = yield* metadata.findAccessTokenByHash(hash);
-          if (!record) {
-            return yield* new ForgeUnauthorizedError({ message: "Invalid access token" });
-          }
-          return yield* metadata.getUserById(record.userId);
-        }),
+      authenticateActor: (authorizationHeader) =>
+        Effect.map(authenticateWithRecord(authorizationHeader), ({ user, isService }): Actor => ({
+          login: user.username,
+          isAdmin: user.isAdmin,
+          isService,
+        })),
     };
   }),
 );

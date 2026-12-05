@@ -3,6 +3,9 @@ import {
   type AuthServiceShape,
   type ForgeError,
   ForgeForbiddenError,
+  ForgeService,
+  type ForgeServiceShape,
+  type PermissionLevel,
   type Repository,
   type User,
 } from "@effect-forge/core";
@@ -42,12 +45,14 @@ export const makeAuthPolicyLayer = (policy: Partial<AuthPolicyShape>): Layer.Lay
 export interface ResolvedAuthContext {
   readonly auth: Option.Option<AuthServiceShape>;
   readonly policy: AuthPolicyShape;
+  readonly forge?: Option.Option<ForgeServiceShape> | undefined;
 }
 
 export const resolveAuthContext: Effect.Effect<ResolvedAuthContext> = Effect.gen(function* () {
   const auth = yield* Effect.serviceOption(AuthService);
   const policy = Option.getOrElse(yield* Effect.serviceOption(AuthPolicy), () => defaultAuthPolicy);
-  return { auth, policy };
+  const forge = yield* Effect.serviceOption(ForgeService);
+  return { auth, policy, forge };
 });
 
 export const getAuthorizationHeader = (
@@ -94,14 +99,31 @@ export const enforceWriteAuth = (
     return yield* authenticateRequest(req, resolved.policy.requireAuthForWrites, resolved);
   });
 
-const ensureRepoAccess = (user: User, repo: Repository): Effect.Effect<void, ForgeForbiddenError> =>
-  user.isAdmin || user.username.toLowerCase() === repo.owner.toLowerCase()
-    ? Effect.void
-    : Effect.fail(
-        new ForgeForbiddenError({
-          message: `User "${user.username}" does not have access to private repository "${repo.owner}/${repo.name}"`,
-        }),
+const ensureRepoAccess = (
+  user: User,
+  repo: Repository,
+  required: PermissionLevel,
+  ctx: ResolvedAuthContext,
+): Effect.Effect<void, ForgeError> =>
+  Effect.gen(function* () {
+    if (user.isAdmin || user.username.toLowerCase() === repo.owner.toLowerCase()) {
+      return;
+    }
+    if (ctx.forge && Option.isSome(ctx.forge)) {
+      const allowed = yield* ctx.forge.value.checkRepoAccess(
+        repo.owner,
+        repo.name,
+        user.username,
+        required,
       );
+      if (allowed) {
+        return;
+      }
+    }
+    return yield* new ForgeForbiddenError({
+      message: `User "${user.username}" does not have ${required} access to private repository "${repo.owner}/${repo.name}"`,
+    });
+  });
 
 /**
  * Enforces read authentication on private repositories according to
@@ -117,7 +139,7 @@ export const enforceRepoReadAuth = (
     const mustAuth = repo.isPrivate && resolved.policy.requireAuthForPrivateRepos;
     const maybeUser = yield* authenticateRequest(req, mustAuth, resolved);
     if (mustAuth && Option.isSome(maybeUser)) {
-      yield* ensureRepoAccess(maybeUser.value, repo);
+      yield* ensureRepoAccess(maybeUser.value, repo, "read", resolved);
     }
     return maybeUser;
   });
@@ -138,7 +160,7 @@ export const enforceRepoWriteAuth = (
       (repo.isPrivate && resolved.policy.requireAuthForPrivateRepos);
     const maybeUser = yield* authenticateRequest(req, mustAuth, resolved);
     if (repo.isPrivate && resolved.policy.requireAuthForPrivateRepos && Option.isSome(maybeUser)) {
-      yield* ensureRepoAccess(maybeUser.value, repo);
+      yield* ensureRepoAccess(maybeUser.value, repo, "write", resolved);
     }
     return maybeUser;
   });

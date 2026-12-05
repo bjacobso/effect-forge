@@ -1,7 +1,5 @@
 import { execFile } from "node:child_process";
-import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
-import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
@@ -10,12 +8,12 @@ import {
   ForgeService,
   ForgeServiceLive,
   hashPassword,
-  HttpWebhookDispatcherLive,
   InMemoryGitEventBusLive,
+  NoopWebhookDispatcherLive,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
+import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { PureTsGitBackendLive } from "@effect-forge/git";
-import { makeForgePublicUrlLayer } from "@effect-forge/http";
 import {
   makeSqlGitRefStoreLayer,
   makeSqliteActionsStoreLayer,
@@ -23,6 +21,7 @@ import {
   makeSqliteCollaborationStoreLayer,
   makeSqliteCommitStatusStoreLayer,
   makeSqliteEnvironmentStoreLayer,
+  makeSqliteFactoryEventStoreLayer,
   makeSqliteMetadataStoreLayer,
   makeSqliteMultiTenantStoreLayer,
   makeSqliteSecretsStoreLayer,
@@ -36,6 +35,7 @@ import {
   makeNodeShellStepRunnerLayer,
   makeNodeSqliteD1,
   makeNodeSqliteSqlStorage,
+  type RunningForgeServer,
   startNodeForgeServer,
 } from "../src/index.js";
 
@@ -56,53 +56,31 @@ afterEach(async () => {
   }
 });
 
-interface RecordedWebhook {
-  readonly event: string;
-  readonly signature: string;
-  readonly rawBody: string;
-}
-
-const startLoopbackWebhookReceiver = async (): Promise<{
-  readonly url: string;
-  readonly deliveries: Array<RecordedWebhook>;
-  readonly close: () => Promise<void>;
-}> => {
-  const deliveries: Array<RecordedWebhook> = [];
-  const server = http.createServer(async (req, res) => {
-    const chunks: Array<Buffer> = [];
-    for await (const chunk of req) {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-    }
-    const rawBody = Buffer.concat(chunks).toString("utf8");
-    deliveries.push({
-      event: String(req.headers["x-forge-event"] ?? ""),
-      signature: String(req.headers["x-forge-signature"] ?? ""),
-      rawBody,
-    });
-    res.statusCode = 200;
-    res.end("ok");
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
-  });
-
-  const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-
-  return {
-    url: `http://127.0.0.1:${port}/hooks/forge`,
-    deliveries,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((err) => (err ? reject(err) : resolve()));
-      }),
-  };
-};
-
 const basicHeader = (user: string, pass: string) =>
   `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+
+const parseSseEvents = (
+  body: string,
+): ReadonlyArray<{ readonly id: number; readonly event: string; readonly data: unknown }> => {
+  const results: Array<{ readonly id: number; readonly event: string; readonly data: unknown }> =
+    [];
+  for (const block of body.split("\n\n")) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    let id = 0;
+    let event = "";
+    let data = "";
+    for (const line of trimmed.split("\n")) {
+      if (line.startsWith("id: ")) id = Number.parseInt(line.slice(4).trim(), 10);
+      else if (line.startsWith("event: ")) event = line.slice(7).trim();
+      else if (line.startsWith("data: ")) data = line.slice(6).trim();
+    }
+    if (id > 0 && data) {
+      results.push({ id, event, data: JSON.parse(data) });
+    }
+  }
+  return results;
+};
 
 const CI_WORKFLOW_YAML = `name: ci
 on: [pull_request]
@@ -121,221 +99,189 @@ jobs:
           grep -q "built-ok" .build-marker.txt
 `;
 
-describe("Account Factory full E2E conformance (Git Basic auth, branch protection, shared job CI, Sudo review, loopback webhooks)", () => {
-  it("runs complete PR lifecycle with real git, branch protection, actions/checkout@v4 shared job workspace, approval, merge keeping branch, and signed system webhooks", async () => {
-    const dataDir = await makeTempDir("ef-account-factory-");
-    const d1 = makeNodeSqliteD1(path.join(dataDir, "forge.db"));
-    const refs = makeNodeSqliteSqlStorage(path.join(dataDir, "refs.db"));
-    const webhookReceiver = await startLoopbackWebhookReceiver();
-    const webhookSecret = "loopback-hmac-secret-2026";
+interface FactoryServerBoot {
+  readonly server: RunningForgeServer;
+  readonly serviceToken: string;
+  readonly botToken: string;
+  readonly shutdown: () => Promise<void>;
+}
 
-    await Effect.runPromise(migrateAllSqliteSchemas(d1.db));
+const bootFactoryServer = async (
+  dataDir: string,
+  options?: { readonly bootstrapUsers?: boolean },
+): Promise<FactoryServerBoot> => {
+  const d1 = makeNodeSqliteD1(path.join(dataDir, "forge.db"));
+  const refs = makeNodeSqliteSqlStorage(path.join(dataDir, "refs.db"));
 
-    const metadataLayer = makeSqliteMetadataStoreLayer(d1.db);
-    const collabLayer = makeSqliteCollaborationStoreLayer(d1.db);
-    const multiTenantLayer = makeSqliteMultiTenantStoreLayer(d1.db);
-    const commitStatusLayer = makeSqliteCommitStatusStoreLayer(d1.db);
-    const actionsStoreLayer = makeSqliteActionsStoreLayer(d1.db);
-    const secretsStoreLayer = makeSqliteSecretsStoreLayer(d1.db);
-    const environmentStoreLayer = makeSqliteEnvironmentStoreLayer(d1.db);
-    const auditStoreLayer = makeSqliteAuditStoreLayer(d1.db);
-    const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
-    const gitBackendLayer = PureTsGitBackendLive.pipe(
-      Layer.provide(
-        Layer.merge(
-          makeNodeFsGitObjectStoreLayer(path.join(dataDir, "objects")),
-          makeSqlGitRefStoreLayer(refs.storage),
-        ),
+  await Effect.runPromise(migrateAllSqliteSchemas(d1.db));
+
+  const metadataLayer = makeSqliteMetadataStoreLayer(d1.db);
+  const collabLayer = makeSqliteCollaborationStoreLayer(d1.db);
+  const multiTenantLayer = makeSqliteMultiTenantStoreLayer(d1.db);
+  const commitStatusLayer = makeSqliteCommitStatusStoreLayer(d1.db);
+  const actionsStoreLayer = makeSqliteActionsStoreLayer(d1.db);
+  const secretsStoreLayer = makeSqliteSecretsStoreLayer(d1.db);
+  const environmentStoreLayer = makeSqliteEnvironmentStoreLayer(d1.db);
+  const auditStoreLayer = makeSqliteAuditStoreLayer(d1.db);
+  const factoryEventStoreLayer = makeSqliteFactoryEventStoreLayer(d1.db);
+  const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
+  const gitBackendLayer = PureTsGitBackendLive.pipe(
+    Layer.provide(
+      Layer.merge(
+        makeNodeFsGitObjectStoreLayer(path.join(dataDir, "objects")),
+        makeSqlGitRefStoreLayer(refs.storage),
       ),
-    );
-    const authLayer = TokenAuthServiceLive.pipe(Layer.provide(metadataLayer));
-    const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(metadataLayer));
-    const eventBusLayer = InMemoryGitEventBusLive;
-    const actionsLayer = ActionsServiceLive.pipe(
-      Layer.provide(
-        Layer.mergeAll(makeNodeShellStepRunnerLayer(), actionsStoreLayer, webhookLayer),
+    ),
+  );
+  const authLayer = TokenAuthServiceLive.pipe(Layer.provide(metadataLayer));
+  const eventBusLayer = InMemoryGitEventBusLive;
+  const actionsLayer = ActionsServiceLive.pipe(
+    Layer.provide(
+      Layer.mergeAll(makeNodeShellStepRunnerLayer(), actionsStoreLayer, factoryEventStoreLayer),
+    ),
+  );
+
+  const forgeLayer = ForgeServiceLive.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        metadataLayer,
+        collabLayer,
+        multiTenantLayer,
+        commitStatusLayer,
+        secretsStoreLayer,
+        environmentStoreLayer,
+        auditStoreLayer,
+        factoryEventStoreLayer,
+        eventBusLayer,
+        gitBackendLayer,
+        NoopWebhookDispatcherLive,
+        authLayer,
+        blobLayer,
       ),
-    );
+    ),
+  );
 
-    const forgeLayer = ForgeServiceLive.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          metadataLayer,
-          collabLayer,
-          multiTenantLayer,
-          commitStatusLayer,
-          secretsStoreLayer,
-          environmentStoreLayer,
-          auditStoreLayer,
-          eventBusLayer,
-          gitBackendLayer,
-          webhookLayer,
-          authLayer,
-          blobLayer,
-        ),
-      ),
-    );
+  let serviceToken = "";
+  let botToken = "";
 
-    const baseAppLayer = Layer.mergeAll(
-      forgeLayer,
-      actionsLayer,
-      eventBusLayer,
-      gitBackendLayer,
-      authLayer,
-      blobLayer,
-      multiTenantLayer,
-      makeForgePublicUrlLayer("https://forge.example.test"),
-    );
+  const baseAppLayer = Layer.mergeAll(
+    forgeLayer,
+    actionsLayer,
+    eventBusLayer,
+    gitBackendLayer,
+    authLayer,
+    blobLayer,
+    multiTenantLayer,
+    metadataLayer,
+  );
 
-    const appLayer = Layer.merge(
-      baseAppLayer,
-      ActionsGitEventBusSubscriptionLive.pipe(Layer.provide(baseAppLayer)),
-    ).pipe(
-      Layer.tap((ctx) =>
-        Effect.gen(function* () {
-          const forge = yield* ForgeService;
-          const adminHash = yield* hashPassword("admin-pass-123");
-          const botHash = yield* hashPassword("bot-pass-456");
-          const revHash = yield* hashPassword("rev-pass-789");
+  const appLayer = Layer.merge(
+    baseAppLayer,
+    ActionsGitEventBusSubscriptionLive.pipe(Layer.provide(baseAppLayer)),
+  ).pipe(
+    Layer.tap((ctx) =>
+      options?.bootstrapUsers
+        ? Effect.gen(function* () {
+            const forge = yield* ForgeService;
+            const botHash = yield* hashPassword("bot-pass-456");
 
-          yield* forge.createUser({
-            username: "admin",
-            email: "admin@example.test",
-            displayName: "Admin",
-            isAdmin: true,
-            passwordHash: adminHash,
-          });
-          yield* forge.createUser({
-            username: "bot",
-            email: "bot@example.test",
-            displayName: "Agent Bot",
-            isAdmin: false,
-            passwordHash: botHash,
-          });
-          yield* forge.createUser({
-            username: "reviewer",
-            email: "reviewer@example.test",
-            displayName: "Reviewer",
-            isAdmin: false,
-            passwordHash: revHash,
-          });
-        }).pipe(Effect.provide(ctx)),
-      ),
-    );
+            yield* forge.createUser({
+              username: "service",
+              email: "service@example.test",
+              displayName: "Factory Service",
+              isAdmin: true,
+            });
+            yield* forge.createUser({
+              username: "bot",
+              email: "bot@example.test",
+              displayName: "Agent Bot",
+              isAdmin: false,
+              passwordHash: botHash,
+            });
+            yield* forge.createUser({
+              username: "reviewer",
+              email: "reviewer@example.test",
+              displayName: "Reviewer",
+              isAdmin: false,
+            });
 
-    const server = await startNodeForgeServer(appLayer, { useFactoryApi: true });
+            const svcTok = yield* forge.createServiceToken("service", "factory-service", ["all"]);
+            const bTok = yield* forge.createAccessToken("bot", "bot-git", ["all"]);
+            serviceToken = svcTok.token;
+            botToken = bTok.token;
+          }).pipe(Effect.provide(ctx))
+        : Effect.void,
+    ),
+  );
+
+  const server = await startNodeForgeServer(appLayer, { extraRoutes: FactoryApiRoutesLive });
+
+  return {
+    server,
+    serviceToken,
+    botToken,
+    shutdown: async () => {
+      await server.close();
+      d1.close();
+      refs.close();
+    },
+  };
+};
+
+describe("Account Factory /api/factory/v1 E2E (atomic repo, git push, shared host runner, gate, SSE resume across restart)", () => {
+  it("runs complete lifecycle on /api/factory/v1 and resumes SSE events across SQLite restart", async () => {
+    const dataDir = await makeTempDir("ef-factory-v1-e2e-");
+    let serviceToken = "";
+    let lastSeqBeforeRestart = 0;
+
+    // --- Boot #1 ---
+    const boot1 = await bootFactoryServer(dataDir, { bootstrapUsers: true });
+    serviceToken = boot1.serviceToken;
 
     try {
-      const baseUrl = server.url;
-
-      // 1. Mint admin token via Basic auth
-      const tokenRes = await fetch(`${baseUrl}/api/v1/users/admin/tokens`, {
-        method: "POST",
-        headers: {
-          authorization: basicHeader("admin", "admin-pass-123"),
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ name: "factory-admin", scopes: ["all"] }),
-      });
-      expect(tokenRes.status).toBe(201);
-      const { sha1: adminToken } = (await tokenRes.json()) as { sha1: string };
-      expect(adminToken.length).toBeGreaterThan(10);
-
-      const adminHeaders = {
-        authorization: `token ${adminToken}`,
+      const baseUrl = boot1.server.url;
+      const serviceHeaders = {
+        authorization: `Bearer ${serviceToken}`,
         "content-type": "application/json",
       };
 
-      // 2. Register loopback system webhook
-      const hookRes = await fetch(`${baseUrl}/api/v1/admin/hooks`, {
+      // 1. Atomic repo create with initialCommit, roles, and MergePolicy
+      const createRes = await fetch(`${baseUrl}/api/factory/v1/repos`, {
         method: "POST",
-        headers: adminHeaders,
+        headers: serviceHeaders,
         body: JSON.stringify({
-          type: "forge",
-          active: true,
-          events: [
-            "push",
-            "pull_request",
-            "pull_request_review_approved",
-            "action_run_success",
-            "action_run_failure",
-          ],
-          config: {
-            url: webhookReceiver.url,
-            content_type: "json",
-            secret: webhookSecret,
-            is_system_webhook: "true",
-          },
-        }),
-      });
-      expect(hookRes.status).toBe(201);
-
-      // 3. Create private repo and add bot + reviewer collaborators
-      const repoRes = await fetch(`${baseUrl}/api/v1/user/repos`, {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({
+          owner: "service",
           name: "acme-account",
           description: "Account config repository",
-          auto_init: true,
-          default_branch: "main",
           private: true,
-        }),
-      });
-      expect(repoRes.status).toBe(201);
-
-      for (const login of ["bot", "reviewer"]) {
-        const collabRes = await fetch(
-          `${baseUrl}/api/v1/repos/admin/acme-account/collaborators/${login}`,
-          {
-            method: "PUT",
-            headers: adminHeaders,
-            body: JSON.stringify({ permission: "write" }),
-          },
-        );
-        expect(collabRes.status).toBe(204);
-      }
-
-      // 4. Commit CI workflow to unprotected main before enabling branch protection
-      const commitCiRes = await fetch(`${baseUrl}/api/v1/repos/admin/acme-account/contents`, {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({
-          branch: "main",
-          message: "Add CI workflow",
-          files: [
-            {
-              operation: "create",
-              path: ".forge/workflows/ci.yml",
-              content: Buffer.from(CI_WORKFLOW_YAML, "utf8").toString("base64"),
+          initialCommit: {
+            message: "Initial repo setup with CI workflow",
+            files: {
+              ".forge/workflows/ci.yml": CI_WORKFLOW_YAML,
+              "README.md": "# acme-account\n",
             },
-          ],
+          },
+          roles: {
+            bot: "writer",
+            reviewer: "writer",
+          },
+          policy: {
+            branch: "main",
+            directPush: "nobody",
+            requiredChecks: ["ci/*"],
+            requiredApprovals: 1,
+            changesRequestedBlocks: true,
+            approvalsResetOnPush: true,
+            mergers: ["reviewer"],
+          },
         }),
       });
-      expect(commitCiRes.status).toBe(201);
+      expect(createRes.status).toBe(201);
 
-      // 5. Enable strict branch protection on `main`
-      const protRes = await fetch(`${baseUrl}/api/v1/repos/admin/acme-account/branch_protections`, {
-        method: "POST",
-        headers: adminHeaders,
-        body: JSON.stringify({
-          rule_name: "main",
-          enable_push: false,
-          enable_status_check: true,
-          status_check_contexts: ["ci / *"],
-          required_approvals: 1,
-          block_on_rejected_reviews: true,
-          dismiss_stale_approvals: true,
-          enable_merge_whitelist: true,
-          merge_whitelist_usernames: ["reviewer"],
-        }),
-      });
-      expect(protRes.status).toBe(201);
-
-      // 6. Real `git clone` with Basic auth header against `.git` URL
-      const workDir = await makeTempDir("ef-af-clone-");
-      const botAuthExtra = `Authorization: ${basicHeader("bot", "bot-pass-456")}`;
-      const remoteUrl = `${baseUrl}/admin/acme-account.git`;
+      // 2. Real `git clone` with Basic auth using bot token against `.git` URL
+      const workDir = await makeTempDir("ef-fv1-clone-");
+      const botAuthExtra = `Authorization: ${basicHeader("bot", boot1.botToken)}`;
+      const remoteUrl = `${baseUrl}/service/acme-account.git`;
 
       await execFileAsync("git", [
         "-c",
@@ -347,7 +293,7 @@ describe("Account Factory full E2E conformance (Git Basic auth, branch protectio
       await execFileAsync("git", ["config", "user.name", "Agent Bot"], { cwd: workDir });
       await execFileAsync("git", ["config", "user.email", "bot@example.test"], { cwd: workDir });
 
-      // 7. Direct push to protected `main` must be rejected
+      // 3. Direct push to protected `main` must be rejected
       await fs.writeFile(
         path.join(workDir, "account.json"),
         JSON.stringify({ account: "acme", tier: "enterprise" }, null, 2),
@@ -371,7 +317,7 @@ describe("Account Factory full E2E conformance (Git Basic auth, branch protectio
       }
       expect(directPushFailed).toBe(true);
 
-      // 8. Push to feature branch succeeds
+      // 4. Push to feature branch succeeds
       await execFileAsync("git", ["checkout", "-b", "feat/account-update"], { cwd: workDir });
       await execFileAsync(
         "git",
@@ -379,93 +325,134 @@ describe("Account Factory full E2E conformance (Git Basic auth, branch protectio
         { cwd: workDir },
       );
 
-      // 9. Open PR as `bot` (via Sudo) -> triggers `.forge/workflows/ci.yml` with actions/checkout@v4 + shared job workspace
-      const prRes = await fetch(`${baseUrl}/api/v1/repos/admin/acme-account/pulls`, {
-        method: "POST",
-        headers: { ...adminHeaders, sudo: "bot" },
-        body: JSON.stringify({
-          head: "feat/account-update",
-          base: "main",
-          title: "Configure acme account",
-          body: "Adds account.json",
-        }),
-      });
-      expect(prRes.status).toBe(201);
-      const pr = (await prRes.json()) as { number: number; head: { ref: string; sha: string } };
-      expect(pr.head.ref).toBe("feat/account-update");
-      expect(pr.head.sha).toBe(featureSha);
-
-      // 10. Combined commit status should be `success` with context `ci / validate (pull_request)`
-      const statusRes = await fetch(
-        `${baseUrl}/api/v1/repos/admin/acme-account/commits/${featureSha}/status`,
-        { headers: adminHeaders },
-      );
-      expect(statusRes.status).toBe(200);
-      const combined = (await statusRes.json()) as {
-        state: string;
-        statuses: ReadonlyArray<{ context?: string; status: string; target_url: string }>;
-      };
-      expect(combined.state).toBe("success");
-      expect(combined.statuses.some((s) => s.status === "success")).toBe(true);
-
-      // Verify actions runs & per-job logs
-      const runsRes = await fetch(
-        `${baseUrl}/api/v1/repos/admin/acme-account/actions/runs?head_sha=${featureSha}`,
-        { headers: adminHeaders },
-      );
-      expect(runsRes.status).toBe(200);
-      const { workflow_runs: runs } = (await runsRes.json()) as {
-        workflow_runs: ReadonlyArray<{ id: string; workflow_id: string }>;
-      };
-      expect(runs.length).toBeGreaterThanOrEqual(1);
-      expect(runs[0]?.workflow_id).toBe("ci.yml");
-
-      // 11. Approve PR as `reviewer` via Sudo and merge keeping head branch
-      const reviewRes = await fetch(
-        `${baseUrl}/api/v1/repos/admin/acme-account/pulls/${pr.number}/reviews`,
+      // 5. Open change via POST /api/factory/v1/repos/service/acme-account/changes (delegated as bot)
+      const changeRes = await fetch(
+        `${baseUrl}/api/factory/v1/repos/service/acme-account/changes`,
         {
           method: "POST",
-          headers: { ...adminHeaders, sudo: "reviewer" },
-          body: JSON.stringify({ event: "APPROVED", body: "Verified account config" }),
+          headers: { ...serviceHeaders, "x-forge-on-behalf-of": "bot" },
+          body: JSON.stringify({
+            head: "feat/account-update",
+            base: "main",
+            title: "Configure acme account",
+            body: "Adds account.json",
+          }),
+        },
+      );
+      expect(changeRes.status).toBe(201);
+      const opened = (await changeRes.json()) as {
+        number: number;
+        head: { branch: string; sha: string };
+      };
+      expect(opened.number).toBe(1);
+      expect(opened.head.branch).toContain("feat/account-update");
+      expect(opened.head.sha).toBe(featureSha);
+
+      // 6. Single-call GET /changes/1 returns commits, checks (ci/validate), reviews, and gate
+      const detailRes = await fetch(
+        `${baseUrl}/api/factory/v1/repos/service/acme-account/changes/1`,
+        {
+          headers: { ...serviceHeaders, "x-forge-on-behalf-of": "reviewer" },
+        },
+      );
+      expect(detailRes.status).toBe(200);
+      const detail = (await detailRes.json()) as {
+        commits: ReadonlyArray<{ oid: string }>;
+        checks: ReadonlyArray<{ name: string; conclusion: string | null }>;
+        reviews: ReadonlyArray<unknown>;
+        gate: {
+          canMerge: boolean;
+          canReview: boolean;
+          blockers: ReadonlyArray<{ _tag: string }>;
+        };
+      };
+      expect(detail.commits.some((c) => c.oid === featureSha)).toBe(true);
+      expect(
+        detail.checks.some((c) => c.name === "ci/validate" && c.conclusion === "success"),
+      ).toBe(true);
+      expect(detail.gate.canMerge).toBe(false);
+      expect(detail.gate.canReview).toBe(true);
+      expect(detail.gate.blockers.some((b) => b._tag === "NeedsApproval")).toBe(true);
+
+      // 7. Approve change as `reviewer` via X-Forge-On-Behalf-Of
+      const reviewRes = await fetch(
+        `${baseUrl}/api/factory/v1/repos/service/acme-account/changes/1/reviews`,
+        {
+          method: "POST",
+          headers: { ...serviceHeaders, "x-forge-on-behalf-of": "reviewer" },
+          body: JSON.stringify({ verdict: "approve", body: "Verified account config" }),
         },
       );
       expect(reviewRes.status).toBe(201);
 
+      // 8. Merge change as `reviewer` -> succeeds and keeps head branch intact
       const mergeRes = await fetch(
-        `${baseUrl}/api/v1/repos/admin/acme-account/pulls/${pr.number}/merge`,
+        `${baseUrl}/api/factory/v1/repos/service/acme-account/changes/1/merge`,
         {
           method: "POST",
-          headers: { ...adminHeaders, sudo: "reviewer" },
-          body: JSON.stringify({ Do: "merge" }),
+          headers: { ...serviceHeaders, "x-forge-on-behalf-of": "reviewer" },
+          body: JSON.stringify({}),
         },
       );
       expect(mergeRes.status).toBe(200);
 
-      // Verify head branch is kept intact after merge
-      const headRefRes = await fetch(
-        `${baseUrl}/api/v1/repos/admin/acme-account/git/commits/feat/account-update`,
-        { headers: adminHeaders },
+      const branchRes = await fetch(
+        `${baseUrl}/api/factory/v1/repos/service/acme-account/branches/${encodeURIComponent("feat/account-update")}`,
+        { headers: serviceHeaders },
       );
-      expect(headRefRes.status).toBe(200);
-      const headRefJson = (await headRefRes.json()) as { sha: string };
-      expect(headRefJson.sha).toBe(featureSha);
+      expect(branchRes.status).toBe(200);
+      const branchJson = (await branchRes.json()) as { sha: string };
+      expect(branchJson.sha).toBe(featureSha);
 
-      // 12. Verify loopback system webhook deliveries with valid HMAC-SHA256 signature
-      expect(webhookReceiver.deliveries.length).toBeGreaterThan(0);
-      for (const delivery of webhookReceiver.deliveries) {
-        expect(delivery.event.length).toBeGreaterThan(0);
-        const expectedSig = crypto
-          .createHmac("sha256", webhookSecret)
-          .update(delivery.rawBody)
-          .digest("hex");
-        expect(delivery.signature).toBe(expectedSig);
-      }
-      expect(webhookReceiver.deliveries.some((d) => d.event === "action_run_success")).toBe(true);
+      // 9. Read SSE events before restart and capture last sequence ID
+      const eventsRes1 = await fetch(`${baseUrl}/api/factory/v1/events`, {
+        headers: serviceHeaders,
+      });
+      expect(eventsRes1.status).toBe(200);
+      const sse1 = parseSseEvents(await eventsRes1.text());
+      expect(sse1.length).toBeGreaterThanOrEqual(4);
+      expect(sse1.some((e) => e.event === "repo.created")).toBe(true);
+      expect(sse1.some((e) => e.event === "checks.updated")).toBe(true);
+      expect(sse1.some((e) => e.event === "change.updated")).toBe(true);
+      lastSeqBeforeRestart = sse1[sse1.length - 1]!.id;
     } finally {
-      await server.close();
-      await webhookReceiver.close();
-      d1.close();
-      refs.close();
+      await boot1.shutdown();
+    }
+
+    // --- Boot #2 on the exact same SQLite dir -> verify Last-Event-ID SSE resume across restart ---
+    const boot2 = await bootFactoryServer(dataDir, { bootstrapUsers: false });
+    try {
+      const baseUrl = boot2.server.url;
+      const serviceHeaders = {
+        authorization: `Bearer ${serviceToken}`,
+        "content-type": "application/json",
+      };
+
+      // Emit a post-restart event (comment on change #1)
+      const commentRes = await fetch(
+        `${baseUrl}/api/factory/v1/repos/service/acme-account/changes/1/comments`,
+        {
+          method: "POST",
+          headers: { ...serviceHeaders, "x-forge-on-behalf-of": "reviewer" },
+          body: JSON.stringify({ body: "Post-restart verification comment" }),
+        },
+      );
+      expect(commentRes.status).toBe(201);
+
+      // Resume SSE stream with Last-Event-ID from before restart
+      const eventsRes2 = await fetch(`${baseUrl}/api/factory/v1/events`, {
+        headers: {
+          ...serviceHeaders,
+          "last-event-id": String(lastSeqBeforeRestart),
+        },
+      });
+      expect(eventsRes2.status).toBe(200);
+      const sse2 = parseSseEvents(await eventsRes2.text());
+      expect(sse2).toHaveLength(1);
+      expect(sse2[0]!.id).toBeGreaterThan(lastSeqBeforeRestart);
+      expect(sse2[0]!.event).toBe("change.updated");
+    } finally {
+      await boot2.shutdown();
     }
   });
 });

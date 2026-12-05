@@ -1,5 +1,6 @@
 export * from "./Archive.js";
 export * from "./Errors.js";
+export * from "./FactoryDomain.js";
 export * from "./ForgeService.js";
 export * from "./InMemory.js";
 export * from "./Lfs.js";

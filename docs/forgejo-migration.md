@@ -1,202 +1,158 @@
-# Replacing Forgejo in Account Factory with effect-forge
+# Account Factory on effect-forge
 
-Status: plan, not started. Written 2026-12-04 against account-factory `main` @ `e0a02cc` and effect-forge `main` @ `698f563` (+ responsive PR #3).
+Status: plan. Rewritten 2026-12-04. Replaces an earlier version of this doc that proposed copying the subset of Forgejo's REST API that Account Factory calls. Don't do that.
 
-## Goal
+## Principle
 
-Account Factory (`../onboarded/account-factory`) runs Forgejo as its repository server: accounts are repos, agent changes are pull requests, CI gates merges. The goal is to run effect-forge in Forgejo's place without losing any behavior the dashboard relies on.
+Support Account Factory's use cases from first principles. Don't copy Forgejo.
 
-> Decision needed first: account-factory's README principle 4 says "Use a real forge, don't rebuild one." Replacing Forgejo reverses it. Agree that with whoever owns the product before starting.
+Account Factory talks to Forgejo through one file (`apps/forge/src/forgejo.ts` in `../onboarded/account-factory`). It makes about 30 Forgejo calls and then rebuilds domain answers from them, such as "can this person merge?" or "what does this change look like?". It re-implements Forgejo's merge rules client-side (`gateFor`) just to tell people what is missing. That indirection is the cost of building on a general-purpose forge. effect-forge can answer those questions directly.
 
-## Approach
+So:
 
-**Phase 1: a Forgejo-compatible API in effect-forge.** Implement exactly the subset of Forgejo's REST API that account-factory calls, with Forgejo's paths, field names and status codes, then point `FORGEJO_INTERNAL_URL` at effect-forge. Account Factory needs no code changes, both servers can run side by side, and `apps/forge/src/forgejo.ts` decodes every response with Schema, so it doubles as a conformance test: a wrong shape fails with the path that broke.
+- Model the domain Account Factory needs: accounts, changes, checks, a merge policy, a gate, events. Use effect-forge's own names. No `Sudo`, `merge_whitelist`, `enable_push`, `official`, `/admin/hooks` or nanosecond durations.
+- Expose it as a small typed API: an Effect `HttpApi` with Schemas in a package Account Factory imports. Account Factory already does this for its own dashboard (`@onboarded/forge-api`).
+- Change Account Factory's `forgejo.ts` into a thin client of that API. Most of it gets deleted.
+- Git over HTTP stays standard. That is the one protocol worth being compatible with, since agents and CI use plain `git`.
 
-**Phase 2 (optional): native client.** Once Phase 1 works, replace `forgejo.ts` with a client for effect-forge's own API, or call `ForgeService` in-process (both are Effect v4), and drop the compatibility layer.
+## Use cases
 
-Put the compatibility routes in their own module (e.g. `packages/http/src/ForgejoCompat.ts`) that maps Forgejo shapes onto `ForgeService`, rather than reshaping the native `/api/v1` routes. Where paths collide with existing native routes, the compat versions win or the native ones move.
+What Account Factory does, stated without Forgejo:
 
-## Where account-factory touches Forgejo
+1. **Create an account.** A private repo named for the account ID, created by a person. Its first commit holds `account.json`, the CI workflow and the DSL template, authored as that person. People get roles on it, and `main` gets the merge policy.
+2. **Agents work on branches.** The agent clones, commits as the bot with a `Requested-by:` trailer, and pushes to `agent/<id>-<task>`.
+3. **Propose a change.** Open a change from the agent's branch into `main`, attributed to the person who asked, so they can't approve it themselves. Later turns push more commits, and the forge comments on the change.
+4. **Check it.** CI runs the repo's workflow on each new head commit and reports pass or fail per check, with logs.
+5. **Decide.** People approve or request changes. An approval counts for the commit it was given on.
+6. **Gate and merge.** The forge evaluates the merge policy for a given viewer and says whether they can merge and, if not, why. Merging keeps the branch, because the agent's next turn reuses it.
+7. **Read.** Main (profile, files, recent commits). A change (commits, checks, reviews, gate, stats, diff). Files under a path at a commit (the compiled package in `snapshots/`). A job's log.
+8. **React.** The dashboard learns when a change, its checks, `main` or the account list changes.
+9. **Act as people.** The Account Factory server is trusted to act on behalf of a signed-in person, and the forge records that person as the actor.
 
-| File | What it does |
-| --- | --- |
-| `apps/forge/src/forgejo.ts` | Every REST call (the contract to match) |
-| `apps/forge/src/git.ts` | `git clone`/`push` with `-c http.extraHeader=Authorization: Basic <bot>` |
-| `apps/forge/src/live.ts` | Registers a system webhook, verifies and handles deliveries at `POST /hooks/forgejo` |
-| `apps/forge/src/users.ts` | Creates people's accounts, grants roles, protects `main` on every start |
-| `apps/forge/src/config.ts` | `FORGEJO_INTERNAL_URL`, `FORGEJO_PUBLIC_URL`, `FORGEJO_ADMIN_USER/PASSWORD`, `FORGEJO_BOT_USER/PASSWORD`, `FORGEJO_WEBHOOK_SECRET` |
-| `services/forgejo/start.sh`, `start-runner.sh` | Run Forgejo and a host-mode Actions runner |
-| `.github/workflows/ci.yml` | Deploys `main` to the AWS box (`/forgejo/instance-id`, SSM document `forgejo-account-factory-deploy`) |
+## Domain model
 
-## The API contract
+All of this lives in `@effect-forge/core`.
 
-Everything below is under `/api/v1`. "Who" is how `forgejo.ts` authenticates: `admin` or `bot` token, or admin token plus `Sudo: <login>` to act as a person.
+**Actor and delegation.** Each request has an actor. A trusted service credential, such as the Account Factory server's, can name the person it acts for (`onBehalfOf: login`). The forge checks the person's role and records the person, plus the service that acted for them. This replaces Forgejo's `Sudo`.
 
-### Auth
+**Roles.** `admin | writer | reader` per repo. Org or team defaults can come later.
 
-| Method & path | Who | Notes |
-| --- | --- | --- |
-| `GET /users/{user}/tokens` | Basic (user's password) | `[{ id, name }]` |
-| `DELETE /users/{user}/tokens/{id}` | Basic | |
-| `POST /users/{user}/tokens` | Basic | body `{ name, scopes: ["all"] }` → `{ sha1 }` (the token) |
+**Merge policy, per protected branch.** One record, named for what it means:
 
-- Requests authenticate with `Authorization: token <sha1>` (also accept Basic).
-- `Sudo: <login>` on an admin token makes the request act as that user: permission checks and recorded actor are that user's. Non-admin tokens with `Sudo` must be refused.
-- On 401 the client re-mints the token once, so expired/unknown tokens must answer 401.
-- Error bodies must be JSON with a `message` field; the dashboard shows it to people (e.g. protection refusals).
-
-### Users and access
-
-| Method & path | Who | Notes |
-| --- | --- | --- |
-| `GET /users/{login}` | admin | 404 when missing, else `{ login }` |
-| `POST /admin/users` | admin | `{ username, full_name, email, password, must_change_password, visibility }` |
-| `PATCH /admin/users/{login}` | admin | `{ login_name, source_id, full_name, email }` |
-| `PUT /repos/{owner}/{repo}/collaborators/{login}` | admin | `{ permission: "read" \| "write" \| "admin" }` |
-| `GET /repos/{owner}/{repo}/collaborators/{login}/permission` | admin | `{ permission }`: `owner`/`admin`/`write`/`read`/`none` |
-
-### Repositories and content
-
-| Method & path | Who | Notes |
-| --- | --- | --- |
-| `GET /user/repos?limit=50` | admin or Sudo | Repos the user owns **or collaborates on**. Shape is account-factory's `Repo` schema in `packages/forge-api/src/index.ts`; `html_url` uses the public URL |
-| `POST /user/repos` | admin | `{ name, description, auto_init: true, default_branch: "main", readme: "Default", private: true }` → `Repo` |
-| `POST /repos/{owner}/{repo}/contents` | admin or Sudo | Multi-file commit: `{ branch, message, files: [{ operation: "create", path, content: <base64> }] }`. Author is the acting user. Must obey branch protection, except account-factory relies on the admin committing to unprotected `main` before protection exists |
-| `GET /repos/{owner}/{repo}/raw/{path}?ref=` | admin | Raw bytes; 404 when missing (used to probe for files) |
-| `GET /repos/{owner}/{repo}/git/trees/{ref}?recursive=true&per_page=1000` | admin | `{ tree: [{ path, type: "blob" \| "tree", size }] }` |
-| `GET /repos/{owner}/{repo}/commits?sha=main&limit=10&stat=false&files=false&verification=false` | admin | `[{ sha, html_url, commit: { message, author: { date } }, stats? }]` |
-| `GET /repos/{owner}/{repo}/git/commits/{ref}?stat=false&files=false&verification=false` | admin | Resolves a ref to `{ sha }` |
-
-### Pull requests and reviews
-
-| Method & path | Who | Notes |
-| --- | --- | --- |
-| `POST /repos/{o}/{r}/pulls` | Sudo (the requester) | `{ head, base: "main", title, body }` → `PullRequest` |
-| `GET /repos/{o}/{r}/pulls/{n}` | bot/admin | `PullRequestDetail` (below) |
-| `GET /repos/{o}/{r}/pulls/{n}/commits?limit=50` | admin | Same shape as commit list, with `stats` |
-| `GET /repos/{o}/{r}/pulls/{n}.diff` | admin | Unified diff text. Note the `.diff` suffix on the path |
-| `GET /repos/{o}/{r}/pulls/{n}/reviews` | admin | `[{ id, user: { login } \| null, state, body, submitted_at, html_url, official, stale, dismissed }]` |
-| `POST /repos/{o}/{r}/pulls/{n}/reviews` | Sudo | `{ event: "APPROVED" \| "REQUEST_CHANGES", body }`; body required for change requests; refuse the author approving their own PR |
-| `POST /repos/{o}/{r}/pulls/{n}/merge` | Sudo | `{ Do: "merge" }`; merge commit; **keep** the head branch (agents reuse it) |
-| `POST /repos/{o}/{r}/issues/{n}/comments` | bot or Sudo | `{ body }` on a PR |
-
-`PullRequest` = `{ number, html_url, state: "open" | "closed", merged: boolean, head: { ref, sha } }`.
-`PullRequestDetail` adds `{ title, mergeable, base: { ref }, merge_base, additions, deletions, changed_files, user: { login } | null, merged_by: { login } | null }`.
-
-effect-forge's `PullRequestSchema` (`packages/core/src/Schema.ts`) uses `state: "open" | "closed" | "merged"` and lacks most of these; map merged → `state: "closed", merged: true` and compute the rest (head sha from the ref, merge base and stats from the git engine, `mergeable` from a trial merge).
-
-Review semantics to implement:
-- `official`: the reviewer had write access when reviewing.
-- `stale`: a newer commit was pushed after the review.
-- `dismissed`: set when protection dismisses stale approvals on push.
-
-### Branch protection
-
-| Method & path | Who | Notes |
-| --- | --- | --- |
-| `GET /repos/{o}/{r}/branch_protections/{branch}` | admin | 404 when none; else `{ required_approvals, enable_status_check, enable_merge_whitelist, merge_whitelist_usernames, block_on_rejected_reviews }` |
-| `POST /repos/{o}/{r}/branch_protections` | admin | Body below |
-| `PATCH /repos/{o}/{r}/branch_protections/{branch}` | admin | Partial update, e.g. `{ enable_merge_whitelist, merge_whitelist_usernames }` |
-
-Create body: `{ rule_name: "main", enable_push: false, enable_status_check: true, status_check_contexts: ["ci / *"], required_approvals: 1, block_on_rejected_reviews: true, dismiss_stale_approvals: true, enable_merge_whitelist: true, merge_whitelist_usernames: [...] }`.
-
-Enforcement (applies to everyone, the admin included):
-- `enable_push: false`: reject pushes to the branch in `git-receive-pack` **and** commits via the contents API.
-- Required status checks: every check matching the glob contexts must be `success` on the head commit before merge.
-- `required_approvals`: count each reviewer's latest non-dismissed, official, non-stale approval.
-- `block_on_rejected_reviews`: any outstanding change request blocks merge.
-- `dismiss_stale_approvals`: a push to the head branch dismisses earlier approvals.
-- Merge whitelist: only listed users may merge.
-- Authors may not approve their own PR.
-
-effect-forge today stores only `requireApprovals` and `allowForcePush` (`UpsertBranchProtectionInput` in `packages/core/src/Services.ts`) and enforces approvals and change requests at merge (`enforceBranchProtection` in `packages/core/src/ForgeService.ts`).
-
-### Commit status and Actions
-
-| Method & path | Who | Notes |
-| --- | --- | --- |
-| `GET /repos/{o}/{r}/commits/{sha}/status` | bot/admin | Combined: `{ state, statuses: [{ status, target_url, description }] \| null }`. `state` ∈ `success`/`pending`/`failure`/`error`, or empty when nothing reported. `target_url` is a path; the client prefixes the public URL |
-| `GET /repos/{o}/{r}/actions/runs?head_sha=` | admin | `{ workflow_runs: [{ id, workflow_id: "ci.yml", event, duration /* nanoseconds */ }] }` |
-| `GET /repos/{o}/{r}/actions/runs/{id}/jobs` | admin | `[{ id, name, status, html_url }]` |
-| `GET /repos/{o}/{r}/actions/jobs/{id}/logs` | admin | Plain-text log (client keeps the last 1 MB) |
-
-Status contexts must look like Forgejo's (`<workflow name> / <job name> (<event>)`) so the protection pattern `ci / *` matches. effect-forge currently writes `actions/<name>` (`packages/actions/src/GitTrigger.ts`).
-
-### Webhooks
-
-| Method & path | Who | Notes |
-| --- | --- | --- |
-| `GET /admin/hooks?limit=50` | admin | `[{ id, config: { url } }]` |
-| `POST /admin/hooks` | admin | `{ type: "forgejo", active: true, events: [...], config: { url, content_type: "json", secret, is_system_webhook: "true" } }` |
-| `PATCH /admin/hooks/{id}` | admin | Same body |
-
-A system hook covers every repo, including ones created later. Deliveries:
-- Headers: `X-Forgejo-Event: <event>`, `X-Forgejo-Signature: <hex HMAC-SHA256 of the raw body>`.
-- Events used: `repository`, `push`, `create`, `pull_request`, `pull_request_sync`, `pull_request_comment`, `pull_request_review_approved`, `pull_request_review_rejected`, `pull_request_review_comment`, `issue_comment`, `action_run_success`, `action_run_failure`, `action_run_recover`.
-- Payload fields read: `repository.name`, `ref`, `pull_request.head.ref`, `run.repository.name`, `run.event_payload` (the triggering event as a JSON **string**).
-- Target is loopback (`http://127.0.0.1:<port>/hooks/forgejo`), so outbound delivery must allow it.
-
-effect-forge has `WebhookDispatcher`, `makeHttpWebhookDispatcherLive` and `signWebhookPayload` in `packages/core/src/Webhooks.ts`, and a per-repo `webhooks` table in D1, but no registration API, no system scope, and its own event names and headers.
-
-### Git over HTTP
-
-- `GET /{owner}/{repo}.git/info/refs`, `POST .../git-upload-pack`, `POST .../git-receive-pack`. Note the `.git` suffix in `gitUrl()`; effect-forge routes are `/:owner/:repo/...`, so accept both.
-- Basic auth with the bot's username and password (not a token).
-- Private repos: clone requires read access; push requires write and must pass branch protection.
-- Pushes must trigger Actions and webhooks (`push`, `pull_request_sync` when the branch has an open PR, plus dismissing stale approvals).
-
-## CI runner requirements
-
-The account workflow (`accountCi` in `forgejo.ts`, at `.forgejo/workflows/ci.yml`):
-
-```yaml
-name: ci
-on: [pull_request]
-jobs:
-  validate:
-    runs-on: host
-    steps:
-      - uses: actions/checkout@v4
-      - name: account.json, if present, is valid JSON
-        run: node -e "..."
-      - name: Onboarded package, if present, is built, valid and type-checks
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          node build.ts --check
-          npx onboarded package verify --dir snapshots
-          npx tsc
+```ts
+interface MergePolicy {
+  branch: string;                          // "main"
+  directPush: "nobody" | "writers";        // nobody = changes only
+  requiredChecks: ReadonlyArray<string>;   // check-name patterns, e.g. "ci/*"
+  requiredApprovals: number;               // from writers, never the author
+  changesRequestedBlocks: boolean;
+  approvalsResetOnPush: boolean;           // an approval binds to the head it was given on
+  mergers: "writers" | "admins" | ReadonlyArray<string>;
+}
 ```
 
-What effect-forge needs:
-- `runs-on: host` and `ubuntu-latest` both map to the host runner.
-- `on: pull_request` runs against the PR head on open and on every push to its branch.
-- `actions/checkout@v4` produces a real git checkout of the head commit (today `uses:` only logs, `packages/actions/src/Engine.ts`).
-- One working directory per **job**, shared by its steps (today `NodeShellStepRunner` materializes files into a new temp dir per step).
-- Network access (npm), Node ≥ 24.13 on PATH, git, python3.
-- Job timeout 30 min, runner capacity 2 concurrent jobs.
-- Jobs run as the deployment's Linux user (same trust level as today's Forgejo runner).
+**Gate.** A pure function `evaluateGate(policy, change, checks, reviews, viewer) => Gate`. It is the single source of truth, used both to refuse a merge and to explain it in the UI:
 
-## Implementation checklist
+```ts
+interface Gate {
+  canMerge: boolean;
+  canReview: boolean;                // false for the author or a reader, with reason
+  approvals: { have: number; need: number };
+  checks: { required: ReadonlyArray<string>; passing: boolean; pending: boolean };
+  blockers: ReadonlyArray<Blocker>;  // typed: NeedsApproval | ChecksFailing | ChecksPending | ChangesRequested | NotAMerger | Conflicts
+}
+```
 
-Rough order. Each item should land with tests in effect-forge.
+**Change.** A pull request with what its head is, in one shape: `{ number, title, author, state: "open" | "merged" | "closed", head: { branch, sha }, base, mergeBase, stats, mergedBy, mergeable }`.
 
-1. **Conformance harness.** A test (or script) in effect-forge that drives every call in the contract above, ideally by running account-factory's `Forgejo` service against a local effect-forge. Everything below is "make this pass".
-2. **Auth.** `token` scheme, token list/delete, `Sudo` for admins, admin user create/update, JSON `message` errors.
-3. **Repos & content.** `/user/repos` (owned + collaborator), create with `auto_init`, multi-file contents commit, raw, recursive tree, commit list, ref → commit, collaborator permission.
-4. **PR shape.** Map PR state, add head sha, `mergeable`, `merge_base`, stats, author, `merged_by`, `html_url`; PR commits; `.diff`; keep branch on merge.
-5. **Reviews.** `official`/`stale`/`dismissed`, `submitted_at`, self-approval refusal, required body on change requests.
-6. **Branch protection.** Extend the rule model and store (in-memory, node:sqlite, D1) with the fields above; enforce on push, contents commits and merge; per-branch GET/POST/PATCH.
-7. **Commit status & CI API.** Combined status endpoint, Forgejo-style contexts, runs by `head_sha`, jobs per run, per-job logs, duration in ns.
-8. **Runner.** Real checkout, per-job workspace, network, timeout, concurrency, `pull_request` semantics.
-9. **Webhooks.** System hook registration API, Forgejo event names, headers and payloads, delivery on the events listed, loopback allowed.
-10. **Git HTTP.** `.git` suffix, bot Basic auth, read/write checks, protection on receive-pack, push side effects.
-11. **Deploy.** A Node service for the AWS box built on `apps/local` (node:sqlite + filesystem) with env-driven admin and bot bootstrap (replacing `services/forgejo/start.sh`), plus the deploy hook in account-factory's CI.
-12. **Data migration.** Script that reads every repo from Forgejo and `git push --mirror`s it into effect-forge, recreates collaborators and protection (`Users.sync` already redoes both on start). Decide whether to carry over open PRs, reviews and comments or start fresh with open drafts recreated.
-13. **Cutover.** Run both, point a staging `agents` deployment at effect-forge, walk the full flow (create account → draft → CI → review → merge), then switch `FORGEJO_INTERNAL_URL`/`FORGEJO_PUBLIC_URL`. Keep Forgejo read-only for a while as a fallback.
+**Review.** `{ author, verdict: "approve" | "request_changes" | "comment", body, onCommit: sha, at }`. "Stale" is derived (`onCommit !== head.sha`) rather than stored. "Counts" is derived from the reviewer's role at evaluation time.
+
+**Check.** `{ name: "<workflow>/<job>", status, conclusion, startedAt, durationMs, runId, jobId }` per head commit. Commit statuses from outside CI use the same shape.
+
+**Event.** A typed union published on one stream:
+
+```ts
+type FactoryEvent =
+  | { type: "repo.created"; repo }
+  | { type: "branch.updated"; repo; branch; sha }       // includes main
+  | { type: "change.updated"; repo; number; reason }    // opened, pushed, reviewed, merged, commented
+  | { type: "checks.updated"; repo; sha; conclusion }
+```
+
+## API
+
+A small `HttpApi`, for example `@effect-forge/factory-api`, under `/api/factory/v1`:
+
+| Endpoint | Use case |
+| --- | --- |
+| `POST /repos` with `{ name, description, private, initialCommit: { message, files }, roles, policy }` | 1, in one call and atomic |
+| `PUT /repos/:repo/roles/:login`, `PUT /repos/:repo/policy/:branch` | 1, and keeping policy current on start |
+| `GET /repos` | Account list for the actor |
+| `GET /repos/:repo/branches/:branch` → `{ sha, files, commits, file(path)? }` | 7, Main |
+| `GET /repos/:repo/files?ref=&prefix=snapshots/` → `{ sha, files: { path: text } }` | 7, the package at a commit |
+| `POST /repos/:repo/changes`, `GET /repos/:repo/changes/:n` → `Change & { commits, checks, reviews, gate }` | 3 and 7: the whole change view in one call |
+| `GET /repos/:repo/changes/:n/diff` | 7 |
+| `POST /repos/:repo/changes/:n/reviews`, `/comments`, `/merge` | 3, 5, 6. Merge refuses with the gate's blockers |
+| `GET /repos/:repo/jobs/:id/log` (plus the existing SSE log stream) | 4 and 7 |
+| `GET /events` (SSE), or a signed webhook carrying the same `FactoryEvent` JSON | 8 |
+| Git Smart HTTP, standard | 2 |
+
+Auth: bearer tokens for services and people. `onBehalfOf` comes as a header or claim and is only honored for service credentials. Agents push with a bot token scoped to the repo.
+
+Events: Account Factory currently has a webhook handler plus its own SSE stream to the browser. With effect-forge it can either subscribe to `GET /events` server-to-server, or receive webhooks with the same payload. Prefer the SSE subscription: no inbound route, no signature, and resuming from a `Last-Event-ID` gives at-least-once delivery.
+
+## CI
+
+Requirements stay as they were, without Forgejo naming:
+
+- `runs-on: host` (and `ubuntu-latest`) run on the host runner.
+- `on: pull_request` runs on the change's head when it opens and on every push.
+- `actions/checkout` gives a real checkout of the head commit. Steps in a job share one workspace.
+- Network access, Node ≥ 24.13, git, python3. 30-minute job timeout, capacity 2.
+- Check names are `<workflow>/<job>`, and `requiredChecks` patterns match those.
+
+## Account Factory changes
+
+- Replace `apps/forge/src/forgejo.ts` with a client of the factory API. `gateFor`, token minting and Sudo handling, run → job fan-out and package-tree walking are all deleted. They become single calls.
+- `live.ts`: subscribe to forge events instead of registering a webhook.
+- `users.ts`: roles and policy through `PUT .../roles` and `PUT .../policy` on start.
+- `git.ts`: unchanged apart from the credential (bot token).
+- Workflow file: `.forge/workflows/ci.yml`. effect-forge also reads `.forgejo/workflows`, which helps with migrated repos.
+- Config: `FORGE_URL`, `FORGE_SERVICE_TOKEN` and `FORGE_BOT_TOKEN` replace the `FORGEJO_*` variables.
+
+## What to keep from the Phase 10 commit (`9c24357`)
+
+Phase 10 built the earlier version of this plan, a Forgejo-shaped API (`packages/http/src/FactoryApi.ts`). Much of it is worth keeping. The rest should be reshaped.
+
+Keep as is:
+
+- `@effect-forge/sqlite` extraction, Clock/IdGenerator, `GitEventBus`, Schema-decoded request bodies, HttpClient webhooks (Phase 9).
+- Runner: real `actions/checkout`, per-job shared workspace, concurrency limit, `pull_request` sync triggers.
+- Enforcement behavior: push protection, required checks where a pattern with no matching check blocks, approvals tied to the commit they were given on, self-approval refusal, password hashing.
+- Conformance-style tests, retargeted at the new API.
+
+Reshape:
+
+- Core schema fields named after Forgejo (`enablePush`, `enableStatusCheck`, `statusCheckContexts`, `enableMergeWhitelist`, `mergeWhitelistUsernames`, `official`, stored `dismissed`) become the `MergePolicy` and `Review` above.
+- Enforcement in `ForgeService` becomes the one `evaluateGate` function, used for both merge refusal and the API's `gate`.
+- `FactoryApi.ts` (Sudo, `/admin/hooks`, `branch_protections`, `/user/repos`, `Do: merge`, `.diff`, nanosecond durations) becomes the factory `HttpApi` above.
+- Check contexts formatted as `<workflow> / <job> (<event>)` revert to `<workflow>/<job>`.
+- Optional store methods (`updateUser?`, `listAllRepos?`, `dismissStaleReviews?`, `authenticateBasic?`, …) become required. Today a backend without one silently skips the behavior: `if (!collab.dismissStaleReviews) return;` means stale approvals are never dismissed there.
+
+## Steps
+
+1. Domain: `MergePolicy`, `Review.onCommit`, `Check`, `FactoryEvent`, `evaluateGate`, with unit tests on the gate.
+2. Delegation: service credentials with `onBehalfOf`.
+3. Factory `HttpApi` and server implementation. Replace `FactoryApi.ts`.
+4. Event stream with resume.
+5. Account Factory client (in that repo), behind a flag so Forgejo and effect-forge can run side by side.
+6. Deploy effect-forge on the AWS box (`apps/local`: node:sqlite + filesystem, env bootstrap for the service and bot tokens).
+7. Migrate repos with `git push --mirror`. Re-apply roles and policy, which `Users.sync` already does on start. Decide whether to carry open changes over or recreate drafts.
+8. Cut over a staging `agents` deployment, walk the full flow (create → draft → CI → review → merge), then production. Keep Forgejo read-only for a while.
 
 ## Open questions
 
-- Carry PR/review history across, or start fresh?
-- Phase 2: keep the compat layer long term, or move account-factory to a native client?
-- `FORGEJO_PUBLIC_URL` / the dashboard's **Debug → Repository server** link: point it at effect-forge's UI, which then needs sign-in that matches account-factory's users.
-- Identity: account-factory plans WorkOS sign-in; does effect-forge need it too, or does everything stay behind the forge's `Sudo`?
+- Does account-factory's README principle 4 ("Use a real forge, don't rebuild one") get rewritten? This plan replaces it with: a forge built for this domain.
+- Carry over PR and review history, or start fresh?
+- The dashboard's **Debug → Repository server** link: effect-forge's UI, with sign-in matching Account Factory's users.
+- Identity: when Account Factory moves to WorkOS, does effect-forge trust its tokens directly, or keep delegation through the service credential?

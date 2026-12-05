@@ -78,6 +78,7 @@ export const AccessTokenRecordSchema = Schema.Struct({
   name: Schema.String,
   tokenHash: Schema.String,
   scopes: Schema.Array(Schema.String),
+  isService: Schema.optionalKey(Schema.Boolean),
   createdAt: Schema.String,
 });
 export type AccessTokenRecord = typeof AccessTokenRecordSchema.Type;

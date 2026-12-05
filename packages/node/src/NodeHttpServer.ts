@@ -1,6 +1,6 @@
 import * as http from "node:http";
 import type { ForgeService } from "@effect-forge/core";
-import { makeFactoryWebHandler, makeForgeWebHandler } from "@effect-forge/http";
+import { makeForgeWebHandler } from "@effect-forge/http";
 import { Effect, type Layer, type Scope } from "effect";
 import type { HttpRouter } from "effect/http";
 
@@ -14,7 +14,6 @@ export interface NodeForgeServerOptions<E = never> {
   readonly port?: number | undefined;
   readonly host?: string | undefined;
   readonly extraRoutes?: Layer.Layer<never, E, HttpRouter.HttpRouter | ForgeService> | undefined;
-  readonly useFactoryApi?: boolean | undefined;
 }
 
 /**
@@ -27,9 +26,7 @@ export const startNodeForgeServer = async <E>(
 ): Promise<RunningForgeServer> => {
   const host = options?.host ?? "127.0.0.1";
   const port = options?.port ?? 0;
-  const web = options?.useFactoryApi
-    ? makeFactoryWebHandler(forgeLayer, options?.extraRoutes)
-    : makeForgeWebHandler(forgeLayer, options?.extraRoutes);
+  const web = makeForgeWebHandler(forgeLayer, options?.extraRoutes);
   await web.ready();
 
   const server = http.createServer(async (req, res) => {
