@@ -463,18 +463,21 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
   await expect(page.getByRole("button", { name: "Merge Pull Request" })).toBeVisible();
   await snap("08-pull-request.png");
 
-  // 09. Coding Agent Workspace (Agents list -> Split-Pane Agent Session)
+  // 09. Coding Agent Workspace (direct chat workspace entry + tabbed Code & Diff)
   await page.goto(`${harness.baseUrl}/acme/salesforce-config/agents`, {
     waitUntil: "networkidle",
   });
-  await expect(page.getByText("Add Opportunity stage config")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Add Opportunity stage config" })).toBeVisible();
   await page.goto(
     `${harness.baseUrl}/acme/salesforce-config/agents/${encodeURIComponent(harness.agentSessionId)}`,
     { waitUntil: "networkidle" },
   );
   await expect(page.locator("#agent-transcript")).toBeVisible();
-  await expect(page.locator('.rune-diff-view[data-diff-mode="split"]').first()).toBeVisible();
+  await expect(page.locator(".ef-chat-assistant").first()).toBeVisible();
   await snap("09-agent-workspace.png");
+  await page.locator('[data-agent-tab="code"]').click();
+  await expect(page.locator('.rune-diff-view[data-diff-mode="split"]').first()).toBeVisible();
+  await page.locator('[data-agent-tab="chat"]').click();
 
   // 10-12. Light theme: the toggle pins data-theme and persists across navigations.
   await page.locator("#theme-toggle").click();

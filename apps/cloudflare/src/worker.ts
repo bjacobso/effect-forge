@@ -388,6 +388,7 @@ export default {
       d1FederationLayer,
       actionsLayer,
       agentServiceLayer,
+      d1AgentStoreLayer,
     ).pipe(
       Layer.tap((ctx) =>
         useInlineFallback

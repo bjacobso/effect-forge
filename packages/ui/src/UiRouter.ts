@@ -1329,7 +1329,128 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
         ),
       );
 
-      // Coding Agents: Sessions List
+      const renderAgentSessionWorkspace = (
+        req: HttpServerRequest.HttpServerRequest,
+        owner: string,
+        repoName: string,
+        sessionId: string,
+        currentUser: string | null,
+      ) =>
+        Effect.gen(function* () {
+          const repo = yield* forge.getRepo(owner, repoName);
+          if (agentsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Agents Unavailable",
+              message: "AgentService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const agents = agentsOpt.value;
+          const [session, events, sessions, runners] = yield* Effect.all([
+            agents.getSession(sessionId),
+            agents.getEvents(sessionId),
+            agents.listSessions(owner, repoName),
+            agents.listRunners(),
+          ]);
+
+          const headSha =
+            session.headSha ??
+            (yield* forge.listCommits(owner, repoName, session.branch, 1).pipe(
+              Effect.map((cs) => cs[0]?.oid ?? null),
+              Effect.catch(() => Effect.succeed(null)),
+            ));
+
+          const rawStatuses = headSha
+            ? yield* forge
+                .listCommitStatuses(owner, repoName, headSha)
+                .pipe(Effect.catch(() => Effect.succeed([])))
+            : [];
+          const checks = rawStatuses.map((s) => ({
+            context: s.context,
+            state: s.state,
+            description: s.description,
+            targetUrl: s.targetUrl,
+          }));
+
+          const diffFiles = yield* diffRefs(
+            forge,
+            owner,
+            repoName,
+            session.baseBranch,
+            session.branch,
+          );
+
+          const rawReviews =
+            session.changeNumber !== null
+              ? yield* forge
+                  .listPullRequestReviews(owner, repoName, session.changeNumber)
+                  .pipe(Effect.catch(() => Effect.succeed([])))
+              : [];
+
+          const gateResult = evaluateGate({
+            policy: undefined,
+            change: {
+              author: session.createdBy,
+              headSha: headSha ?? "",
+              mergeable: true,
+            },
+            checks: rawStatuses.map((s) => ({
+              name: s.context,
+              status: s.state === "pending" ? ("running" as const) : ("completed" as const),
+              conclusion:
+                s.state === "success"
+                  ? ("success" as const)
+                  : s.state === "failure" || s.state === "error"
+                    ? ("failure" as const)
+                    : null,
+              startedAt: s.createdAt,
+              durationMs: null,
+              runId: null,
+              jobId: null,
+            })),
+            reviews: rawReviews.map((r) => ({
+              id: r.id,
+              author: r.authorUsername,
+              verdict:
+                r.state === "approved"
+                  ? ("approve" as const)
+                  : r.state === "changes_requested"
+                    ? ("request_changes" as const)
+                    : ("comment" as const),
+              body: r.body,
+              onCommit: headSha ?? null,
+              at: r.createdAt,
+            })),
+            viewer: currentUser ?? owner,
+            roles: { [owner]: "admin" },
+          });
+
+          const tabParam = queryParam(req, "tab");
+          const initialTab: "chat" | "pr" | "code" =
+            tabParam === "pr" || tabParam === "code" ? tabParam : "chat";
+
+          const html = yield* renderPage(AgentSessionPageComponent, {
+            repo,
+            session,
+            sessions: [...sessions],
+            runners: [...runners],
+            events: [...events],
+            checks,
+            diffFiles,
+            gate: {
+              canMerge: gateResult.canMerge,
+              blockers: gateResult.blockers.map(formatGateBlocker),
+            },
+            initialTab,
+            currentUser,
+            error: null,
+          });
+          return htmlResponse(html);
+        });
+
+      // Coding Agents: Direct Workspace Entry (or New Session Composer)
       yield* router.add("GET", "/:owner/:repo/agents", (req) =>
         handleUi(
           Effect.gen(function* () {
@@ -1354,6 +1475,19 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
               agentsOpt.value.listSessions(owner, repoName),
               agentsOpt.value.listRunners(),
             ]);
+
+            const wantsNew = queryParam(req, "new") === "1";
+            if (!wantsNew && sessions.length > 0) {
+              const latest = sessions[0]!;
+              return yield* renderAgentSessionWorkspace(
+                req,
+                owner,
+                repoName,
+                latest.id,
+                currentUser,
+              );
+            }
+
             const html = yield* renderPage(AgentsListPageComponent, {
               repo,
               sessions: [...sessions],
@@ -1426,116 +1560,19 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
         ),
       );
 
-      // Coding Agents: Split-Pane Session Workspace
+      // Coding Agents: Session Workspace
       yield* router.add("GET", "/:owner/:repo/agents/:id", (req) =>
         handleUi(
           Effect.gen(function* () {
             const params = yield* HttpRouter.params;
             const currentUser = yield* readSessionUsername(req, sessionSecret);
-            const owner = params.owner ?? "";
-            const repoName = params.repo ?? "";
-            const sessionId = params.id ?? "";
-            const repo = yield* forge.getRepo(owner, repoName);
-
-            if (agentsOpt._tag === "None") {
-              const html = yield* renderPage(ErrorPageComponent, {
-                status: 501,
-                title: "Agents Unavailable",
-                message: "AgentService is not enabled on this server.",
-              });
-              return htmlResponse(html, 501);
-            }
-
-            const agents = agentsOpt.value;
-            const session = yield* agents.getSession(sessionId);
-            const events = yield* agents.getEvents(sessionId);
-
-            const headSha =
-              session.headSha ??
-              (yield* forge.listCommits(owner, repoName, session.branch, 1).pipe(
-                Effect.map((cs) => cs[0]?.oid ?? null),
-                Effect.catch(() => Effect.succeed(null)),
-              ));
-
-            const rawStatuses = headSha
-              ? yield* forge
-                  .listCommitStatuses(owner, repoName, headSha)
-                  .pipe(Effect.catch(() => Effect.succeed([])))
-              : [];
-            const checks = rawStatuses.map((s) => ({
-              context: s.context,
-              state: s.state,
-              description: s.description,
-              targetUrl: s.targetUrl,
-            }));
-
-            const diffFiles = yield* diffRefs(
-              forge,
-              owner,
-              repoName,
-              session.baseBranch,
-              session.branch,
-            );
-
-            const rawReviews =
-              session.changeNumber !== null
-                ? yield* forge
-                    .listPullRequestReviews(owner, repoName, session.changeNumber)
-                    .pipe(Effect.catch(() => Effect.succeed([])))
-                : [];
-
-            const gateResult = evaluateGate({
-              policy: undefined,
-              change: {
-                author: session.createdBy,
-                headSha: headSha ?? "",
-                mergeable: true,
-              },
-              checks: rawStatuses.map((s) => ({
-                name: s.context,
-                status: s.state === "pending" ? ("running" as const) : ("completed" as const),
-                conclusion:
-                  s.state === "success"
-                    ? ("success" as const)
-                    : s.state === "failure" || s.state === "error"
-                      ? ("failure" as const)
-                      : null,
-                startedAt: s.createdAt,
-                durationMs: null,
-                runId: null,
-                jobId: null,
-              })),
-              reviews: rawReviews.map((r) => ({
-                id: r.id,
-                author: r.authorUsername,
-                verdict:
-                  r.state === "approved"
-                    ? ("approve" as const)
-                    : r.state === "changes_requested"
-                      ? ("request_changes" as const)
-                      : ("comment" as const),
-                body: r.body,
-                onCommit: headSha ?? null,
-                at: r.createdAt,
-              })),
-              viewer: currentUser ?? owner,
-              roles: { [owner]: "admin" },
-            });
-
-            const html = yield* renderPage(AgentSessionPageComponent, {
-              repo,
-              session,
-              events: [...events],
-              checks,
-              diffFiles,
-              gate: {
-                canMerge: gateResult.canMerge,
-                blockers: gateResult.blockers.map(formatGateBlocker),
-              },
+            return yield* renderAgentSessionWorkspace(
+              req,
+              params.owner ?? "",
+              params.repo ?? "",
+              params.id ?? "",
               currentUser,
-              error: null,
-            });
-            return htmlResponse(html);
+            );
           }),
         ),
       );
