@@ -27,7 +27,14 @@ export interface RepoNavContext {
   readonly defaultBranch: string;
   readonly isPrivate: boolean;
   readonly description?: string | undefined;
-  readonly activeTab: "code" | "commits" | "issues" | "pulls" | "actions" | "deployments";
+  readonly activeTab:
+    | "code"
+    | "commits"
+    | "issues"
+    | "pulls"
+    | "actions"
+    | "deployments"
+    | "agents";
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -167,6 +174,7 @@ export const pageShell = <Msg>(
                 repoTab("pulls", "Pull Requests", `/${repo.owner}/${repo.repo}/pulls`),
                 repoTab("actions", "Actions", `/${repo.owner}/${repo.repo}/actions`),
                 repoTab("deployments", "Deployments", `/${repo.owner}/${repo.repo}/deployments`),
+                repoTab("agents", "Agents", `/${repo.owner}/${repo.repo}/agents`),
               ),
           ),
         )

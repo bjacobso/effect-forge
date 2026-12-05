@@ -1,4 +1,5 @@
 import { ActionsService, type ActionsServiceShape } from "@effect-forge/actions";
+import { type AgentError, AgentService } from "@effect-forge/agents";
 import {
   type Actor,
   AuthService,
@@ -52,6 +53,20 @@ const mapForgeError = (err: ForgeError): FactoryApiError => {
       return { _tag: "FactoryConflictError", message };
     default:
       return { _tag: "FactoryInternalError", message };
+  }
+};
+
+const mapAgentOrForgeError = (err: AgentError | ForgeError): FactoryApiError => {
+  switch (err._tag) {
+    case "AgentNotFoundError":
+      return { _tag: "FactoryNotFoundError", message: `${err.entity} not found: ${err.key}` };
+    case "AgentValidationError":
+      return { _tag: "FactoryBadRequestError", message: err.message };
+    case "AgentStorageError":
+    case "AgentRunnerError":
+      return { _tag: "FactoryInternalError", message: err.message };
+    default:
+      return mapForgeError(err);
   }
 };
 
@@ -266,6 +281,8 @@ export const FactoryApiHandlersLive = HttpApiBuilder.group(FactoryHttpApi, "fact
     const auth = Option.isSome(maybeAuth) ? maybeAuth.value : undefined;
     const maybeActions = yield* Effect.serviceOption(ActionsService);
     const actions = Option.isSome(maybeActions) ? maybeActions.value : undefined;
+    const maybeAgents = yield* Effect.serviceOption(AgentService);
+    const agents = Option.isSome(maybeAgents) ? maybeAgents.value : undefined;
     const maybeGit = yield* Effect.serviceOption(GitBackend);
     const git = Option.isSome(maybeGit) ? maybeGit.value : undefined;
     const maybeMetadata = yield* Effect.serviceOption(MetadataStore);
@@ -625,6 +642,149 @@ export const FactoryApiHandlersLive = HttpApiBuilder.group(FactoryHttpApi, "fact
                 `${entry.timestamp} [${entry.jobId}/${entry.stepName}] (${entry.stream}) ${entry.message}`,
             )
             .join("\n");
+        }),
+      )
+      .handle("listAgentRunners", ({ request }) =>
+        Effect.gen(function* () {
+          yield* resolveRequestActor(request, auth);
+          if (!agents) {
+            return { runners: [] };
+          }
+          const runners = yield* agents.listRunners();
+          return { runners: [...runners] };
+        }),
+      )
+      .handle("startAgentSession", ({ params, payload, request }) =>
+        Effect.gen(function* () {
+          const actor = yield* resolveRequestActor(request, auth);
+          yield* requireAccess(params.owner, params.repo, actor, "write");
+          if (!agents) {
+            return yield* Effect.fail<FactoryApiError>({
+              _tag: "FactoryNotFoundError",
+              message: "AgentService is not configured",
+            });
+          }
+          const result = yield* agents
+            .startSession({
+              owner: params.owner,
+              repo: params.repo,
+              prompt: payload.prompt,
+              ...(payload.branch !== undefined ? { branch: payload.branch } : {}),
+              ...(payload.baseBranch !== undefined ? { baseBranch: payload.baseBranch } : {}),
+              ...(payload.title !== undefined ? { title: payload.title } : {}),
+              ...(payload.autoOpenChange !== undefined
+                ? { autoOpenChange: payload.autoOpenChange }
+                : {}),
+              ...(payload.runner !== undefined ? { runner: payload.runner } : {}),
+              ...(payload.model !== undefined ? { model: payload.model } : {}),
+              actor: actor.login,
+            })
+            .pipe(Effect.mapError(mapAgentOrForgeError));
+          return { session: result.session, events: [...result.events] };
+        }),
+      )
+      .handle("listAgentSessions", ({ params, request }) =>
+        Effect.gen(function* () {
+          const actor = yield* resolveRequestActor(request, auth);
+          yield* requireAccess(params.owner, params.repo, actor, "read");
+          if (!agents) {
+            return yield* Effect.fail<FactoryApiError>({
+              _tag: "FactoryNotFoundError",
+              message: "AgentService is not configured",
+            });
+          }
+          const sessions = yield* agents
+            .listSessions(params.owner, params.repo)
+            .pipe(Effect.mapError(mapAgentOrForgeError));
+          return { sessions: [...sessions] };
+        }),
+      )
+      .handle("getAgentSession", ({ params, request }) =>
+        Effect.gen(function* () {
+          const actor = yield* resolveRequestActor(request, auth);
+          yield* requireAccess(params.owner, params.repo, actor, "read");
+          if (!agents) {
+            return yield* Effect.fail<FactoryApiError>({
+              _tag: "FactoryNotFoundError",
+              message: "AgentService is not configured",
+            });
+          }
+          const repo = yield* forge
+            .getRepo(params.owner, params.repo)
+            .pipe(Effect.mapError(mapForgeError));
+          const session = yield* agents
+            .getSession(params.id)
+            .pipe(Effect.mapError(mapAgentOrForgeError));
+          if (session.owner !== params.owner || session.repo !== params.repo) {
+            return yield* Effect.fail<FactoryApiError>({
+              _tag: "FactoryNotFoundError",
+              message: `Agent session ${params.id} not found in ${params.owner}/${params.repo}`,
+            });
+          }
+          const events = yield* agents
+            .getEvents(params.id)
+            .pipe(Effect.mapError(mapAgentOrForgeError));
+          const commits = yield* forge
+            .listCommits(params.owner, params.repo, session.branch, 50)
+            .pipe(
+              Effect.map((c) => c.map(toBranchCommit)),
+              Effect.catch(() => Effect.succeed([] as Array<BranchCommit>)),
+            );
+          const headSha = session.headSha ?? commits[0]?.oid ?? "";
+          const checks = yield* buildChecksForSha(
+            forge,
+            actions,
+            params.owner,
+            params.repo,
+            headSha,
+          ).pipe(Effect.mapError(mapForgeError));
+          const diff = yield* computeChangeDiff(repo, session.baseBranch, session.branch, git);
+          const gate =
+            session.changeNumber !== null
+              ? yield* forge
+                  .evaluateChangeGate(params.owner, params.repo, session.changeNumber, actor.login)
+                  .pipe(Effect.catch(() => Effect.succeed(null)))
+              : null;
+          return {
+            session,
+            events: [...events],
+            commits,
+            checks: [...checks],
+            diff,
+            gate,
+          };
+        }),
+      )
+      .handle("sendAgentMessage", ({ params, payload, request }) =>
+        Effect.gen(function* () {
+          const actor = yield* resolveRequestActor(request, auth);
+          yield* requireAccess(params.owner, params.repo, actor, "write");
+          if (!agents) {
+            return yield* Effect.fail<FactoryApiError>({
+              _tag: "FactoryNotFoundError",
+              message: "AgentService is not configured",
+            });
+          }
+          const result = yield* agents
+            .sendMessage(params.id, payload.prompt, actor.login)
+            .pipe(Effect.mapError(mapAgentOrForgeError));
+          return { session: result.session, events: [...result.events] };
+        }),
+      )
+      .handle("cancelAgentSession", ({ params, request }) =>
+        Effect.gen(function* () {
+          const actor = yield* resolveRequestActor(request, auth);
+          yield* requireAccess(params.owner, params.repo, actor, "write");
+          if (!agents) {
+            return yield* Effect.fail<FactoryApiError>({
+              _tag: "FactoryNotFoundError",
+              message: "AgentService is not configured",
+            });
+          }
+          const session = yield* agents
+            .cancelSession(params.id)
+            .pipe(Effect.mapError(mapAgentOrForgeError));
+          return { session };
         }),
       );
   }),

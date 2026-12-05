@@ -7,6 +7,7 @@ import {
   type StepLog,
   type WorkflowRun,
 } from "@effect-forge/actions";
+import { AgentService, AgentServiceLive } from "@effect-forge/agents";
 import {
   AuditStore,
   BlobStore,
@@ -46,9 +47,12 @@ import {
   type DurableObjectNamespaceLike,
   handleActionRunnerDurableObjectRequest,
   handleActionsQueueBatch,
+  handleAgentSessionDurableObjectRequest,
   handleRepoDurableObjectRequest,
   makeActionRunnerDoGitEventDispatcherLayer,
+  makeAgentSessionDoLayer,
   makeD1ActionsStoreLayer,
+  makeD1AgentStoreLayer,
   makeD1AuditStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
@@ -1493,6 +1497,92 @@ describe("AsyncActions (Cloudflare Queue & ActionRunnerDurableObject)", () => {
       expect(statuses).toHaveLength(1);
       expect(statuses[0]?.state).toBe("failure");
       expect(notFoundStatus).toBe(404);
+    } finally {
+      closeAll();
+      close();
+    }
+  });
+});
+
+describe("AgentSessionDurableObject", () => {
+  it("routes startSession, sendMessage, listSessions, getEvents, and cancelSession through DO RPC", async () => {
+    const { db, close } = createMockD1();
+    const bucket = createMockR2Bucket();
+    const { ns: repoNs, closeAll } = createMockDurableObjectNamespace(bucket);
+    try {
+      await Effect.runPromise(migrateAllD1Schemas(db));
+
+      const gitLayer = makeDurableObjectGitBackendLayer(repoNs, bucket);
+      const forgeLayer = ForgeServiceLive.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            makeD1MetadataStoreLayer(db),
+            makeD1CommitStatusStoreLayer(db),
+            gitLayer,
+            NoopWebhookDispatcherLive,
+          ),
+        ),
+      );
+      const innerAgentLayer = AgentServiceLive.pipe(
+        Layer.provide(Layer.merge(forgeLayer, makeD1AgentStoreLayer(db))),
+      );
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const forge = yield* ForgeService;
+          yield* forge.createUser({ username: "acme", email: "acme@example.com" });
+          yield* forge.provisionRepo({
+            owner: "acme",
+            name: "agent-do-demo",
+            files: { "README.md": "# Agent DO Demo\n" },
+          });
+        }).pipe(Effect.provide(forgeLayer)),
+      );
+
+      const agentDoNs: DurableObjectNamespaceLike = {
+        idFromName: (name) => name,
+        get: () => ({
+          fetch: async (input, init) => {
+            const request = input instanceof Request ? input : new Request(input, init);
+            return Effect.runPromise(
+              Effect.gen(function* () {
+                const svc = yield* AgentService;
+                return yield* Effect.promise(() =>
+                  handleAgentSessionDurableObjectRequest(request, svc),
+                );
+              }).pipe(Effect.provide(innerAgentLayer)),
+            );
+          },
+        }),
+      };
+
+      const doAgentLayer = makeAgentSessionDoLayer(agentDoNs);
+      const result = await Effect.runPromise(
+        Effect.gen(function* () {
+          const agents = yield* AgentService;
+          const started = yield* agents.startSession({
+            owner: "acme",
+            repo: "agent-do-demo",
+            prompt: "Add a hello file",
+            actor: "acme",
+          });
+          const followUp = yield* agents.sendMessage(
+            started.session.id,
+            "Add a second note",
+            "acme",
+          );
+          const listed = yield* agents.listSessions("acme", "agent-do-demo");
+          const events = yield* agents.getEvents(started.session.id);
+          const cancelled = yield* agents.cancelSession(started.session.id);
+          return { started, followUp, listed, events, cancelled };
+        }).pipe(Effect.provide(doAgentLayer)),
+      );
+
+      expect(result.started.session.status).toBe("completed");
+      expect(result.followUp.session.headSha).toBeTruthy();
+      expect(result.listed).toHaveLength(1);
+      expect(result.events.length).toBeGreaterThanOrEqual(4);
+      expect(result.cancelled.status).toBe("cancelled");
     } finally {
       closeAll();
       close();

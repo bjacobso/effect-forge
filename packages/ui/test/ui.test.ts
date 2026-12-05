@@ -18,6 +18,7 @@ import {
   computeUnifiedDiff,
   ForgeUiRoutesLive,
   HomePageComponent,
+  makeForgeUiRoutes,
   renderPage,
 } from "../src/index.js";
 
@@ -388,6 +389,46 @@ describe("ForgeUiRoutesLive HTTP SSR routes", () => {
       );
       expect(receiveRes.status).toBe(200);
       expect(await receiveRes.text()).toBe("smart-http-receive");
+    } finally {
+      await dispose();
+    }
+  });
+
+  it("supports mounting the explorer at /explore via makeForgeUiRoutes({ homePath: '/explore' }) without shadowing GET /", async () => {
+    const forgeLayer = makeTestForgeLayer();
+    const seededForgeLayer = Layer.effect(
+      ForgeService,
+      Effect.gen(function* () {
+        const forge = yield* ForgeService;
+        yield* forge.createUser({ username: "demo", email: "demo@effect-forge.dev" });
+        yield* forge.createRepo({ owner: "demo", name: "effect-forge", autoInit: true });
+        return forge;
+      }),
+    ).pipe(Layer.provide(forgeLayer));
+
+    const landingRoute = HttpRouter.use((router) =>
+      router.add("GET", "/", HttpServerResponse.text("custom-landing-page")),
+    );
+
+    const appLayer = Layer.mergeAll(landingRoute, makeForgeUiRoutes({ homePath: "/explore" })).pipe(
+      Layer.provide(seededForgeLayer),
+    );
+
+    const { dispose, handler } = HttpRouter.toWebHandler(appLayer, { disableLogger: true });
+
+    try {
+      const rootRes = await handler(new Request("http://localhost/"));
+      expect(rootRes.status).toBe(200);
+      expect(await rootRes.text()).toBe("custom-landing-page");
+
+      const exploreRes = await handler(new Request("http://localhost/explore"));
+      expect(exploreRes.status).toBe(200);
+      const exploreHtml = await exploreRes.text();
+      expect(exploreHtml).toContain("demo / effect-forge");
+
+      const repoRes = await handler(new Request("http://localhost/demo/effect-forge"));
+      expect(repoRes.status).toBe(200);
+      expect(await repoRes.text()).toContain("README.md");
     } finally {
       await dispose();
     }

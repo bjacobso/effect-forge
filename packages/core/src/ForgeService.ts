@@ -57,7 +57,7 @@ import {
   makeInMemoryEnvironmentStore,
   makeInMemoryMultiTenantStore,
 } from "./InMemory.js";
-import { nextId, nowIso, nowUnixSeconds } from "./Runtime.js";
+import { matchesGlob, nextId, nowIso, nowUnixSeconds, sha256Hex } from "./Runtime.js";
 import type {
   AccessTokenRecord,
   AuditActorType,
@@ -599,21 +599,6 @@ const normalizeBranchRef = (branch: string): string =>
 const stripBranchPrefix = (ref: string): string =>
   ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
 
-const matchesBranchPattern = (pattern: string, branchName: string): boolean => {
-  if (pattern === "*" || pattern === branchName) return true;
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}$`).test(branchName);
-};
-
-const sha256Hex = (input: string): Effect.Effect<string> =>
-  Effect.promise(async () => {
-    const encoded = new TextEncoder().encode(input);
-    const bytes = new Uint8Array(encoded.byteLength);
-    bytes.set(encoded);
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-    return bytesToHex(new Uint8Array(digest));
-  });
-
 interface TreeNode {
   readonly files: Map<string, { readonly mode: string; readonly oid: Oid }>;
   readonly dirs: Map<string, TreeNode>;
@@ -842,7 +827,7 @@ export const ForgeServiceLive: Layer.Layer<
       Effect.gen(function* () {
         const branchName = stripBranchPrefix(branchRef);
         const rules = yield* collab.listBranchProtections(repoId);
-        const matching = rules.filter((r) => matchesBranchPattern(r.branchPattern, branchName));
+        const matching = rules.filter((r) => matchesGlob(r.branchPattern, branchName));
         for (const rule of matching) {
           if (rule.enablePush === false) {
             return yield* new ForgeForbiddenError({
@@ -860,7 +845,7 @@ export const ForgeServiceLive: Layer.Layer<
         for (const pr of openPrs) {
           if (normalizeBranchRef(pr.headRef) !== normalized) continue;
           const baseName = stripBranchPrefix(pr.baseRef);
-          const matching = rules.filter((r) => matchesBranchPattern(r.branchPattern, baseName));
+          const matching = rules.filter((r) => matchesGlob(r.branchPattern, baseName));
           if (matching.some((r) => r.dismissStaleApprovals === true)) {
             yield* collab.dismissStaleReviews(repo.id, pr.number);
           }
@@ -919,7 +904,7 @@ export const ForgeServiceLive: Layer.Layer<
       Effect.gen(function* () {
         const branchName = stripBranchPrefix(pr.baseRef);
         const rules = yield* collab.listBranchProtections(repo.id);
-        const matchingRule = rules.find((r) => matchesBranchPattern(r.branchPattern, branchName));
+        const matchingRule = rules.find((r) => matchesGlob(r.branchPattern, branchName));
         const policy = matchingRule ? branchProtectionToMergePolicy(matchingRule) : undefined;
         const statuses = yield* commitStatuses.listStatuses(repo.id, headOid);
         const reviews = yield* collab.listPullRequestReviews(repo.id, pr.number);
@@ -1608,7 +1593,7 @@ export const ForgeServiceLive: Layer.Layer<
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
           const rules = yield* collab.listBranchProtections(repo.id);
-          const match = rules.find((r) => matchesBranchPattern(r.branchPattern, branch));
+          const match = rules.find((r) => matchesGlob(r.branchPattern, branch));
           return match ? branchProtectionToMergePolicy(match) : undefined;
         }),
 

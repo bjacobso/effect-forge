@@ -10,6 +10,11 @@ import {
   makeActionsGitEventDispatcher,
 } from "../packages/actions/dist/index.js";
 import {
+  AgentService,
+  AgentServiceLive,
+  makeScriptedAgentRunnerLayer,
+} from "../packages/agents/dist/index.js";
+import {
   makeD1ActionsStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
@@ -17,6 +22,10 @@ import {
   makeSqlGitRefStoreLayer,
   migrateAllD1Schemas,
 } from "../packages/cloudflare/dist/index.js";
+import {
+  makeSqliteAgentStoreLayer,
+  makeSqliteFactoryEventStoreLayer,
+} from "../packages/sqlite/dist/index.js";
 import {
   ForgeService,
   ForgeServiceLive,
@@ -44,6 +53,7 @@ interface CodingFactoryHarness {
   readonly successRunId: string;
   readonly prNumber: number;
   readonly issueNumber: number;
+  readonly agentSessionId: string;
   readonly shutdown: () => Promise<void>;
 }
 
@@ -58,6 +68,8 @@ const startHarness = async (): Promise<CodingFactoryHarness> => {
   const collabLayer = makeD1CollaborationStoreLayer(d1.db);
   const commitStatusLayer = makeD1CommitStatusStoreLayer(d1.db);
   const actionsStoreLayer = makeD1ActionsStoreLayer(d1.db);
+  const agentStoreLayer = makeSqliteAgentStoreLayer(d1.db);
+  const factoryEventsLayer = makeSqliteFactoryEventStoreLayer(d1.db);
   const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
   const gitBackendLayer = PureTsGitBackendLive.pipe(
     Layer.provide(
@@ -79,6 +91,7 @@ const startHarness = async (): Promise<CodingFactoryHarness> => {
         metadataLayer,
         collabLayer,
         commitStatusLayer,
+        factoryEventsLayer,
         mutableDispatcher.layer,
         gitBackendLayer,
         NoopWebhookDispatcherLive,
@@ -88,10 +101,24 @@ const startHarness = async (): Promise<CodingFactoryHarness> => {
     ),
   );
 
+  const agentLayer = AgentServiceLive.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        forgeLayer,
+        actionsLayer,
+        agentStoreLayer,
+        factoryEventsLayer,
+        makeScriptedAgentRunnerLayer(),
+      ),
+    ),
+  );
+
   let forgeRef: ForgeService["Service"] | undefined;
+  let agentRef: AgentService["Service"] | undefined;
   const appLayer = Layer.mergeAll(
     forgeLayer,
     actionsLayer,
+    agentLayer,
     gitBackendLayer,
     authLayer,
     blobLayer,
@@ -100,7 +127,9 @@ const startHarness = async (): Promise<CodingFactoryHarness> => {
       Effect.gen(function* () {
         const forge = yield* ForgeService;
         const actions = yield* ActionsService;
+        const agents = yield* AgentService;
         forgeRef = forge;
+        agentRef = agents;
         mutableDispatcher.setDispatcher(makeActionsGitEventDispatcher(actions, forge));
       }).pipe(Effect.provide(ctx)),
     ),
@@ -290,12 +319,33 @@ jobs:
     throw new Error(`Expected at least one successful workflow run, got: ${JSON.stringify(runs)}`);
   }
 
+  // Start a multi-turn Coding Agent session on acme/salesforce-config
+  const agents = agentRef!;
+  const agentStarted = await Effect.runPromise(
+    agents.startSession({
+      owner: "acme",
+      repo: "salesforce-config",
+      prompt: "Add validation metadata config for Opportunity stages",
+      title: "Add Opportunity stage config",
+      autoOpenChange: true,
+      actor: "acme",
+    }),
+  );
+  await Effect.runPromise(
+    agents.sendMessage(
+      agentStarted.session.id,
+      "Document the new stage rules in the summary",
+      "acme",
+    ),
+  );
+
   return {
     server,
     baseUrl,
     successRunId: successRun.id,
     prNumber: pr.number,
     issueNumber: issue.number,
+    agentSessionId: agentStarted.session.id,
     shutdown: async () => {
       await server.close();
       d1.close();
@@ -413,7 +463,23 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
   await expect(page.getByRole("button", { name: "Merge Pull Request" })).toBeVisible();
   await snap("08-pull-request.png");
 
-  // 09-11. Light theme: the toggle pins data-theme and persists across navigations.
+  // 09. Coding Agent Workspace (direct chat workspace entry + tabbed Code & Diff)
+  await page.goto(`${harness.baseUrl}/acme/salesforce-config/agents`, {
+    waitUntil: "networkidle",
+  });
+  await expect(page.getByRole("heading", { name: "Add Opportunity stage config" })).toBeVisible();
+  await page.goto(
+    `${harness.baseUrl}/acme/salesforce-config/agents/${encodeURIComponent(harness.agentSessionId)}`,
+    { waitUntil: "networkidle" },
+  );
+  await expect(page.locator("#agent-transcript")).toBeVisible();
+  await expect(page.locator(".ef-chat-assistant").first()).toBeVisible();
+  await snap("09-agent-workspace.png");
+  await page.locator('[data-agent-tab="code"]').click();
+  await expect(page.locator('.rune-diff-view[data-diff-mode="split"]').first()).toBeVisible();
+  await page.locator('[data-agent-tab="chat"]').click();
+
+  // 10-12. Light theme: the toggle pins data-theme and persists across navigations.
   await page.locator("#theme-toggle").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await snap("09-pull-request-light.png");

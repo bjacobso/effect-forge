@@ -1,4 +1,4 @@
-import type { ForgeStorageError } from "@effect-forge/core";
+import { type ForgeStorageError, nextId, nowIso } from "@effect-forge/core";
 import { Effect, Option } from "effect";
 import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
@@ -163,8 +163,8 @@ export const FederationRoutesLive = HttpRouter.use((router) =>
         }
 
         const activityType = payload.type as SupportedActivityType;
-        const activityId = payload.id ?? `urn:uuid:${globalThis.crypto.randomUUID()}`;
-        const receivedAt = new Date().toISOString();
+        const activityId = payload.id ?? `urn:uuid:${yield* nextId}`;
+        const receivedAt = yield* nowIso;
 
         const stored: StoredActivity = {
           id: activityId,

@@ -5,6 +5,12 @@ import {
   makeEffectStepRunnerLayer,
 } from "@effect-forge/actions";
 import {
+  AgentServiceLive,
+  defaultScriptedAgentRunner,
+  InMemoryAgentStoreLive,
+  makeAgentRunnerRegistryLayer,
+} from "@effect-forge/agents";
+import {
   ForgeService,
   ForgeServiceLive,
   InMemoryFactoryEventStoreLive,
@@ -21,12 +27,17 @@ import {
 import { Effect, Layer } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  type AgentTurnResponse,
+  type AgentWorkspaceResponse,
   type BranchView,
+  type CancelAgentResponse,
   type ChangeDetail,
   type ChangeDiff,
   type CreateRepoResponse,
   type FactoryRepo,
   type FilesView,
+  type ListAgentRunnersResponse,
+  type ListAgentSessionsResponse,
   makeFactoryApiWebHandler,
   type MergeChangeResponse,
 } from "../src/index.js";
@@ -95,6 +106,28 @@ describe("@effect-forge/factory-api", () => {
         ),
       ),
     );
+    const runnerRegistryLayer = makeAgentRunnerRegistryLayer(
+      {
+        scripted: defaultScriptedAgentRunner,
+        "custom-claude": {
+          name: "acp:claude",
+          model: "claude-sonnet-4",
+          runTurn: defaultScriptedAgentRunner.runTurn,
+        },
+      },
+      "scripted",
+    );
+    const agentLayer = AgentServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          forgeLayer,
+          actionsLayer,
+          eventStoreLayer,
+          InMemoryAgentStoreLive,
+          runnerRegistryLayer,
+        ),
+      ),
+    );
 
     let serviceToken = "";
     let aliceToken = "";
@@ -139,7 +172,7 @@ describe("@effect-forge/factory-api", () => {
       }),
     ).pipe(
       Layer.provideMerge(
-        Layer.mergeAll(forgeLayer, actionsLayer, authLayer, gitLayer, metadataLayer),
+        Layer.mergeAll(forgeLayer, actionsLayer, agentLayer, authLayer, gitLayer, metadataLayer),
       ),
     );
 
@@ -405,5 +438,171 @@ describe("@effect-forge/factory-api", () => {
     expect(framesAfter.length).toBeGreaterThan(0);
     expect(framesAfter.every((f) => f.id > lastSeq)).toBe(true);
     expect(framesAfter.some((f) => f.event === "change.updated")).toBe(true);
+  });
+
+  it("supports Coding Agent sessions, multi-turn messages, full workspace GET, cancel, and resumable SSE stream", async () => {
+    const { handler, serviceToken, aliceToken, bobToken } = await createTestFixture();
+
+    const api = (
+      method: string,
+      path: string,
+      options?: {
+        token?: string;
+        onBehalfOf?: string;
+        body?: unknown;
+        headers?: Record<string, string>;
+      },
+    ) => {
+      const headers: Record<string, string> = {
+        ...(options?.token ? { authorization: `Bearer ${options.token}` } : {}),
+        ...(options?.onBehalfOf ? { "x-forge-on-behalf-of": options.onBehalfOf } : {}),
+        ...(options?.body !== undefined ? { "content-type": "application/json" } : {}),
+        ...options?.headers,
+      };
+      return handler(
+        new Request(`http://localhost${path}`, {
+          method,
+          headers,
+          ...(options?.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+        }),
+      );
+    };
+
+    // Provision repo with validate-json workflow & merge policy
+    const createRes = await api("POST", "/api/factory/v1/repos", {
+      token: serviceToken,
+      onBehalfOf: "alice",
+      body: {
+        name: "agent-demo",
+        private: true,
+        initialCommit: {
+          message: "Initial scaffold",
+          files: {
+            "config/app.json": JSON.stringify({ version: 1 }, null, 2),
+            ".forge/workflows/ci.yml": VALIDATE_WORKFLOW,
+          },
+        },
+        roles: { bob: "writer" },
+        policy: {
+          branch: "main",
+          directPush: "nobody",
+          requiredChecks: ["ci/*"],
+          requiredApprovals: 1,
+          changesRequestedBlocks: true,
+          approvalsResetOnPush: true,
+          mergers: "writers",
+        },
+      },
+    });
+    expect(createRes.status).toBe(201);
+
+    // 0. List available runners via GET /api/factory/v1/agents/runners
+    const runnersRes = await api("GET", "/api/factory/v1/agents/runners", {
+      token: aliceToken,
+    });
+    expect(runnersRes.status).toBe(200);
+    const runnersBody = (await runnersRes.json()) as ListAgentRunnersResponse;
+    expect(runnersBody.runners.map((r) => r.id)).toEqual(["scripted", "custom-claude"]);
+    expect(runnersBody.runners.find((r) => r.id === "custom-claude")?.model).toBe(
+      "claude-sonnet-4",
+    );
+
+    // 1. Start agent session via service delegation on behalf of alice with explicit runner & model
+    const startRes = await api("POST", "/api/factory/v1/repos/alice/agent-demo/agents", {
+      token: serviceToken,
+      onBehalfOf: "alice",
+      body: {
+        prompt: "Update config/app.json with enabled flag",
+        branch: "agent/enable-flag",
+        baseBranch: "main",
+        title: "Enable feature flag",
+        autoOpenChange: true,
+        runner: "custom-claude",
+        model: "claude-sonnet-4",
+      },
+    });
+    expect(startRes.status).toBe(201);
+    const started = (await startRes.json()) as AgentTurnResponse;
+    expect(started.session.createdBy).toBe("alice");
+    expect(started.session.branch).toBe("agent/enable-flag");
+    expect(started.session.runner).toBe("custom-claude");
+    expect(started.session.model).toBe("claude-sonnet-4");
+    expect(started.session.changeNumber).toBe(1);
+    expect(started.events.length).toBeGreaterThan(0);
+
+    // 2. List sessions
+    const listRes = await api("GET", "/api/factory/v1/repos/alice/agent-demo/agents", {
+      token: bobToken,
+    });
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as ListAgentSessionsResponse;
+    expect(listed.sessions.some((s) => s.id === started.session.id)).toBe(true);
+
+    // 3. Snapshot agent SSE stream before turn 2
+    const stream1Res = await api(
+      "GET",
+      `/api/factory/v1/repos/alice/agent-demo/agents/${encodeURIComponent(started.session.id)}/stream`,
+      { token: aliceToken },
+    );
+    expect(stream1Res.status).toBe(200);
+    expect(stream1Res.headers.get("content-type")).toContain("text/event-stream");
+    const frames1 = parseSseFrames(await stream1Res.text());
+    expect(frames1.length).toBeGreaterThan(0);
+    const seqAfterTurn1 = frames1[frames1.length - 1]?.id ?? 0;
+
+    // 4. Multi-turn follow-up message on same branch
+    const msgRes = await api(
+      "POST",
+      `/api/factory/v1/repos/alice/agent-demo/agents/${encodeURIComponent(started.session.id)}/messages`,
+      {
+        token: serviceToken,
+        onBehalfOf: "bob",
+        body: { prompt: "Also add a note about rollout" },
+      },
+    );
+    expect(msgRes.status).toBe(200);
+    const turn2 = (await msgRes.json()) as AgentTurnResponse;
+    expect(turn2.session.branch).toBe("agent/enable-flag");
+    expect(turn2.events.length).toBeGreaterThan(0);
+
+    // 5. Full split-pane workspace GET (session + events + commits + checks + diff + gate)
+    const wsRes = await api(
+      "GET",
+      `/api/factory/v1/repos/alice/agent-demo/agents/${encodeURIComponent(started.session.id)}`,
+      { token: bobToken },
+    );
+    expect(wsRes.status).toBe(200);
+    const ws = (await wsRes.json()) as AgentWorkspaceResponse;
+    expect(ws.session.id).toBe(started.session.id);
+    expect(ws.events.length).toBeGreaterThan(frames1.length);
+    expect(ws.commits.length).toBeGreaterThan(0);
+    expect(ws.checks.length).toBeGreaterThan(0);
+    expect(ws.diff.files.length).toBeGreaterThan(0);
+    expect(ws.gate).not.toBeNull();
+    expect(ws.gate?.canMerge).toBe(false);
+
+    // 6. Resume agent SSE stream with Last-Event-ID -> strictly newer events only
+    const stream2Res = await api(
+      "GET",
+      `/api/factory/v1/repos/alice/agent-demo/agents/${encodeURIComponent(started.session.id)}/stream`,
+      {
+        token: aliceToken,
+        headers: { "last-event-id": String(seqAfterTurn1) },
+      },
+    );
+    expect(stream2Res.status).toBe(200);
+    const frames2 = parseSseFrames(await stream2Res.text());
+    expect(frames2.length).toBeGreaterThan(0);
+    expect(frames2.every((f) => f.id > seqAfterTurn1)).toBe(true);
+
+    // 7. Cancel session
+    const cancelRes = await api(
+      "POST",
+      `/api/factory/v1/repos/alice/agent-demo/agents/${encodeURIComponent(started.session.id)}/cancel`,
+      { token: aliceToken },
+    );
+    expect(cancelRes.status).toBe(200);
+    const cancelled = (await cancelRes.json()) as CancelAgentResponse;
+    expect(cancelled.session.status).toBe("cancelled");
   });
 });

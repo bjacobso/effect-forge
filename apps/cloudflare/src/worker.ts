@@ -6,19 +6,34 @@ import {
   makeEffectStepRunnerLayer,
 } from "@effect-forge/actions";
 import {
+  type AgentRunnerRegistry,
+  type AgentRunnerShape,
+  AgentService,
+  AgentServiceLive,
+  defaultScriptedAgentRunner,
+  makeAcpAgentRunner,
+  makeAgentRunnerRegistryLayer,
+  makeHttpAcpTransportFactory,
+  makeOpenRouterAgentRunner,
+} from "@effect-forge/agents";
+import {
   type CloudflareQueueBatchLike,
   type CloudflareQueueLike,
   type D1DatabaseLike,
   type DurableObjectNamespaceLike,
   handleActionRunnerDurableObjectRequest,
   handleActionsQueueBatch,
+  handleAgentSessionDurableObjectRequest,
   handleRepoDurableObjectRequest,
   makeActionRunnerDoGitEventDispatcherLayer,
+  makeAgentSessionDoLayer,
   makeD1ActionsStoreLayer,
+  makeD1AgentStoreLayer,
   makeD1AuditStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
   makeD1EnvironmentStoreLayer,
+  makeD1FactoryEventStoreLayer,
   makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
   makeD1MultiTenantStoreLayer,
@@ -40,20 +55,32 @@ import {
   makeMutableGitEventDispatcher,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
+import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { FederationRoutesLive } from "@effect-forge/federation";
 import { ForgeRoutesLive } from "@effect-forge/http";
 import { RegistryRoutesLive } from "@effect-forge/registry";
-import { ForgeUiRoutesLive } from "@effect-forge/ui";
+import { makeForgeUiRoutes, renderPage, ZooPageComponent } from "@effect-forge/ui";
 import { Effect, Layer } from "effect";
-import { HttpRouter } from "effect/http";
+import { HttpRouter, HttpServerResponse } from "effect/http";
+import { LandingPageComponent } from "./LandingPage.js";
+import { seedDemoForge } from "./seed.js";
+
+export interface AssetsFetcher {
+  readonly fetch: (request: Request) => Promise<Response>;
+}
 
 export interface ForgeWorkerEnv {
+  readonly ASSETS?: AssetsFetcher | undefined;
   readonly FORGE_DB: D1DatabaseLike;
   readonly FORGE_OBJECTS: R2BucketLike;
   readonly REPO_DO: DurableObjectNamespaceLike;
   readonly ACTION_RUNNER_DO?: DurableObjectNamespaceLike | undefined;
+  readonly AGENT_SESSION_DO?: DurableObjectNamespaceLike | undefined;
   readonly ACTIONS_QUEUE?: CloudflareQueueLike | undefined;
   readonly FORGE_SECRETS_KEY?: string | undefined;
+  readonly OPENROUTER_API_KEY?: string | undefined;
+  readonly OPENROUTER_MODEL?: string | undefined;
+  readonly FORGE_ACP_URL?: string | undefined;
 }
 
 interface DurableObjectStateLike {
@@ -63,6 +90,7 @@ interface DurableObjectStateLike {
 }
 
 let migrated = false;
+let seeded = false;
 
 const ensureMigrated = async (db: D1DatabaseLike): Promise<void> => {
   if (!migrated) {
@@ -70,6 +98,73 @@ const ensureMigrated = async (db: D1DatabaseLike): Promise<void> => {
     migrated = true;
   }
 };
+
+const SiteFastRoutesLive = HttpRouter.use((router) =>
+  Effect.gen(function* () {
+    yield* router.add("GET", "/", () =>
+      renderPage(LandingPageComponent, {}).pipe(
+        Effect.map((html) =>
+          HttpServerResponse.text(html, {
+            status: 200,
+            contentType: "text/html; charset=utf-8",
+          }),
+        ),
+      ),
+    );
+
+    yield* router.add("GET", "/ui", () =>
+      renderPage(ZooPageComponent, {}).pipe(
+        Effect.map((html) =>
+          HttpServerResponse.text(html, {
+            status: 200,
+            contentType: "text/html; charset=utf-8",
+          }),
+        ),
+      ),
+    );
+
+    yield* router.add("GET", "/healthz", () =>
+      Effect.succeed(
+        HttpServerResponse.jsonUnsafe({
+          status: "ok",
+          site: "effect-forge.dev",
+          runtime: "cloudflare-workers",
+        }),
+      ),
+    );
+  }),
+);
+
+const siteFastWeb = HttpRouter.toWebHandler(SiteFastRoutesLive, { disableLogger: true });
+
+const buildAgentRunnerRegistryLayer = (env: ForgeWorkerEnv): Layer.Layer<AgentRunnerRegistry> =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const runners: Record<string, AgentRunnerShape> = {
+        scripted: defaultScriptedAgentRunner,
+      };
+      if (env.OPENROUTER_API_KEY) {
+        runners["openrouter"] = yield* makeOpenRouterAgentRunner({
+          apiKey: env.OPENROUTER_API_KEY,
+          model: env.OPENROUTER_MODEL ?? "anthropic/claude-sonnet-4",
+        });
+      }
+      if (env.FORGE_ACP_URL) {
+        runners["acp-remote"] = makeAcpAgentRunner({
+          name: "acp-remote",
+          transportFactory: makeHttpAcpTransportFactory({
+            endpoint: env.FORGE_ACP_URL,
+          }),
+        });
+      }
+      const defaultRunnerId = env.OPENROUTER_API_KEY
+        ? "openrouter"
+        : env.FORGE_ACP_URL
+          ? "acp-remote"
+          : "scripted";
+      return makeAgentRunnerRegistryLayer(runners, defaultRunnerId);
+    }),
+  );
 
 const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
   const d1MetadataLayer = makeD1MetadataStoreLayer(env.FORGE_DB);
@@ -82,6 +177,9 @@ const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
   const d1SecretsLayer = makeD1SecretsStoreLayer(env.FORGE_DB, env.FORGE_SECRETS_KEY);
   const d1EnvironmentLayer = makeD1EnvironmentStoreLayer(env.FORGE_DB);
   const d1AuditLayer = makeD1AuditStoreLayer(env.FORGE_DB);
+  const d1FactoryEventLayer = makeD1FactoryEventStoreLayer(env.FORGE_DB);
+  const d1AgentStoreLayer = makeD1AgentStoreLayer(env.FORGE_DB);
+  const agentRunnerRegistryLayer = buildAgentRunnerRegistryLayer(env);
   const r2BlobLayer = makeR2BlobStoreLayer(env.FORGE_OBJECTS);
   const gitBackendLayer = makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS);
   const authLayer = TokenAuthServiceLive.pipe(Layer.provide(d1MetadataLayer));
@@ -100,6 +198,7 @@ const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
     d1SecretsLayer,
     d1EnvironmentLayer,
     d1AuditLayer,
+    d1FactoryEventLayer,
     gitBackendLayer,
     webhookLayer,
     authLayer,
@@ -107,8 +206,12 @@ const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
   );
 
   return {
+    d1MetadataLayer,
     d1PackageIndexLayer,
     d1FederationLayer,
+    d1FactoryEventLayer,
+    d1AgentStoreLayer,
+    agentRunnerRegistryLayer,
     r2BlobLayer,
     gitBackendLayer,
     authLayer,
@@ -163,13 +266,82 @@ export class ActionRunnerDurableObject {
   }
 }
 
+/**
+ * Actor-per-session Durable Object for Coding Agent sessions.
+ * Executes agent turns with D1-backed `AgentStore` and `ForgeService`.
+ */
+export class AgentSessionDurableObject {
+  constructor(
+    private readonly _ctx: DurableObjectStateLike,
+    private readonly env: ForgeWorkerEnv,
+  ) {}
+
+  async fetch(request: Request): Promise<Response> {
+    await ensureMigrated(this.env.FORGE_DB);
+    const {
+      actionsLayer,
+      agentRunnerRegistryLayer,
+      d1AgentStoreLayer,
+      d1FactoryEventLayer,
+      forgeBaseDeps,
+    } = buildWorkerRuntimeServices(this.env);
+    const forgeLayer = ForgeServiceLive.pipe(Layer.provide(forgeBaseDeps));
+    const agentLayer = AgentServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          forgeLayer,
+          actionsLayer,
+          d1AgentStoreLayer,
+          d1FactoryEventLayer,
+          agentRunnerRegistryLayer,
+        ),
+      ),
+    );
+    return Effect.runPromise(
+      Effect.gen(function* () {
+        const agentService = yield* AgentService;
+        return yield* Effect.promise(() =>
+          handleAgentSessionDurableObjectRequest(request, agentService),
+        );
+      }).pipe(Effect.provide(agentLayer)),
+    );
+  }
+}
+
 export default {
   async fetch(request: Request, env: ForgeWorkerEnv): Promise<Response> {
+    const url = new URL(request.url);
+    const isReadMethod = request.method === "GET" || request.method === "HEAD";
+
+    if (
+      isReadMethod &&
+      (url.pathname === "/" || url.pathname === "/ui" || url.pathname === "/healthz")
+    ) {
+      return siteFastWeb.handler(request);
+    }
+
+    if (
+      isReadMethod &&
+      env.ASSETS &&
+      (url.pathname.startsWith("/screenshots/") ||
+        url.pathname === "/favicon.svg" ||
+        url.pathname === "/favicon.ico")
+    ) {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.status !== 404) {
+        return assetRes;
+      }
+    }
+
     await ensureMigrated(env.FORGE_DB);
 
     const {
+      d1MetadataLayer,
       d1PackageIndexLayer,
       d1FederationLayer,
+      d1FactoryEventLayer,
+      d1AgentStoreLayer,
+      agentRunnerRegistryLayer,
       r2BlobLayer,
       gitBackendLayer,
       authLayer,
@@ -191,8 +363,23 @@ export default {
 
     const useInlineFallback = !env.ACTIONS_QUEUE && !env.ACTION_RUNNER_DO;
 
+    const agentServiceLayer = env.AGENT_SESSION_DO
+      ? makeAgentSessionDoLayer(env.AGENT_SESSION_DO)
+      : AgentServiceLive.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              forgeServiceLayer,
+              actionsLayer,
+              d1AgentStoreLayer,
+              d1FactoryEventLayer,
+              agentRunnerRegistryLayer,
+            ),
+          ),
+        );
+
     const appLayer = Layer.mergeAll(
       forgeServiceLayer,
+      d1MetadataLayer,
       gitBackendLayer,
       lfsLayer,
       authLayer,
@@ -200,6 +387,8 @@ export default {
       d1PackageIndexLayer,
       d1FederationLayer,
       actionsLayer,
+      agentServiceLayer,
+      d1AgentStoreLayer,
     ).pipe(
       Layer.tap((ctx) =>
         useInlineFallback
@@ -215,12 +404,18 @@ export default {
       ),
     );
 
+    if (!seeded) {
+      await Effect.runPromise(seedDemoForge.pipe(Effect.provide(appLayer)));
+      seeded = true;
+    }
+
     const allRoutes = Layer.mergeAll(
       ForgeRoutesLive,
-      ForgeUiRoutesLive,
+      makeForgeUiRoutes({ homePath: "/explore" }),
       ActionsRoutesLive,
       RegistryRoutesLive,
       FederationRoutesLive,
+      FactoryApiRoutesLive,
     );
 
     const web = HttpRouter.toWebHandler(allRoutes.pipe(Layer.provide(appLayer)));

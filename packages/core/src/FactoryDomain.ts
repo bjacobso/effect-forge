@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Ref, Schema, type Scope } from "effect";
 import { ForgeForbiddenError, type ForgeStorageError } from "./Errors.js";
-import { nowIso } from "./Runtime.js";
+import { matchesGlob, nowIso } from "./Runtime.js";
 import type {
   BranchProtectionRule,
   CommitStatus,
@@ -215,12 +215,6 @@ export interface EvaluateGateInput {
   readonly roles: Readonly<Record<string, FactoryRole>>;
 }
 
-const matchesGlobPattern = (pattern: string, value: string): boolean => {
-  if (pattern === "*" || pattern === value) return true;
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${escaped}$`).test(value);
-};
-
 export const evaluateGate = (input: EvaluateGateInput): Gate => {
   const rolesByLower = new Map<string, FactoryRole>();
   for (const [login, role] of Object.entries(input.roles)) {
@@ -269,7 +263,7 @@ export const evaluateGate = (input: EvaluateGateInput): Gate => {
   const failingChecks: Array<string> = [];
   const pendingChecks: Array<string> = [];
   for (const pattern of policy.requiredChecks) {
-    const matched = input.checks.filter((c) => matchesGlobPattern(pattern, c.name));
+    const matched = input.checks.filter((c) => matchesGlob(pattern, c.name));
     if (matched.length === 0) {
       pendingChecks.push(pattern);
       continue;
@@ -437,6 +431,13 @@ export const FactoryEventSchema = Schema.Union([
     repo: Schema.String,
     sha: Schema.String,
     conclusion: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("agent.updated"),
+    repo: Schema.String,
+    sessionId: Schema.String,
+    branch: Schema.String,
+    status: Schema.String,
   }),
 ]);
 export type FactoryEvent = typeof FactoryEventSchema.Type;

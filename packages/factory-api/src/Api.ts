@@ -1,4 +1,9 @@
 import {
+  AgentEventSchema,
+  AgentRunnerDescriptorSchema,
+  AgentSessionSchema,
+} from "@effect-forge/agents";
+import {
   CheckSchema,
   FactoryReviewSchema,
   FactoryRoleSchema,
@@ -211,6 +216,54 @@ export const MergeChangeResponseSchema = Schema.Struct({
 });
 export type MergeChangeResponse = typeof MergeChangeResponseSchema.Type;
 
+export const StartAgentPayloadSchema = Schema.Struct({
+  prompt: Schema.String,
+  branch: Schema.optional(Schema.String),
+  baseBranch: Schema.optional(Schema.String),
+  title: Schema.optional(Schema.String),
+  autoOpenChange: Schema.optional(Schema.Boolean),
+  runner: Schema.optional(Schema.String),
+  model: Schema.optional(Schema.String),
+});
+export type StartAgentPayload = typeof StartAgentPayloadSchema.Type;
+
+export const ListAgentRunnersResponseSchema = Schema.Struct({
+  runners: Schema.Array(AgentRunnerDescriptorSchema),
+});
+export type ListAgentRunnersResponse = typeof ListAgentRunnersResponseSchema.Type;
+
+export const AgentTurnResponseSchema = Schema.Struct({
+  session: AgentSessionSchema,
+  events: Schema.Array(AgentEventSchema),
+});
+export type AgentTurnResponse = typeof AgentTurnResponseSchema.Type;
+
+export const StartedAgentResponseSchema = AgentTurnResponseSchema.pipe(HttpApiSchema.status(201));
+
+export const ListAgentSessionsResponseSchema = Schema.Struct({
+  sessions: Schema.Array(AgentSessionSchema),
+});
+export type ListAgentSessionsResponse = typeof ListAgentSessionsResponseSchema.Type;
+
+export const AgentWorkspaceResponseSchema = Schema.Struct({
+  session: AgentSessionSchema,
+  events: Schema.Array(AgentEventSchema),
+  commits: Schema.Array(BranchCommitSchema),
+  checks: Schema.Array(CheckSchema),
+  diff: ChangeDiffSchema,
+  gate: Schema.NullOr(GateSchema),
+});
+export type AgentWorkspaceResponse = typeof AgentWorkspaceResponseSchema.Type;
+
+export const SendAgentMessagePayloadSchema = Schema.Struct({
+  prompt: Schema.String,
+});
+
+export const CancelAgentResponseSchema = Schema.Struct({
+  session: AgentSessionSchema,
+});
+export type CancelAgentResponse = typeof CancelAgentResponseSchema.Type;
+
 export const FactoryApiGroup = HttpApiGroup.make("factory")
   .add(
     HttpApiEndpoint.post("createRepo", "/api/factory/v1/repos", {
@@ -369,6 +422,75 @@ export const FactoryApiGroup = HttpApiGroup.make("factory")
       success: Schema.String.pipe(HttpApiSchema.asText()),
       error: CommonFactoryErrors,
     }),
+  )
+  .add(
+    HttpApiEndpoint.get("listAgentRunners", "/api/factory/v1/agents/runners", {
+      success: ListAgentRunnersResponseSchema,
+      error: CommonFactoryErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("startAgentSession", "/api/factory/v1/repos/:owner/:repo/agents", {
+      params: {
+        owner: Schema.String,
+        repo: Schema.String,
+      },
+      payload: StartAgentPayloadSchema,
+      success: StartedAgentResponseSchema,
+      error: CommonFactoryErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("listAgentSessions", "/api/factory/v1/repos/:owner/:repo/agents", {
+      params: {
+        owner: Schema.String,
+        repo: Schema.String,
+      },
+      success: ListAgentSessionsResponseSchema,
+      error: CommonFactoryErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("getAgentSession", "/api/factory/v1/repos/:owner/:repo/agents/:id", {
+      params: {
+        owner: Schema.String,
+        repo: Schema.String,
+        id: Schema.String,
+      },
+      success: AgentWorkspaceResponseSchema,
+      error: CommonFactoryErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post(
+      "sendAgentMessage",
+      "/api/factory/v1/repos/:owner/:repo/agents/:id/messages",
+      {
+        params: {
+          owner: Schema.String,
+          repo: Schema.String,
+          id: Schema.String,
+        },
+        payload: SendAgentMessagePayloadSchema,
+        success: AgentTurnResponseSchema,
+        error: CommonFactoryErrors,
+      },
+    ),
+  )
+  .add(
+    HttpApiEndpoint.post(
+      "cancelAgentSession",
+      "/api/factory/v1/repos/:owner/:repo/agents/:id/cancel",
+      {
+        params: {
+          owner: Schema.String,
+          repo: Schema.String,
+          id: Schema.String,
+        },
+        success: CancelAgentResponseSchema,
+        error: CommonFactoryErrors,
+      },
+    ),
   );
 
 export const FactoryHttpApi = HttpApi.make("factory-api").add(FactoryApiGroup);

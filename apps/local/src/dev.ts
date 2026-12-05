@@ -5,6 +5,14 @@ import {
   ActionsServiceLive,
 } from "@effect-forge/actions";
 import {
+  type AgentRunnerShape,
+  AgentService,
+  AgentServiceLive,
+  defaultScriptedAgentRunner,
+  makeAgentRunnerRegistryLayer,
+  makeOpenRouterAgentRunner,
+} from "@effect-forge/agents";
+import {
   ForgeService,
   ForgeServiceLive,
   hashPassword,
@@ -18,6 +26,8 @@ import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { FederationRoutesLive } from "@effect-forge/federation";
 import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
 import {
+  makeNodeAcpAgentRunner,
+  makeNodeCliAgentRunnerLayer,
   makeNodeForgeServerScoped,
   makeNodeFsBlobStoreLayer,
   makeNodeFsGitObjectStoreLayer,
@@ -29,6 +39,7 @@ import { RegistryRoutesLive } from "@effect-forge/registry";
 import {
   makeSqlGitRefStoreLayer,
   makeSqliteActionsStoreLayer,
+  makeSqliteAgentStoreLayer,
   makeSqliteAuditStoreLayer,
   makeSqliteCollaborationStoreLayer,
   makeSqliteCommitStatusStoreLayer,
@@ -252,6 +263,17 @@ const seedDemoData = Effect.gen(function* () {
     requireApproval: true,
     reviewers: ["ben"],
   });
+
+  const agents = yield* AgentService;
+  yield* agents.startSession({
+    owner: "ben",
+    repo: "effect-forge-demo",
+    title: "Add healthcheck helper module",
+    prompt: "Add a typed healthcheck helper and config snippet for local demos",
+    baseBranch: "main",
+    autoOpenChange: true,
+    actor: "ben",
+  });
 });
 
 const waitForShutdownSignal = Effect.callback<void>((resume) => {
@@ -287,6 +309,7 @@ const main = Effect.scoped(
     const environmentStoreLayer = makeSqliteEnvironmentStoreLayer(dbHandle.db);
     const auditStoreLayer = makeSqliteAuditStoreLayer(dbHandle.db);
     const factoryEventStoreLayer = makeSqliteFactoryEventStoreLayer(dbHandle.db);
+    const agentStoreLayer = makeSqliteAgentStoreLayer(dbHandle.db);
 
     const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
     const gitBackendLayer = PureTsGitBackendLive.pipe(
@@ -332,9 +355,56 @@ const main = Effect.scoped(
       ),
     );
 
+    const runners: Record<string, AgentRunnerShape> = {
+      scripted: defaultScriptedAgentRunner,
+    };
+    let defaultRunnerId = "scripted";
+
+    if (process.env.OPENROUTER_API_KEY) {
+      const openRouterModel = process.env.OPENROUTER_MODEL ?? "anthropic/claude-sonnet-4";
+      runners.openrouter = yield* makeOpenRouterAgentRunner({
+        apiKey: process.env.OPENROUTER_API_KEY,
+        model: openRouterModel,
+        appName: "effect-forge",
+      });
+      defaultRunnerId = "openrouter";
+    }
+
+    if (process.env.FORGE_ACP_COMMAND) {
+      const acpArgs = process.env.FORGE_ACP_ARGS
+        ? process.env.FORGE_ACP_ARGS.split(/\s+/).filter((arg) => arg.length > 0)
+        : [];
+      runners.acp = makeNodeAcpAgentRunner({
+        name: `ACP (${path.basename(process.env.FORGE_ACP_COMMAND)})`,
+        command: process.env.FORGE_ACP_COMMAND,
+        args: acpArgs,
+        model: process.env.FORGE_ACP_MODEL,
+      });
+      defaultRunnerId = "acp";
+    }
+
+    const runnerRegistryLayer = makeAgentRunnerRegistryLayer(runners, defaultRunnerId);
+    const cliRunnerLayer = process.env.FORGE_AGENT_CLI
+      ? makeNodeCliAgentRunnerLayer({ command: process.env.FORGE_AGENT_CLI })
+      : undefined;
+
+    const agentServiceLayer = AgentServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          forgeServiceLayer,
+          actionsLayer,
+          agentStoreLayer,
+          runnerRegistryLayer,
+          ...(cliRunnerLayer ? [cliRunnerLayer] : []),
+          factoryEventStoreLayer,
+        ),
+      ),
+    );
+
     const baseAppLayer = Layer.mergeAll(
       forgeServiceLayer,
       actionsLayer,
+      agentServiceLayer,
       eventBusLayer,
       gitBackendLayer,
       lfsLayer,

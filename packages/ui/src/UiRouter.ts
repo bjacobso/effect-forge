@@ -1,17 +1,21 @@
 import { ActionsService, type ActionsStorageError, type WorkflowRun } from "@effect-forge/actions";
+import { type AgentError, AgentService } from "@effect-forge/agents";
 import {
+  evaluateGate,
   type ForgeError,
   ForgeService,
   type ForgeServiceShape,
+  formatGateBlocker,
   type PullRequestReviewState,
 } from "@effect-forge/core";
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   ActionRunDetailPageComponent,
   ActionsListPageComponent,
   type WorkflowRunView,
 } from "./ActionsPage.js";
+import { AgentSessionPageComponent, AgentsListPageComponent } from "./AgentsPage.js";
 import {
   CommitsPageComponent,
   type CommitView,
@@ -83,13 +87,14 @@ const isBinaryBytes = (bytes: Uint8Array): boolean => {
 const shortBranchName = (refName: string): string =>
   refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : refName;
 
-type UiRouteError = ForgeError | ActionsStorageError;
+type UiRouteError = ForgeError | ActionsStorageError | AgentError;
 
 const errorStatus = (err: UiRouteError): { readonly status: number; readonly title: string } => {
   switch (err._tag) {
     case "ForgeNotFoundError":
     case "GitObjectNotFoundError":
     case "GitRefNotFoundError":
+    case "AgentNotFoundError":
       return { status: 404, title: "Not Found" };
     case "ForgeConflictError":
     case "GitRefConflictError":
@@ -100,6 +105,7 @@ const errorStatus = (err: UiRouteError): { readonly status: number; readonly tit
       return { status: 403, title: "Forbidden" };
     case "ForgeValidationError":
     case "GitProtocolError":
+    case "AgentValidationError":
       return { status: 400, title: "Bad Request" };
     default:
       return { status: 500, title: "Internal Server Error" };
@@ -305,1005 +311,1362 @@ const toWorkflowRunView = (run: WorkflowRun): WorkflowRunView => ({
   ...(run.completedAt !== undefined ? { completedAt: run.completedAt } : {}),
 });
 
-export const ForgeUiRoutesLive = HttpRouter.use((router) =>
-  Effect.gen(function* () {
-    const forge = yield* ForgeService;
-    const actionsOpt = yield* Effect.serviceOption(ActionsService);
-    const sessionSecret = yield* resolveSessionSecret;
+export interface ForgeUiRoutesOptions {
+  readonly homePath?: "/" | "/explore" | undefined;
+}
 
-    // Design System Zoo
-    yield* router.add("GET", "/ui", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const html = yield* renderPage(ZooPageComponent, { currentUser });
-          return htmlResponse(html);
-        }),
-      ),
-    );
+export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
+  const homePath = options?.homePath ?? "/";
 
-    // Home / Explore
-    yield* router.add("GET", "/", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const users = yield* forge.listUsers();
-          const repoGroups = yield* Effect.forEach(users, (user) =>
-            forge.listReposByOwner(user.username),
-          );
-          const repositories = repoGroups.flat();
-          const html = yield* renderPage(HomePageComponent, {
-            users: [...users],
-            repositories,
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
+  return HttpRouter.use((router) =>
+    Effect.gen(function* () {
+      const forge = yield* ForgeService;
+      const actionsOpt = yield* Effect.serviceOption(ActionsService);
+      const agentsOpt = yield* Effect.serviceOption(AgentService);
+      const sessionSecret = yield* resolveSessionSecret;
 
-    // Login / Logout
-    yield* router.add("GET", "/login", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const users = yield* forge.listUsers();
-          const html = yield* renderPage(LoginPageComponent, {
-            users: [...users],
-            currentUser,
-            error: null,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
+      // Design System Zoo
+      yield* router.add("GET", "/ui", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const html = yield* renderPage(ZooPageComponent, { currentUser });
+            return htmlResponse(html);
+          }),
+        ),
+      );
 
-    yield* router.add("POST", "/login", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const form = yield* readFormBody(req);
-          const username = (form.username ?? "").trim();
-          const userResult = yield* forge.getUser(username).pipe(Effect.result);
-          if (userResult._tag === "Failure") {
+      // Home / Explore
+      yield* router.add("GET", homePath, (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const users = yield* forge.listUsers();
+            const repoGroups = yield* Effect.forEach(users, (user) =>
+              forge.listReposByOwner(user.username),
+            );
+            const repositories = repoGroups.flat();
+            const html = yield* renderPage(HomePageComponent, {
+              users: [...users],
+              repositories,
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // Login / Logout
+      yield* router.add("GET", "/login", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
             const users = yield* forge.listUsers();
             const html = yield* renderPage(LoginPageComponent, {
               users: [...users],
-              currentUser: null,
-              error: `User "${username}" not found.`,
-            });
-            return htmlResponse(html, 400);
-          }
-          const cookie = yield* createSessionCookie(userResult.success.username, sessionSecret);
-          return redirectResponse("/", { "set-cookie": cookie });
-        }),
-      ),
-    );
-
-    yield* router.add("POST", "/logout", () =>
-      Effect.succeed(redirectResponse("/", { "set-cookie": clearSessionCookie() })),
-    );
-
-    // New Repository
-    yield* router.add("GET", "/new", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const users = yield* forge.listUsers();
-          const html = yield* renderPage(NewRepoPageComponent, {
-            users: [...users],
-            currentUser,
-            error: null,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    yield* router.add("POST", "/new", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const form = yield* readFormBody(req);
-          const owner = (form.owner ?? currentUser ?? "").trim();
-          const name = (form.name ?? "").trim();
-          const description = (form.description ?? "").trim();
-          const defaultBranch = (form.defaultBranch ?? "main").trim() || "main";
-          const autoInit = form.autoInit === "on" || form.autoInit === "true";
-          const isPrivate = form.isPrivate === "on" || form.isPrivate === "true";
-
-          if (!owner || !name) {
-            const users = yield* forge.listUsers();
-            const html = yield* renderPage(NewRepoPageComponent, {
-              users: [...users],
-              currentUser,
-              error: "Owner and repository name are required.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const repo = yield* forge.createRepo({
-            owner,
-            name,
-            description,
-            defaultBranch,
-            isPrivate,
-            autoInit,
-          });
-          return redirectResponse(`/${repo.owner}/${repo.name}`);
-        }),
-      ),
-    );
-
-    // Repo Overview (root tree + README)
-    yield* router.add("GET", "/:owner/:repo", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          return yield* renderRepoTree(
-            forge,
-            params.owner ?? "",
-            params.repo ?? "",
-            undefined,
-            "",
-            currentUser,
-          );
-        }),
-      ),
-    );
-
-    // Tree Browser
-    yield* router.add("GET", "/:owner/:repo/tree/:ref", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const subpath = queryParam(req, "path") ?? "";
-          return yield* renderRepoTree(
-            forge,
-            params.owner ?? "",
-            params.repo ?? "",
-            params.ref ?? "HEAD",
-            subpath,
-            currentUser,
-          );
-        }),
-      ),
-    );
-
-    // Blob / File Viewer
-    yield* router.add("GET", "/:owner/:repo/blob/:ref", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const ref = params.ref ?? "HEAD";
-          const filePath = queryParam(req, "path") ?? "";
-
-          if (!filePath) {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 400,
-              title: "Bad Request",
-              message: "Missing required ?path= query parameter.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const repo = yield* forge.getRepo(owner, repoName);
-          const rawBranches = yield* forge.listBranches(owner, repoName);
-          const branches = rawBranches.map((b) => shortBranchName(b.name));
-          const bytes = yield* forge.readFile(owner, repoName, ref, filePath);
-          const binary = isBinaryBytes(bytes);
-          const content = binary ? "" : textDecoder.decode(bytes);
-
-          const html = yield* renderPage(BlobPageComponent, {
-            repo,
-            ref,
-            filePath,
-            branches,
-            content,
-            isBinary: binary,
-            byteLength: bytes.byteLength,
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    // In-Browser File Editor
-    yield* router.add("GET", "/:owner/:repo/edit/:ref", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const ref = params.ref ?? "main";
-          const filePath = queryParam(req, "path") ?? "";
-
-          const repo = yield* forge.getRepo(owner, repoName);
-          const existingBytes = filePath
-            ? yield* forge
-                .readFile(owner, repoName, ref, filePath)
-                .pipe(Effect.catch(() => Effect.succeed(undefined)))
-            : undefined;
-          const content =
-            existingBytes && !isBinaryBytes(existingBytes) ? textDecoder.decode(existingBytes) : "";
-
-          const html = yield* renderPage(EditFilePageComponent, {
-            repo,
-            ref,
-            filePath,
-            content,
-            currentUser,
-            error: null,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    yield* router.add("POST", "/:owner/:repo/edit/:ref", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const ref = params.ref ?? "main";
-          const form = yield* readFormBody(req);
-          const filePath = (form.path ?? queryParam(req, "path") ?? "").trim();
-          const content = form.content ?? "";
-          const message = (form.message ?? `Update ${filePath}`).trim() || `Update ${filePath}`;
-
-          if (!filePath) {
-            const repo = yield* forge.getRepo(owner, repoName);
-            const html = yield* renderPage(EditFilePageComponent, {
-              repo,
-              ref,
-              filePath: "",
-              content,
-              currentUser,
-              error: "File path is required.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const authorName = currentUser ?? owner;
-          yield* forge.commitFiles(owner, repoName, {
-            branch: ref,
-            files: { [filePath]: content },
-            author: {
-              name: authorName,
-              email: `${authorName}@effect-forge.local`,
-              timestamp: Math.floor(Date.now() / 1000),
-              timezone: "+0000",
-            },
-            message: message.endsWith("\n") ? message : `${message}\n`,
-          });
-
-          return redirectResponse(
-            `/${owner}/${repoName}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
-          );
-        }),
-      ),
-    );
-
-    // Commits & Optional Unified Diff
-    yield* router.add("GET", "/:owner/:repo/commits/:ref", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const ref = params.ref ?? "HEAD";
-          const limitRaw = queryParam(req, "limit");
-          const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
-          const limit = Number.isNaN(parsedLimit) ? 50 : parsedLimit;
-          const selectedDiffOid = queryParam(req, "diff") ?? null;
-
-          const repo = yield* forge.getRepo(owner, repoName);
-          const rawBranches = yield* forge.listBranches(owner, repoName);
-          const branches = rawBranches.map((b) => shortBranchName(b.name));
-          const rawCommits = yield* forge.listCommits(owner, repoName, ref, limit);
-
-          const commits: Array<CommitView> = yield* Effect.forEach(rawCommits, (c) =>
-            forge.listCommitStatuses(owner, repoName, c.oid).pipe(
-              Effect.catch(() => Effect.succeed([])),
-              Effect.map((statuses) => ({
-                oid: c.oid,
-                tree: c.tree,
-                parents: [...c.parents],
-                authorName: c.author.name,
-                authorEmail: c.author.email,
-                authorTimestamp: c.author.timestamp,
-                message: c.message,
-                statuses: statuses.map((s) => ({
-                  context: s.context,
-                  state: s.state,
-                  description: s.description,
-                  targetUrl: s.targetUrl,
-                })),
-              })),
-            ),
-          );
-
-          let diffFiles: Array<DiffFileView> = [];
-          if (selectedDiffOid) {
-            const targetCommit = commits.find((c) => c.oid === selectedDiffOid);
-            const parentOid = targetCommit?.parents[0];
-            diffFiles = yield* diffRefs(forge, owner, repoName, parentOid, selectedDiffOid);
-          }
-
-          const html = yield* renderPage(CommitsPageComponent, {
-            repo,
-            ref,
-            branches,
-            commits,
-            selectedDiffOid,
-            diffFiles,
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    // Issues List
-    yield* router.add("GET", "/:owner/:repo/issues", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const stateRaw = queryParam(req, "state");
-          const stateFilter: "open" | "closed" | null =
-            stateRaw === "open" || stateRaw === "closed" ? stateRaw : null;
-
-          const repo = yield* forge.getRepo(owner, repoName);
-          const issues = yield* forge.listIssues(owner, repoName, stateFilter ?? undefined);
-          const html = yield* renderPage(IssuesListPageComponent, {
-            repo,
-            stateFilter,
-            issues: [...issues],
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    // New Issue Form
-    yield* router.add("GET", "/:owner/:repo/issues/new", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const repo = yield* forge.getRepo(params.owner ?? "", params.repo ?? "");
-          const html = yield* renderPage(NewIssuePageComponent, {
-            repo,
-            currentUser,
-            error: null,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    yield* router.add("POST", "/:owner/:repo/issues/new", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const form = yield* readFormBody(req);
-          const title = (form.title ?? "").trim();
-          const body = form.body ?? "";
-          const labels = (form.labels ?? "")
-            .split(",")
-            .map((s) => s.trim())
-            .filter((s) => s.length > 0);
-          const authorUsername = (currentUser ?? form.authorUsername ?? owner).trim() || owner;
-
-          if (!title) {
-            const repo = yield* forge.getRepo(owner, repoName);
-            const html = yield* renderPage(NewIssuePageComponent, {
-              repo,
-              currentUser,
-              error: "Issue title is required.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const issue = yield* forge.createIssue(owner, repoName, {
-            title,
-            body,
-            authorUsername,
-            labels,
-          });
-          return redirectResponse(`/${owner}/${repoName}/issues/${issue.number}`);
-        }),
-      ),
-    );
-
-    // Issue Detail
-    yield* router.add("GET", "/:owner/:repo/issues/:number", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const num = Number.parseInt(params.number ?? "", 10);
-
-          if (Number.isNaN(num)) {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 400,
-              title: "Bad Request",
-              message: "Invalid issue number.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const repo = yield* forge.getRepo(owner, repoName);
-          const issue = yield* forge.getIssue(owner, repoName, num);
-          const comments = yield* forge.listComments(owner, repoName, "issue", num);
-          const html = yield* renderPage(IssueDetailPageComponent, {
-            repo,
-            issue,
-            comments: [...comments],
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    // Add Issue Comment
-    yield* router.add("POST", "/:owner/:repo/issues/:number/comments", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const num = Number.parseInt(params.number ?? "", 10);
-
-          if (Number.isNaN(num)) {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 400,
-              title: "Bad Request",
-              message: "Invalid issue number.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const form = yield* readFormBody(req);
-          const body = (form.body ?? "").trim();
-          const authorUsername = (currentUser ?? form.authorUsername ?? owner).trim() || owner;
-          if (body.length > 0) {
-            yield* forge.addComment(owner, repoName, "issue", num, authorUsername, body);
-          }
-          return redirectResponse(`/${owner}/${repoName}/issues/${num}`);
-        }),
-      ),
-    );
-
-    // Toggle Issue State (open / closed)
-    yield* router.add("POST", "/:owner/:repo/issues/:number/state", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const num = Number.parseInt(params.number ?? "", 10);
-
-          if (Number.isNaN(num)) {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 400,
-              title: "Bad Request",
-              message: "Invalid issue number.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const form = yield* readFormBody(req);
-          const requestedState = form.state;
-          let nextState: "open" | "closed";
-          if (requestedState === "open" || requestedState === "closed") {
-            nextState = requestedState;
-          } else {
-            const existing = yield* forge.getIssue(owner, repoName, num);
-            nextState = existing.state === "open" ? "closed" : "open";
-          }
-
-          yield* forge.updateIssue(owner, repoName, num, { state: nextState });
-          return redirectResponse(`/${owner}/${repoName}/issues/${num}`);
-        }),
-      ),
-    );
-
-    // Pull Requests List
-    yield* router.add("GET", "/:owner/:repo/pulls", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const stateRaw = queryParam(req, "state");
-          const stateFilter: "open" | "closed" | "merged" | null =
-            stateRaw === "open" || stateRaw === "closed" || stateRaw === "merged" ? stateRaw : null;
-
-          const repo = yield* forge.getRepo(owner, repoName);
-          const pulls = yield* forge.listPullRequests(owner, repoName, stateFilter ?? undefined);
-          const html = yield* renderPage(PullsListPageComponent, {
-            repo,
-            stateFilter,
-            pulls: [...pulls],
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    // Pull Request Detail
-    yield* router.add("GET", "/:owner/:repo/pulls/:number", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const num = Number.parseInt(params.number ?? "", 10);
-
-          if (Number.isNaN(num)) {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 400,
-              title: "Bad Request",
-              message: "Invalid pull request number.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const repo = yield* forge.getRepo(owner, repoName);
-          const pull = yield* forge.getPullRequest(owner, repoName, num);
-          const comments = yield* forge.listComments(owner, repoName, "pull", num);
-          const reviews = yield* forge.listPullRequestReviews(owner, repoName, num);
-          const headCommits = yield* forge
-            .listCommits(owner, repoName, pull.headRef, 1)
-            .pipe(Effect.catch(() => Effect.succeed([])));
-          const headOid = headCommits[0]?.oid;
-          const rawStatuses = headOid
-            ? yield* forge
-                .listCommitStatuses(owner, repoName, headOid)
-                .pipe(Effect.catch(() => Effect.succeed([])))
-            : [];
-          const commitStatuses = rawStatuses.map((s) => ({
-            context: s.context,
-            state: s.state,
-            description: s.description,
-            targetUrl: s.targetUrl,
-          }));
-          const diffFiles = yield* diffRefs(forge, owner, repoName, pull.baseRef, pull.headRef);
-
-          const html = yield* renderPage(PullDetailPageComponent, {
-            repo,
-            pull,
-            comments: [...comments],
-            reviews: [...reviews],
-            commitStatuses,
-            diffFiles,
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    // Submit Pull Request Review
-    yield* router.add("POST", "/:owner/:repo/pulls/:number/reviews", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const num = Number.parseInt(params.number ?? "", 10);
-
-          if (Number.isNaN(num)) {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 400,
-              title: "Bad Request",
-              message: "Invalid pull request number.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const form = yield* readFormBody(req);
-          const stateRaw = form.state;
-          const state: PullRequestReviewState =
-            stateRaw === "approved" || stateRaw === "changes_requested" || stateRaw === "commented"
-              ? stateRaw
-              : "commented";
-          const body = (form.body ?? "").trim();
-          const authorUsername = (currentUser ?? form.authorUsername ?? owner).trim() || owner;
-
-          yield* forge.addPullRequestReview(owner, repoName, num, {
-            authorUsername,
-            state,
-            body,
-          });
-          return redirectResponse(`/${owner}/${repoName}/pulls/${num}`);
-        }),
-      ),
-    );
-
-    // Pull Request Merge Form Action
-    yield* router.add("POST", "/:owner/:repo/pulls/:number/merge", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const num = Number.parseInt(params.number ?? "", 10);
-
-          if (Number.isNaN(num)) {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 400,
-              title: "Bad Request",
-              message: "Invalid pull request number.",
-            });
-            return htmlResponse(html, 400);
-          }
-
-          const authorName = currentUser ?? "effect-forge";
-          yield* forge.mergePullRequest(owner, repoName, num, {
-            name: authorName,
-            email: `${authorName}@effect-forge.local`,
-            timestamp: Math.floor(Date.now() / 1000),
-            timezone: "+0000",
-          });
-
-          return redirectResponse(`/${owner}/${repoName}/pulls/${num}`);
-        }),
-      ),
-    );
-
-    // Actions: Workflow Runs List
-    yield* router.add("GET", "/:owner/:repo/actions", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const repo = yield* forge.getRepo(owner, repoName);
-
-          if (actionsOpt._tag === "None") {
-            const html = yield* renderPage(ActionsListPageComponent, {
-              repo,
-              runs: [],
-              workflows: [],
-              actionsEnabled: false,
               currentUser,
               error: null,
             });
             return htmlResponse(html);
-          }
+          }),
+        ),
+      );
 
-          const actions = actionsOpt.value;
-          const [runs, registered] = yield* Effect.all([
-            actions.listRuns(owner, repoName),
-            actions.listWorkflows(owner, repoName),
-          ]);
-          const html = yield* renderPage(ActionsListPageComponent, {
-            repo,
-            runs: runs.map(toWorkflowRunView),
-            workflows: registered.map((w) => w.definition.name || w.path),
-            actionsEnabled: true,
-            currentUser,
-            error: null,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
+      yield* router.add("POST", "/login", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const form = yield* readFormBody(req);
+            const username = (form.username ?? "").trim();
+            const userResult = yield* forge.getUser(username).pipe(Effect.result);
+            if (userResult._tag === "Failure") {
+              const users = yield* forge.listUsers();
+              const html = yield* renderPage(LoginPageComponent, {
+                users: [...users],
+                currentUser: null,
+                error: `User "${username}" not found.`,
+              });
+              return htmlResponse(html, 400);
+            }
+            const cookie = yield* createSessionCookie(userResult.success.username, sessionSecret);
+            return redirectResponse(homePath, { "set-cookie": cookie });
+          }),
+        ),
+      );
 
-    // Actions: Dispatch Workflow Form
-    yield* router.add("POST", "/:owner/:repo/actions/dispatch", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const repo = yield* forge.getRepo(owner, repoName);
+      yield* router.add("POST", "/logout", () =>
+        Effect.succeed(redirectResponse(homePath, { "set-cookie": clearSessionCookie() })),
+      );
 
-          if (actionsOpt._tag === "None") {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 501,
-              title: "Actions Unavailable",
-              message: "ActionsService is not enabled on this server.",
+      // New Repository
+      yield* router.add("GET", "/new", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const users = yield* forge.listUsers();
+            const html = yield* renderPage(NewRepoPageComponent, {
+              users: [...users],
+              currentUser,
+              error: null,
             });
-            return htmlResponse(html, 501);
-          }
+            return htmlResponse(html);
+          }),
+        ),
+      );
 
-          const actions = actionsOpt.value;
-          const form = yield* readFormBody(req);
-          const workflow = (form.workflow ?? "").trim() || undefined;
-          const ref = (form.ref ?? repo.defaultBranch).trim() || repo.defaultBranch;
-          const yaml = (form.yaml ?? "").trim() || undefined;
+      yield* router.add("POST", "/new", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const form = yield* readFormBody(req);
+            const owner = (form.owner ?? currentUser ?? "").trim();
+            const name = (form.name ?? "").trim();
+            const description = (form.description ?? "").trim();
+            const defaultBranch = (form.defaultBranch ?? "main").trim() || "main";
+            const autoInit = form.autoInit === "on" || form.autoInit === "true";
+            const isPrivate = form.isPrivate === "on" || form.isPrivate === "true";
 
-          const dispatchResult = yield* actions
-            .dispatch({
+            if (!owner || !name) {
+              const users = yield* forge.listUsers();
+              const html = yield* renderPage(NewRepoPageComponent, {
+                users: [...users],
+                currentUser,
+                error: "Owner and repository name are required.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const repo = yield* forge.createRepo({
               owner,
-              repo: repoName,
-              workflow,
-              yaml,
-              ref,
-              event: "workflow_dispatch",
-            })
-            .pipe(Effect.result);
+              name,
+              description,
+              defaultBranch,
+              isPrivate,
+              autoInit,
+            });
+            return redirectResponse(`/${repo.owner}/${repo.name}`);
+          }),
+        ),
+      );
 
-          if (dispatchResult._tag === "Failure") {
+      // Repo Overview (root tree + README)
+      yield* router.add("GET", "/:owner/:repo", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            return yield* renderRepoTree(
+              forge,
+              params.owner ?? "",
+              params.repo ?? "",
+              undefined,
+              "",
+              currentUser,
+            );
+          }),
+        ),
+      );
+
+      // Tree Browser
+      yield* router.add("GET", "/:owner/:repo/tree/:ref", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const subpath = queryParam(req, "path") ?? "";
+            return yield* renderRepoTree(
+              forge,
+              params.owner ?? "",
+              params.repo ?? "",
+              params.ref ?? "HEAD",
+              subpath,
+              currentUser,
+            );
+          }),
+        ),
+      );
+
+      // Blob / File Viewer
+      yield* router.add("GET", "/:owner/:repo/blob/:ref", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const ref = params.ref ?? "HEAD";
+            const filePath = queryParam(req, "path") ?? "";
+
+            if (!filePath) {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 400,
+                title: "Bad Request",
+                message: "Missing required ?path= query parameter.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const repo = yield* forge.getRepo(owner, repoName);
+            const rawBranches = yield* forge.listBranches(owner, repoName);
+            const branches = rawBranches.map((b) => shortBranchName(b.name));
+            const bytes = yield* forge.readFile(owner, repoName, ref, filePath);
+            const binary = isBinaryBytes(bytes);
+            const content = binary ? "" : textDecoder.decode(bytes);
+
+            const html = yield* renderPage(BlobPageComponent, {
+              repo,
+              ref,
+              filePath,
+              branches,
+              content,
+              isBinary: binary,
+              byteLength: bytes.byteLength,
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // In-Browser File Editor
+      yield* router.add("GET", "/:owner/:repo/edit/:ref", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const ref = params.ref ?? "main";
+            const filePath = queryParam(req, "path") ?? "";
+
+            const repo = yield* forge.getRepo(owner, repoName);
+            const existingBytes = filePath
+              ? yield* forge
+                  .readFile(owner, repoName, ref, filePath)
+                  .pipe(Effect.catch(() => Effect.succeed(undefined)))
+              : undefined;
+            const content =
+              existingBytes && !isBinaryBytes(existingBytes)
+                ? textDecoder.decode(existingBytes)
+                : "";
+
+            const html = yield* renderPage(EditFilePageComponent, {
+              repo,
+              ref,
+              filePath,
+              content,
+              currentUser,
+              error: null,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/edit/:ref", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const ref = params.ref ?? "main";
+            const form = yield* readFormBody(req);
+            const filePath = (form.path ?? queryParam(req, "path") ?? "").trim();
+            const content = form.content ?? "";
+            const message = (form.message ?? `Update ${filePath}`).trim() || `Update ${filePath}`;
+
+            if (!filePath) {
+              const repo = yield* forge.getRepo(owner, repoName);
+              const html = yield* renderPage(EditFilePageComponent, {
+                repo,
+                ref,
+                filePath: "",
+                content,
+                currentUser,
+                error: "File path is required.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const authorName = currentUser ?? owner;
+            const nowMs = yield* Clock.currentTimeMillis;
+            yield* forge.commitFiles(owner, repoName, {
+              branch: ref,
+              files: { [filePath]: content },
+              author: {
+                name: authorName,
+                email: `${authorName}@effect-forge.local`,
+                timestamp: Math.floor(nowMs / 1000),
+                timezone: "+0000",
+              },
+              message: message.endsWith("\n") ? message : `${message}\n`,
+            });
+
+            return redirectResponse(
+              `/${owner}/${repoName}/blob/${encodeURIComponent(ref)}?path=${encodeURIComponent(filePath)}`,
+            );
+          }),
+        ),
+      );
+
+      // Commits & Optional Unified Diff
+      yield* router.add("GET", "/:owner/:repo/commits/:ref", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const ref = params.ref ?? "HEAD";
+            const limitRaw = queryParam(req, "limit");
+            const parsedLimit = limitRaw ? Number.parseInt(limitRaw, 10) : 50;
+            const limit = Number.isNaN(parsedLimit) ? 50 : parsedLimit;
+            const selectedDiffOid = queryParam(req, "diff") ?? null;
+
+            const repo = yield* forge.getRepo(owner, repoName);
+            const rawBranches = yield* forge.listBranches(owner, repoName);
+            const branches = rawBranches.map((b) => shortBranchName(b.name));
+            const rawCommits = yield* forge.listCommits(owner, repoName, ref, limit);
+
+            const commits: Array<CommitView> = yield* Effect.forEach(rawCommits, (c) =>
+              forge.listCommitStatuses(owner, repoName, c.oid).pipe(
+                Effect.catch(() => Effect.succeed([])),
+                Effect.map((statuses) => ({
+                  oid: c.oid,
+                  tree: c.tree,
+                  parents: [...c.parents],
+                  authorName: c.author.name,
+                  authorEmail: c.author.email,
+                  authorTimestamp: c.author.timestamp,
+                  message: c.message,
+                  statuses: statuses.map((s) => ({
+                    context: s.context,
+                    state: s.state,
+                    description: s.description,
+                    targetUrl: s.targetUrl,
+                  })),
+                })),
+              ),
+            );
+
+            let diffFiles: Array<DiffFileView> = [];
+            if (selectedDiffOid) {
+              const targetCommit = commits.find((c) => c.oid === selectedDiffOid);
+              const parentOid = targetCommit?.parents[0];
+              diffFiles = yield* diffRefs(forge, owner, repoName, parentOid, selectedDiffOid);
+            }
+
+            const html = yield* renderPage(CommitsPageComponent, {
+              repo,
+              ref,
+              branches,
+              commits,
+              selectedDiffOid,
+              diffFiles,
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // Issues List
+      yield* router.add("GET", "/:owner/:repo/issues", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const stateRaw = queryParam(req, "state");
+            const stateFilter: "open" | "closed" | null =
+              stateRaw === "open" || stateRaw === "closed" ? stateRaw : null;
+
+            const repo = yield* forge.getRepo(owner, repoName);
+            const issues = yield* forge.listIssues(owner, repoName, stateFilter ?? undefined);
+            const html = yield* renderPage(IssuesListPageComponent, {
+              repo,
+              stateFilter,
+              issues: [...issues],
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // New Issue Form
+      yield* router.add("GET", "/:owner/:repo/issues/new", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const repo = yield* forge.getRepo(params.owner ?? "", params.repo ?? "");
+            const html = yield* renderPage(NewIssuePageComponent, {
+              repo,
+              currentUser,
+              error: null,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/issues/new", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const form = yield* readFormBody(req);
+            const title = (form.title ?? "").trim();
+            const body = form.body ?? "";
+            const labels = (form.labels ?? "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter((s) => s.length > 0);
+            const authorUsername = (currentUser ?? form.authorUsername ?? owner).trim() || owner;
+
+            if (!title) {
+              const repo = yield* forge.getRepo(owner, repoName);
+              const html = yield* renderPage(NewIssuePageComponent, {
+                repo,
+                currentUser,
+                error: "Issue title is required.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const issue = yield* forge.createIssue(owner, repoName, {
+              title,
+              body,
+              authorUsername,
+              labels,
+            });
+            return redirectResponse(`/${owner}/${repoName}/issues/${issue.number}`);
+          }),
+        ),
+      );
+
+      // Issue Detail
+      yield* router.add("GET", "/:owner/:repo/issues/:number", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const num = Number.parseInt(params.number ?? "", 10);
+
+            if (Number.isNaN(num)) {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 400,
+                title: "Bad Request",
+                message: "Invalid issue number.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const repo = yield* forge.getRepo(owner, repoName);
+            const issue = yield* forge.getIssue(owner, repoName, num);
+            const comments = yield* forge.listComments(owner, repoName, "issue", num);
+            const html = yield* renderPage(IssueDetailPageComponent, {
+              repo,
+              issue,
+              comments: [...comments],
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // Add Issue Comment
+      yield* router.add("POST", "/:owner/:repo/issues/:number/comments", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const num = Number.parseInt(params.number ?? "", 10);
+
+            if (Number.isNaN(num)) {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 400,
+                title: "Bad Request",
+                message: "Invalid issue number.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const form = yield* readFormBody(req);
+            const body = (form.body ?? "").trim();
+            const authorUsername = (currentUser ?? form.authorUsername ?? owner).trim() || owner;
+            if (body.length > 0) {
+              yield* forge.addComment(owner, repoName, "issue", num, authorUsername, body);
+            }
+            return redirectResponse(`/${owner}/${repoName}/issues/${num}`);
+          }),
+        ),
+      );
+
+      // Toggle Issue State (open / closed)
+      yield* router.add("POST", "/:owner/:repo/issues/:number/state", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const num = Number.parseInt(params.number ?? "", 10);
+
+            if (Number.isNaN(num)) {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 400,
+                title: "Bad Request",
+                message: "Invalid issue number.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const form = yield* readFormBody(req);
+            const requestedState = form.state;
+            let nextState: "open" | "closed";
+            if (requestedState === "open" || requestedState === "closed") {
+              nextState = requestedState;
+            } else {
+              const existing = yield* forge.getIssue(owner, repoName, num);
+              nextState = existing.state === "open" ? "closed" : "open";
+            }
+
+            yield* forge.updateIssue(owner, repoName, num, { state: nextState });
+            return redirectResponse(`/${owner}/${repoName}/issues/${num}`);
+          }),
+        ),
+      );
+
+      // Pull Requests List
+      yield* router.add("GET", "/:owner/:repo/pulls", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const stateRaw = queryParam(req, "state");
+            const stateFilter: "open" | "closed" | "merged" | null =
+              stateRaw === "open" || stateRaw === "closed" || stateRaw === "merged"
+                ? stateRaw
+                : null;
+
+            const repo = yield* forge.getRepo(owner, repoName);
+            const pulls = yield* forge.listPullRequests(owner, repoName, stateFilter ?? undefined);
+            const html = yield* renderPage(PullsListPageComponent, {
+              repo,
+              stateFilter,
+              pulls: [...pulls],
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // Pull Request Detail
+      yield* router.add("GET", "/:owner/:repo/pulls/:number", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const num = Number.parseInt(params.number ?? "", 10);
+
+            if (Number.isNaN(num)) {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 400,
+                title: "Bad Request",
+                message: "Invalid pull request number.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const repo = yield* forge.getRepo(owner, repoName);
+            const pull = yield* forge.getPullRequest(owner, repoName, num);
+            const comments = yield* forge.listComments(owner, repoName, "pull", num);
+            const reviews = yield* forge.listPullRequestReviews(owner, repoName, num);
+            const headCommits = yield* forge
+              .listCommits(owner, repoName, pull.headRef, 1)
+              .pipe(Effect.catch(() => Effect.succeed([])));
+            const headOid = headCommits[0]?.oid;
+            const rawStatuses = headOid
+              ? yield* forge
+                  .listCommitStatuses(owner, repoName, headOid)
+                  .pipe(Effect.catch(() => Effect.succeed([])))
+              : [];
+            const commitStatuses = rawStatuses.map((s) => ({
+              context: s.context,
+              state: s.state,
+              description: s.description,
+              targetUrl: s.targetUrl,
+            }));
+            const diffFiles = yield* diffRefs(forge, owner, repoName, pull.baseRef, pull.headRef);
+
+            const html = yield* renderPage(PullDetailPageComponent, {
+              repo,
+              pull,
+              comments: [...comments],
+              reviews: [...reviews],
+              commitStatuses,
+              diffFiles,
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // Submit Pull Request Review
+      yield* router.add("POST", "/:owner/:repo/pulls/:number/reviews", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const num = Number.parseInt(params.number ?? "", 10);
+
+            if (Number.isNaN(num)) {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 400,
+                title: "Bad Request",
+                message: "Invalid pull request number.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const form = yield* readFormBody(req);
+            const stateRaw = form.state;
+            const state: PullRequestReviewState =
+              stateRaw === "approved" ||
+              stateRaw === "changes_requested" ||
+              stateRaw === "commented"
+                ? stateRaw
+                : "commented";
+            const body = (form.body ?? "").trim();
+            const authorUsername = (currentUser ?? form.authorUsername ?? owner).trim() || owner;
+
+            yield* forge.addPullRequestReview(owner, repoName, num, {
+              authorUsername,
+              state,
+              body,
+            });
+            return redirectResponse(`/${owner}/${repoName}/pulls/${num}`);
+          }),
+        ),
+      );
+
+      // Pull Request Merge Form Action
+      yield* router.add("POST", "/:owner/:repo/pulls/:number/merge", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const num = Number.parseInt(params.number ?? "", 10);
+
+            if (Number.isNaN(num)) {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 400,
+                title: "Bad Request",
+                message: "Invalid pull request number.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const authorName = currentUser ?? "effect-forge";
+            const nowMs = yield* Clock.currentTimeMillis;
+            yield* forge.mergePullRequest(owner, repoName, num, {
+              name: authorName,
+              email: `${authorName}@effect-forge.local`,
+              timestamp: Math.floor(nowMs / 1000),
+              timezone: "+0000",
+            });
+
+            return redirectResponse(`/${owner}/${repoName}/pulls/${num}`);
+          }),
+        ),
+      );
+
+      // Actions: Workflow Runs List
+      yield* router.add("GET", "/:owner/:repo/actions", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const repo = yield* forge.getRepo(owner, repoName);
+
+            if (actionsOpt._tag === "None") {
+              const html = yield* renderPage(ActionsListPageComponent, {
+                repo,
+                runs: [],
+                workflows: [],
+                actionsEnabled: false,
+                currentUser,
+                error: null,
+              });
+              return htmlResponse(html);
+            }
+
+            const actions = actionsOpt.value;
             const [runs, registered] = yield* Effect.all([
               actions.listRuns(owner, repoName),
               actions.listWorkflows(owner, repoName),
             ]);
-            const errMsg =
-              "message" in dispatchResult.failure
-                ? dispatchResult.failure.message
-                : `Workflow "${workflow ?? ""}" not found.`;
             const html = yield* renderPage(ActionsListPageComponent, {
               repo,
               runs: runs.map(toWorkflowRunView),
               workflows: registered.map((w) => w.definition.name || w.path),
               actionsEnabled: true,
               currentUser,
-              error: errMsg,
+              error: null,
             });
-            return htmlResponse(html, 400);
-          }
+            return htmlResponse(html);
+          }),
+        ),
+      );
 
-          return redirectResponse(
-            `/${owner}/${repoName}/actions/runs/${encodeURIComponent(dispatchResult.success.id)}`,
-          );
-        }),
-      ),
-    );
+      // Actions: Dispatch Workflow Form
+      yield* router.add("POST", "/:owner/:repo/actions/dispatch", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const repo = yield* forge.getRepo(owner, repoName);
 
-    // Actions: Run Detail & Step Logs
-    yield* router.add("GET", "/:owner/:repo/actions/runs/:runId", (req) =>
-      handleUi(
+            if (actionsOpt._tag === "None") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 501,
+                title: "Actions Unavailable",
+                message: "ActionsService is not enabled on this server.",
+              });
+              return htmlResponse(html, 501);
+            }
+
+            const actions = actionsOpt.value;
+            const form = yield* readFormBody(req);
+            const workflow = (form.workflow ?? "").trim() || undefined;
+            const ref = (form.ref ?? repo.defaultBranch).trim() || repo.defaultBranch;
+            const yaml = (form.yaml ?? "").trim() || undefined;
+
+            const dispatchResult = yield* actions
+              .dispatch({
+                owner,
+                repo: repoName,
+                workflow,
+                yaml,
+                ref,
+                event: "workflow_dispatch",
+              })
+              .pipe(Effect.result);
+
+            if (dispatchResult._tag === "Failure") {
+              const [runs, registered] = yield* Effect.all([
+                actions.listRuns(owner, repoName),
+                actions.listWorkflows(owner, repoName),
+              ]);
+              const errMsg =
+                "message" in dispatchResult.failure
+                  ? dispatchResult.failure.message
+                  : `Workflow "${workflow ?? ""}" not found.`;
+              const html = yield* renderPage(ActionsListPageComponent, {
+                repo,
+                runs: runs.map(toWorkflowRunView),
+                workflows: registered.map((w) => w.definition.name || w.path),
+                actionsEnabled: true,
+                currentUser,
+                error: errMsg,
+              });
+              return htmlResponse(html, 400);
+            }
+
+            return redirectResponse(
+              `/${owner}/${repoName}/actions/runs/${encodeURIComponent(dispatchResult.success.id)}`,
+            );
+          }),
+        ),
+      );
+
+      // Actions: Run Detail & Step Logs
+      yield* router.add("GET", "/:owner/:repo/actions/runs/:runId", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const runId = params.runId ?? "";
+            const repo = yield* forge.getRepo(owner, repoName);
+
+            if (actionsOpt._tag === "None") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 501,
+                title: "Actions Unavailable",
+                message: "ActionsService is not enabled on this server.",
+              });
+              return htmlResponse(html, 501);
+            }
+
+            const actions = actionsOpt.value;
+            const runResult = yield* actions.getRun(owner, repoName, runId).pipe(Effect.result);
+            if (runResult._tag === "Failure") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 404,
+                title: "Not Found",
+                message: `Workflow run "${runId}" not found.`,
+              });
+              return htmlResponse(html, 404);
+            }
+
+            const logs = yield* actions
+              .getRunLogs(owner, repoName, runId)
+              .pipe(Effect.catch(() => Effect.succeed([])));
+
+            const html = yield* renderPage(ActionRunDetailPageComponent, {
+              repo,
+              run: toWorkflowRunView(runResult.success),
+              logs: [...logs],
+              currentUser,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      // Actions: Approve Gated Workflow Run
+      yield* router.add("POST", "/:owner/:repo/actions/runs/:runId/approve", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const runId = params.runId ?? "";
+
+            if (actionsOpt._tag === "None") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 501,
+                title: "Actions Unavailable",
+                message: "ActionsService is not enabled on this server.",
+              });
+              return htmlResponse(html, 501);
+            }
+
+            const actions = actionsOpt.value;
+            const approveResult = yield* actions
+              .approveRun(runId, currentUser ?? owner)
+              .pipe(Effect.result);
+            if (approveResult._tag === "Failure") {
+              const err = approveResult.failure;
+              const status = err._tag === "ActionsNotFoundError" ? 404 : 400;
+              const html = yield* renderPage(ErrorPageComponent, {
+                status,
+                title: status === 404 ? "Not Found" : "Bad Request",
+                message: "message" in err ? err.message : `Workflow run "${runId}" not found.`,
+              });
+              return htmlResponse(html, status);
+            }
+
+            return redirectResponse(
+              `/${owner}/${repoName}/actions/runs/${encodeURIComponent(runId)}`,
+            );
+          }),
+        ),
+      );
+
+      // Deployments, Environments, Encrypted Secrets & Audit Log
+      yield* router.add("GET", "/:owner/:repo/deployments", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const repo = yield* forge.getRepo(owner, repoName);
+            const [environments, deployments, secrets, auditLogs] = yield* Effect.all([
+              forge.listEnvironments(owner, repoName),
+              forge.listDeployments(owner, repoName),
+              forge.listSecretNames(owner, repoName),
+              forge.listAuditLogs(owner, repoName, 50),
+            ]);
+            const html = yield* renderPage(DeploymentsPageComponent, {
+              repo,
+              environments: [...environments],
+              deployments: [...deployments],
+              secrets: [...secrets],
+              auditLogs: [...auditLogs],
+              currentUser,
+              error: null,
+            });
+            return htmlResponse(html);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/environments", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const form = yield* readFormBody(req);
+            const envName = (form.name ?? "").trim();
+            const requireApproval =
+              form.requireApproval === "on" || form.requireApproval === "true";
+            if (envName.length > 0) {
+              yield* forge.upsertEnvironment(owner, repoName, {
+                name: envName,
+                requireApproval,
+              });
+            }
+            return redirectResponse(`/${owner}/${repoName}/deployments`);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/deployments", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const form = yield* readFormBody(req);
+            const environment = (form.environment ?? "").trim();
+            const ref = (form.ref ?? "").trim() || undefined;
+            const summary = (form.summary ?? "").trim() || undefined;
+            if (environment.length > 0) {
+              yield* forge.createDeployment(owner, repoName, {
+                environment,
+                ref,
+                requestedBy: currentUser ?? owner,
+                summary,
+              });
+            }
+            return redirectResponse(`/${owner}/${repoName}/deployments`);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/deployments/:id/approve", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const id = params.id ?? "";
+            yield* forge.approveDeployment(owner, repoName, id, currentUser ?? owner);
+            return redirectResponse(`/${owner}/${repoName}/deployments`);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/deployments/:id/rollback", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const id = params.id ?? "";
+            yield* forge.rollbackDeployment(owner, repoName, id, currentUser ?? owner);
+            return redirectResponse(`/${owner}/${repoName}/deployments`);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/secrets", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const form = yield* readFormBody(req);
+            const secretName = (form.name ?? "").trim();
+            const secretValue = form.value ?? "";
+            const environment = (form.environment ?? "").trim() || null;
+            if (secretName.length > 0 && secretValue.length > 0) {
+              yield* forge.setSecret(owner, repoName, secretName, secretValue, {
+                environment,
+                actor: currentUser ?? owner,
+              });
+            }
+            return redirectResponse(`/${owner}/${repoName}/deployments`);
+          }),
+        ),
+      );
+
+      yield* router.add("POST", "/:owner/:repo/secrets/:name/delete", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const secretName = params.name ?? "";
+            const form = yield* readFormBody(req);
+            const environment = (form.environment ?? "").trim() || null;
+            yield* forge.deleteSecret(owner, repoName, secretName, environment);
+            return redirectResponse(`/${owner}/${repoName}/deployments`);
+          }),
+        ),
+      );
+
+      const renderAgentSessionWorkspace = (
+        req: HttpServerRequest.HttpServerRequest,
+        owner: string,
+        repoName: string,
+        sessionId: string,
+        currentUser: string | null,
+      ) =>
         Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const runId = params.runId ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
-
-          if (actionsOpt._tag === "None") {
+          if (agentsOpt._tag === "None") {
             const html = yield* renderPage(ErrorPageComponent, {
               status: 501,
-              title: "Actions Unavailable",
-              message: "ActionsService is not enabled on this server.",
+              title: "Agents Unavailable",
+              message: "AgentService is not enabled on this server.",
             });
             return htmlResponse(html, 501);
           }
 
-          const actions = actionsOpt.value;
-          const runResult = yield* actions.getRun(owner, repoName, runId).pipe(Effect.result);
-          if (runResult._tag === "Failure") {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 404,
-              title: "Not Found",
-              message: `Workflow run "${runId}" not found.`,
-            });
-            return htmlResponse(html, 404);
-          }
-
-          const logs = yield* actions
-            .getRunLogs(owner, repoName, runId)
-            .pipe(Effect.catch(() => Effect.succeed([])));
-
-          const html = yield* renderPage(ActionRunDetailPageComponent, {
-            repo,
-            run: toWorkflowRunView(runResult.success),
-            logs: [...logs],
-            currentUser,
-          });
-          return htmlResponse(html);
-        }),
-      ),
-    );
-
-    // Actions: Approve Gated Workflow Run
-    yield* router.add("POST", "/:owner/:repo/actions/runs/:runId/approve", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const runId = params.runId ?? "";
-
-          if (actionsOpt._tag === "None") {
-            const html = yield* renderPage(ErrorPageComponent, {
-              status: 501,
-              title: "Actions Unavailable",
-              message: "ActionsService is not enabled on this server.",
-            });
-            return htmlResponse(html, 501);
-          }
-
-          const actions = actionsOpt.value;
-          const approveResult = yield* actions
-            .approveRun(runId, currentUser ?? owner)
-            .pipe(Effect.result);
-          if (approveResult._tag === "Failure") {
-            const err = approveResult.failure;
-            const status = err._tag === "ActionsNotFoundError" ? 404 : 400;
-            const html = yield* renderPage(ErrorPageComponent, {
-              status,
-              title: status === 404 ? "Not Found" : "Bad Request",
-              message: "message" in err ? err.message : `Workflow run "${runId}" not found.`,
-            });
-            return htmlResponse(html, status);
-          }
-
-          return redirectResponse(
-            `/${owner}/${repoName}/actions/runs/${encodeURIComponent(runId)}`,
-          );
-        }),
-      ),
-    );
-
-    // Deployments, Environments, Encrypted Secrets & Audit Log
-    yield* router.add("GET", "/:owner/:repo/deployments", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const repo = yield* forge.getRepo(owner, repoName);
-          const [environments, deployments, secrets, auditLogs] = yield* Effect.all([
-            forge.listEnvironments(owner, repoName),
-            forge.listDeployments(owner, repoName),
-            forge.listSecretNames(owner, repoName),
-            forge.listAuditLogs(owner, repoName, 50),
+          const agents = agentsOpt.value;
+          const [session, events, sessions, runners] = yield* Effect.all([
+            agents.getSession(sessionId),
+            agents.getEvents(sessionId),
+            agents.listSessions(owner, repoName),
+            agents.listRunners(),
           ]);
-          const html = yield* renderPage(DeploymentsPageComponent, {
+
+          const headSha =
+            session.headSha ??
+            (yield* forge.listCommits(owner, repoName, session.branch, 1).pipe(
+              Effect.map((cs) => cs[0]?.oid ?? null),
+              Effect.catch(() => Effect.succeed(null)),
+            ));
+
+          const rawStatuses = headSha
+            ? yield* forge
+                .listCommitStatuses(owner, repoName, headSha)
+                .pipe(Effect.catch(() => Effect.succeed([])))
+            : [];
+          const checks = rawStatuses.map((s) => ({
+            context: s.context,
+            state: s.state,
+            description: s.description,
+            targetUrl: s.targetUrl,
+          }));
+
+          const diffFiles = yield* diffRefs(
+            forge,
+            owner,
+            repoName,
+            session.baseBranch,
+            session.branch,
+          );
+
+          const rawReviews =
+            session.changeNumber !== null
+              ? yield* forge
+                  .listPullRequestReviews(owner, repoName, session.changeNumber)
+                  .pipe(Effect.catch(() => Effect.succeed([])))
+              : [];
+
+          const gateResult = evaluateGate({
+            policy: undefined,
+            change: {
+              author: session.createdBy,
+              headSha: headSha ?? "",
+              mergeable: true,
+            },
+            checks: rawStatuses.map((s) => ({
+              name: s.context,
+              status: s.state === "pending" ? ("running" as const) : ("completed" as const),
+              conclusion:
+                s.state === "success"
+                  ? ("success" as const)
+                  : s.state === "failure" || s.state === "error"
+                    ? ("failure" as const)
+                    : null,
+              startedAt: s.createdAt,
+              durationMs: null,
+              runId: null,
+              jobId: null,
+            })),
+            reviews: rawReviews.map((r) => ({
+              id: r.id,
+              author: r.authorUsername,
+              verdict:
+                r.state === "approved"
+                  ? ("approve" as const)
+                  : r.state === "changes_requested"
+                    ? ("request_changes" as const)
+                    : ("comment" as const),
+              body: r.body,
+              onCommit: headSha ?? null,
+              at: r.createdAt,
+            })),
+            viewer: currentUser ?? owner,
+            roles: { [owner]: "admin" },
+          });
+
+          const tabParam = queryParam(req, "tab");
+          const initialTab: "chat" | "pr" | "code" =
+            tabParam === "pr" || tabParam === "code" ? tabParam : "chat";
+
+          const html = yield* renderPage(AgentSessionPageComponent, {
             repo,
-            environments: [...environments],
-            deployments: [...deployments],
-            secrets: [...secrets],
-            auditLogs: [...auditLogs],
+            session,
+            sessions: [...sessions],
+            runners: [...runners],
+            events: [...events],
+            checks,
+            diffFiles,
+            gate: {
+              canMerge: gateResult.canMerge,
+              blockers: gateResult.blockers.map(formatGateBlocker),
+            },
+            initialTab,
             currentUser,
             error: null,
           });
           return htmlResponse(html);
-        }),
-      ),
-    );
+        });
 
-    yield* router.add("POST", "/:owner/:repo/environments", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const form = yield* readFormBody(req);
-          const envName = (form.name ?? "").trim();
-          const requireApproval = form.requireApproval === "on" || form.requireApproval === "true";
-          if (envName.length > 0) {
-            yield* forge.upsertEnvironment(owner, repoName, {
-              name: envName,
-              requireApproval,
+      // Coding Agents: Direct Workspace Entry (or New Session Composer)
+      yield* router.add("GET", "/:owner/:repo/agents", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const repo = yield* forge.getRepo(owner, repoName);
+
+            if (agentsOpt._tag === "None") {
+              const html = yield* renderPage(AgentsListPageComponent, {
+                repo,
+                sessions: [],
+                agentsEnabled: false,
+                currentUser,
+                error: null,
+              });
+              return htmlResponse(html);
+            }
+
+            const [sessions, runners] = yield* Effect.all([
+              agentsOpt.value.listSessions(owner, repoName),
+              agentsOpt.value.listRunners(),
+            ]);
+
+            const wantsNew = queryParam(req, "new") === "1";
+            if (!wantsNew && sessions.length > 0) {
+              const latest = sessions[0]!;
+              return yield* renderAgentSessionWorkspace(
+                req,
+                owner,
+                repoName,
+                latest.id,
+                currentUser,
+              );
+            }
+
+            const html = yield* renderPage(AgentsListPageComponent, {
+              repo,
+              sessions: [...sessions],
+              runners: [...runners],
+              agentsEnabled: true,
+              currentUser,
+              error: null,
             });
-          }
-          return redirectResponse(`/${owner}/${repoName}/deployments`);
-        }),
-      ),
-    );
+            return htmlResponse(html);
+          }),
+        ),
+      );
 
-    yield* router.add("POST", "/:owner/:repo/deployments", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const form = yield* readFormBody(req);
-          const environment = (form.environment ?? "").trim();
-          const ref = (form.ref ?? "").trim() || undefined;
-          const summary = (form.summary ?? "").trim() || undefined;
-          if (environment.length > 0) {
-            yield* forge.createDeployment(owner, repoName, {
-              environment,
-              ref,
-              requestedBy: currentUser ?? owner,
-              summary,
-            });
-          }
-          return redirectResponse(`/${owner}/${repoName}/deployments`);
-        }),
-      ),
-    );
+      // Coding Agents: Start New Session
+      yield* router.add("POST", "/:owner/:repo/agents", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const repo = yield* forge.getRepo(owner, repoName);
 
-    yield* router.add("POST", "/:owner/:repo/deployments/:id/approve", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const id = params.id ?? "";
-          yield* forge.approveDeployment(owner, repoName, id, currentUser ?? owner);
-          return redirectResponse(`/${owner}/${repoName}/deployments`);
-        }),
-      ),
-    );
+            if (agentsOpt._tag === "None") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 501,
+                title: "Agents Unavailable",
+                message: "AgentService is not enabled on this server.",
+              });
+              return htmlResponse(html, 501);
+            }
 
-    yield* router.add("POST", "/:owner/:repo/deployments/:id/rollback", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const id = params.id ?? "";
-          yield* forge.rollbackDeployment(owner, repoName, id, currentUser ?? owner);
-          return redirectResponse(`/${owner}/${repoName}/deployments`);
-        }),
-      ),
-    );
+            const form = yield* readFormBody(req);
+            const prompt = (form.prompt ?? "").trim();
+            const runner = (form.runner ?? "").trim() || undefined;
+            const branch = (form.branch ?? "").trim() || undefined;
+            const baseBranch = (form.baseBranch ?? repo.defaultBranch).trim() || repo.defaultBranch;
+            const autoOpenChange = form.autoOpenChange === "on" || form.autoOpenChange === "true";
 
-    yield* router.add("POST", "/:owner/:repo/secrets", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const currentUser = yield* readSessionUsername(req, sessionSecret);
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const form = yield* readFormBody(req);
-          const secretName = (form.name ?? "").trim();
-          const secretValue = form.value ?? "";
-          const environment = (form.environment ?? "").trim() || null;
-          if (secretName.length > 0 && secretValue.length > 0) {
-            yield* forge.setSecret(owner, repoName, secretName, secretValue, {
-              environment,
+            if (!prompt) {
+              const [sessions, runners] = yield* Effect.all([
+                agentsOpt.value.listSessions(owner, repoName),
+                agentsOpt.value.listRunners(),
+              ]);
+              const html = yield* renderPage(AgentsListPageComponent, {
+                repo,
+                sessions: [...sessions],
+                runners: [...runners],
+                agentsEnabled: true,
+                currentUser,
+                error: "Prompt is required.",
+              });
+              return htmlResponse(html, 400);
+            }
+
+            const { session } = yield* agentsOpt.value.startSession({
+              owner,
+              repo: repoName,
+              prompt,
+              runner,
+              branch,
+              baseBranch,
+              autoOpenChange,
               actor: currentUser ?? owner,
             });
-          }
-          return redirectResponse(`/${owner}/${repoName}/deployments`);
-        }),
-      ),
-    );
+            return redirectResponse(
+              `/${owner}/${repoName}/agents/${encodeURIComponent(session.id)}`,
+            );
+          }),
+        ),
+      );
 
-    yield* router.add("POST", "/:owner/:repo/secrets/:name/delete", (req) =>
-      handleUi(
-        Effect.gen(function* () {
-          const params = yield* HttpRouter.params;
-          const owner = params.owner ?? "";
-          const repoName = params.repo ?? "";
-          const secretName = params.name ?? "";
-          const form = yield* readFormBody(req);
-          const environment = (form.environment ?? "").trim() || null;
-          yield* forge.deleteSecret(owner, repoName, secretName, environment);
-          return redirectResponse(`/${owner}/${repoName}/deployments`);
-        }),
-      ),
-    );
-  }),
-);
+      // Coding Agents: Session Workspace
+      yield* router.add("GET", "/:owner/:repo/agents/:id", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            return yield* renderAgentSessionWorkspace(
+              req,
+              params.owner ?? "",
+              params.repo ?? "",
+              params.id ?? "",
+              currentUser,
+            );
+          }),
+        ),
+      );
+
+      // Coding Agents: Multi-Turn Follow-Up Message
+      yield* router.add("POST", "/:owner/:repo/agents/:id/messages", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const sessionId = params.id ?? "";
+
+            if (agentsOpt._tag === "None") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 501,
+                title: "Agents Unavailable",
+                message: "AgentService is not enabled on this server.",
+              });
+              return htmlResponse(html, 501);
+            }
+
+            const form = yield* readFormBody(req);
+            const prompt = (form.prompt ?? "").trim();
+            if (prompt.length > 0) {
+              yield* agentsOpt.value.sendMessage(sessionId, prompt, currentUser ?? owner);
+            }
+            return redirectResponse(
+              `/${owner}/${repoName}/agents/${encodeURIComponent(sessionId)}`,
+            );
+          }),
+        ),
+      );
+
+      // Coding Agents: Cancel Session
+      yield* router.add("POST", "/:owner/:repo/agents/:id/cancel", () =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const sessionId = params.id ?? "";
+
+            if (agentsOpt._tag === "None") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 501,
+                title: "Agents Unavailable",
+                message: "AgentService is not enabled on this server.",
+              });
+              return htmlResponse(html, 501);
+            }
+
+            yield* agentsOpt.value.cancelSession(sessionId);
+            return redirectResponse(
+              `/${owner}/${repoName}/agents/${encodeURIComponent(sessionId)}`,
+            );
+          }),
+        ),
+      );
+
+      // Coding Agents: Open Change from Session Branch
+      yield* router.add("POST", "/:owner/:repo/agents/:id/open-change", (req) =>
+        handleUi(
+          Effect.gen(function* () {
+            const params = yield* HttpRouter.params;
+            const currentUser = yield* readSessionUsername(req, sessionSecret);
+            const owner = params.owner ?? "";
+            const repoName = params.repo ?? "";
+            const sessionId = params.id ?? "";
+
+            if (agentsOpt._tag === "None") {
+              const html = yield* renderPage(ErrorPageComponent, {
+                status: 501,
+                title: "Agents Unavailable",
+                message: "AgentService is not enabled on this server.",
+              });
+              return htmlResponse(html, 501);
+            }
+
+            const session = yield* agentsOpt.value.getSession(sessionId);
+            const pr = yield* forge.createPullRequest(owner, repoName, {
+              title: session.title || `Agent changes on ${session.branch}`,
+              body: `Opened from coding agent session \`${session.id}\`.`,
+              authorUsername: currentUser ?? session.createdBy,
+              headRef: session.branch,
+              baseRef: session.baseBranch,
+            });
+            return redirectResponse(`/${owner}/${repoName}/pulls/${pr.number}`);
+          }),
+        ),
+      );
+    }),
+  );
+};
+
+export const ForgeUiRoutesLive = makeForgeUiRoutes();
