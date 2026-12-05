@@ -1,6 +1,7 @@
 import {
   ForgeService,
   ForgeServiceLive,
+  InMemoryGitEventBusLive,
   InMemoryMetadataStoreLive,
   makeMutableGitEventDispatcher,
   NoopWebhookDispatcherLive,
@@ -21,6 +22,7 @@ import {
   makeEffectStepRunnerLayer,
   parseWorkflowYaml,
   StepRunner,
+  subscribeActionsToGitEventBus,
   type WorkflowRun,
 } from "../src/index.js";
 
@@ -282,5 +284,73 @@ jobs:
     expect(run.status).toBe("failure");
     expect(run.jobs[0]?.steps[0]?.exitCode).toBe(124);
     expect(logs.some((l) => l.stream === "stderr" && l.message.includes("timed out"))).toBe(true);
+  });
+
+  it("subscribes ActionsService cleanly to GitEventBus within a Scope and validates router JSON payloads via Schema", async () => {
+    const gitLayer = PureTsGitBackendLive.pipe(
+      Layer.provide(Layer.merge(InMemoryGitObjectStoreLive, InMemoryGitRefStoreLive)),
+    );
+    const busLayer = InMemoryGitEventBusLive;
+    const forgeLayer = ForgeServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(InMemoryMetadataStoreLive, gitLayer, NoopWebhookDispatcherLive, busLayer),
+      ),
+    );
+    const actionsLayer = ActionsServiceLive.pipe(Layer.provide(makeEffectStepRunnerLayer()));
+    const fullLayer = Layer.mergeAll(forgeLayer, actionsLayer, busLayer);
+
+    const runs = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* subscribeActionsToGitEventBus;
+          const forge = yield* ForgeService;
+          const actions = yield* ActionsService;
+          yield* forge.createUser({ username: "bus", email: "bus@example.com" });
+          yield* forge.provisionRepo({
+            owner: "bus",
+            name: "demo",
+            files: {
+              "config.json": '{"ok":true}',
+              ".forge/workflows/validate.yml": `
+name: Bus Validate
+on: push
+jobs:
+  check:
+    runs-on: effect-isolate
+    steps:
+      - uses: effect/validate-json
+`,
+            },
+          });
+          return yield* actions.listRuns("bus", "demo");
+        }),
+      ).pipe(Effect.provide(fullLayer)),
+    );
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.status).toBe("success");
+
+    // Verify Schema validation rejects invalid types & malformed JSON with 400
+    const app = makeActionsWebHandler(
+      ActionsServiceLive.pipe(Layer.provide(InMemoryStepRunnerLive)),
+    );
+    disposers.push(app.dispose);
+
+    const badTypeRes = await app.handler(
+      jsonRequest("/api/v1/repos/bus/demo/actions/dispatch", {
+        method: "POST",
+        body: { yaml: SECRET_WORKFLOW, timeoutMs: "not-a-number" },
+      }),
+    );
+    expect(badTypeRes.status).toBe(400);
+
+    const malformedJsonRes = await app.handler(
+      new Request("http://localhost/api/v1/repos/bus/demo/actions/dispatch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{bad json",
+      }),
+    );
+    expect(malformedJsonRes.status).toBe(400);
   });
 });

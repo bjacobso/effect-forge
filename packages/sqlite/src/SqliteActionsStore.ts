@@ -9,11 +9,13 @@ import {
   type CommitStatusState,
   CommitStatusStore,
   ForgeStorageError,
+  nextId,
+  nowIso,
 } from "@effect-forge/core";
 import { Effect, Layer } from "effect";
-import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
+import { execSqlStatements, type SqlDatabaseLike } from "./SqlDatabase.js";
 
-export const D1_ACTIONS_SCHEMA_SQL = `
+export const SQLITE_ACTIONS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS action_runs (
   id TEXT PRIMARY KEY,
   repo_id TEXT NOT NULL COLLATE NOCASE,
@@ -42,8 +44,7 @@ CREATE TABLE IF NOT EXISTS commit_statuses (
 );
 `;
 
-const nowIso = () => new Date().toISOString();
-const newId = () => globalThis.crypto.randomUUID();
+export const D1_ACTIONS_SCHEMA_SQL = SQLITE_ACTIONS_SCHEMA_SQL;
 
 const mapCommitStatus = (row: Record<string, unknown>): CommitStatus => ({
   id: String(row.id),
@@ -58,20 +59,22 @@ const mapCommitStatus = (row: Record<string, unknown>): CommitStatus => ({
   updatedAt: String(row.updated_at),
 });
 
-export const migrateD1ActionsSchema = (
-  db: D1DatabaseLike,
+export const migrateSqliteActionsSchema = (
+  db: SqlDatabaseLike,
 ): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: () => execD1Statements(db, D1_ACTIONS_SCHEMA_SQL),
+    try: () => execSqlStatements(db, SQLITE_ACTIONS_SCHEMA_SQL),
     catch: (cause) =>
-      new ForgeStorageError({ message: "Failed to migrate D1 actions schema", cause }),
+      new ForgeStorageError({ message: "Failed to migrate SQLite actions schema", cause }),
   });
 
-export const makeD1ActionsStoreLayer = (db: D1DatabaseLike): Layer.Layer<ActionsStore> => {
+export const migrateD1ActionsSchema = migrateSqliteActionsSchema;
+
+export const makeSqliteActionsStoreLayer = (db: SqlDatabaseLike): Layer.Layer<ActionsStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ActionsStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ActionsStorageError({ message: `D1 actions ${op} failed`, cause }),
+      catch: (cause) => new ActionsStorageError({ message: `SQLite actions ${op} failed`, cause }),
     });
 
   return Layer.succeed(ActionsStore, {
@@ -132,13 +135,16 @@ export const makeD1ActionsStoreLayer = (db: D1DatabaseLike): Layer.Layer<Actions
   });
 };
 
-export const makeD1CommitStatusStoreLayer = (
-  db: D1DatabaseLike,
+export const makeD1ActionsStoreLayer = makeSqliteActionsStoreLayer;
+
+export const makeSqliteCommitStatusStoreLayer = (
+  db: SqlDatabaseLike,
 ): Layer.Layer<CommitStatusStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ForgeStorageError({ message: `D1 commit status ${op} failed`, cause }),
+      catch: (cause) =>
+        new ForgeStorageError({ message: `SQLite commit status ${op} failed`, cause }),
     });
 
   return Layer.succeed(CommitStatusStore, {
@@ -153,9 +159,10 @@ export const makeD1CommitStatusStoreLayer = (
             .first(),
         );
         const existing = existingRow ? mapCommitStatus(existingRow) : undefined;
-        const now = nowIso();
+        const id = existing?.id ?? (yield* nextId);
+        const now = yield* nowIso;
         const status: CommitStatus = {
-          id: existing?.id ?? newId(),
+          id,
           repoId: input.repoId,
           commitOid: input.commitOid,
           context: input.context,
@@ -205,3 +212,5 @@ export const makeD1CommitStatusStoreLayer = (
       }),
   });
 };
+
+export const makeD1CommitStatusStoreLayer = makeSqliteCommitStatusStoreLayer;

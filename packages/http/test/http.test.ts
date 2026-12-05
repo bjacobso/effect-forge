@@ -435,6 +435,7 @@ describe("@effect-forge/http", () => {
         yield* forge.createUser({ username: "alice", email: "alice@example.com" });
         yield* forge.createUser({ username: "bob", email: "bob@example.com" });
         yield* forge.createRepo({ owner: "alice", name: "app", autoInit: true });
+        yield* forge.addCollaborator("alice", "app", "bob", "write");
         const featureOid = yield* forge.commitFiles("alice", "app", {
           branch: "feature",
           files: {
@@ -1029,5 +1030,43 @@ describe("@effect-forge/http", () => {
     expect(actions).toContain("deployment.created");
     expect(actions).toContain("deployment.approved");
     expect(actions).toContain("deployment.rolled_back");
+  });
+
+  it("returns 400 ForgeValidationError for invalid JSON or schema-invalid payloads", async () => {
+    const handler = createApp();
+
+    // Missing required `name` on POST /api/v1/repos
+    const missingRepoName = await handler(
+      jsonRequest("/api/v1/repos", {
+        method: "POST",
+        body: { owner: "alice" },
+      }),
+    );
+    expect(missingRepoName.status).toBe(400);
+    const missingRepoErr = (await missingRepoName.json()) as { error: string; message: string };
+    expect(missingRepoErr.error).toBe("ForgeValidationError");
+
+    // Missing required `owner` on POST /api/v1/repos/provision
+    const missingProvisionOwner = await handler(
+      jsonRequest("/api/v1/repos/provision", {
+        method: "POST",
+        body: { name: "sf-config", files: { "a.json": "{}" } },
+      }),
+    );
+    expect(missingProvisionOwner.status).toBe(400);
+    const missingProvisionErr = (await missingProvisionOwner.json()) as { error: string };
+    expect(missingProvisionErr.error).toBe("ForgeValidationError");
+
+    // Malformed JSON syntax
+    const malformedJson = await handler(
+      new Request("http://localhost/api/v1/users", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{not valid json",
+      }),
+    );
+    expect(malformedJson.status).toBe(400);
+    const malformedErr = (await malformedJson.json()) as { error: string };
+    expect(malformedErr.error).toBe("ForgeValidationError");
   });
 });

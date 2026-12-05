@@ -6,6 +6,8 @@ export const UserSchema = Schema.Struct({
   email: Schema.String,
   displayName: Schema.String,
   isAdmin: Schema.Boolean,
+  passwordHash: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  visibility: Schema.optionalKey(Schema.String),
   createdAt: Schema.String,
 });
 export type User = typeof UserSchema.Type;
@@ -53,6 +55,7 @@ export const PullRequestSchema = Schema.Struct({
   headRef: Schema.String,
   baseRef: Schema.String,
   mergeCommitOid: Schema.NullOr(Schema.String),
+  mergedBy: Schema.optionalKey(Schema.NullOr(Schema.String)),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });
@@ -85,6 +88,8 @@ export const WebhookSchema = Schema.Struct({
   url: Schema.String,
   events: Schema.Array(Schema.String),
   active: Schema.Boolean,
+  secret: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  isSystem: Schema.optionalKey(Schema.Boolean),
   createdAt: Schema.String,
 });
 export type Webhook = typeof WebhookSchema.Type;
@@ -103,6 +108,9 @@ export const PullRequestReviewSchema = Schema.Struct({
   authorUsername: Schema.String,
   state: PullRequestReviewStateSchema,
   body: Schema.String,
+  commitOid: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  official: Schema.optionalKey(Schema.Boolean),
+  dismissed: Schema.optionalKey(Schema.Boolean),
   createdAt: Schema.String,
 });
 export type PullRequestReview = typeof PullRequestReviewSchema.Type;
@@ -116,6 +124,13 @@ export const BranchProtectionRuleSchema = Schema.Struct({
   branchPattern: Schema.String,
   requireApprovals: Schema.Number,
   allowForcePush: Schema.Boolean,
+  enablePush: Schema.optionalKey(Schema.Boolean),
+  enableStatusCheck: Schema.optionalKey(Schema.Boolean),
+  statusCheckContexts: Schema.optionalKey(Schema.Array(Schema.String)),
+  blockOnRejectedReviews: Schema.optionalKey(Schema.Boolean),
+  dismissStaleApprovals: Schema.optionalKey(Schema.Boolean),
+  enableMergeWhitelist: Schema.optionalKey(Schema.Boolean),
+  mergeWhitelistUsernames: Schema.optionalKey(Schema.Array(Schema.String)),
   createdAt: Schema.String,
   updatedAt: Schema.String,
 });

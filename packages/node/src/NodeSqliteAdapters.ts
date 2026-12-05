@@ -1,11 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import type {
-  D1DatabaseLike,
-  D1PreparedStatementLike,
-  SqlStorageLike,
-} from "@effect-forge/cloudflare";
+import type { D1DatabaseLike, D1PreparedStatementLike, SqlStorageLike } from "@effect-forge/sqlite";
+import { Effect, type Scope } from "effect";
 
 export interface NodeSqliteD1Handle {
   readonly db: D1DatabaseLike;
@@ -106,3 +103,27 @@ export const makeNodeSqliteSqlStorage = (dbPath: string): NodeSqliteSqlStorageHa
     },
   };
 };
+
+/**
+ * Scoped Effect resource wrapping `makeNodeSqliteD1`.
+ * Automatically closes the underlying `DatabaseSync` handle when the enclosing `Scope` closes.
+ */
+export const makeNodeSqliteD1Scoped = (
+  dbPath: string,
+): Effect.Effect<NodeSqliteD1Handle, never, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.sync(() => makeNodeSqliteD1(dbPath)),
+    (handle) => Effect.sync(() => handle.close()),
+  );
+
+/**
+ * Scoped Effect resource wrapping `makeNodeSqliteSqlStorage`.
+ * Automatically closes the underlying `DatabaseSync` handle when the enclosing `Scope` closes.
+ */
+export const makeNodeSqliteSqlStorageScoped = (
+  dbPath: string,
+): Effect.Effect<NodeSqliteSqlStorageHandle, never, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.sync(() => makeNodeSqliteSqlStorage(dbPath)),
+    (handle) => Effect.sync(() => handle.close()),
+  );

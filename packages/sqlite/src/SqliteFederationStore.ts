@@ -1,4 +1,4 @@
-import { ForgeStorageError } from "@effect-forge/core";
+import { ForgeStorageError, nowIso } from "@effect-forge/core";
 import {
   type ActivityPayload,
   FederationStore,
@@ -6,9 +6,9 @@ import {
   type SupportedActivityType,
 } from "@effect-forge/federation";
 import { Effect, Layer } from "effect";
-import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
+import { execSqlStatements, type SqlDatabaseLike } from "./SqlDatabase.js";
 
-export const D1_FEDERATION_SCHEMA_SQL = `
+export const SQLITE_FEDERATION_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS federation_inbox (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL,
@@ -48,22 +48,26 @@ CREATE TABLE IF NOT EXISTS federation_actor_keys (
 );
 `;
 
-const nowIso = () => new Date().toISOString();
+export const D1_FEDERATION_SCHEMA_SQL = SQLITE_FEDERATION_SCHEMA_SQL;
 
-export const migrateD1FederationSchema = (
-  db: D1DatabaseLike,
+export const migrateSqliteFederationSchema = (
+  db: SqlDatabaseLike,
 ): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: () => execD1Statements(db, D1_FEDERATION_SCHEMA_SQL),
+    try: () => execSqlStatements(db, SQLITE_FEDERATION_SCHEMA_SQL),
     catch: (cause) =>
-      new ForgeStorageError({ message: "Failed to migrate D1 federation schema", cause }),
+      new ForgeStorageError({ message: "Failed to migrate SQLite federation schema", cause }),
   });
 
-export const makeD1FederationStoreLayer = (db: D1DatabaseLike): Layer.Layer<FederationStore> => {
+export const migrateD1FederationSchema = migrateSqliteFederationSchema;
+
+export const makeSqliteFederationStoreLayer = (
+  db: SqlDatabaseLike,
+): Layer.Layer<FederationStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ForgeStorageError({ message: `D1 federation ${op} failed`, cause }),
+      catch: (cause) => new ForgeStorageError({ message: `SQLite federation ${op} failed`, cause }),
     });
 
   return Layer.succeed(FederationStore, {
@@ -105,13 +109,16 @@ export const makeD1FederationStoreLayer = (db: D1DatabaseLike): Layer.Layer<Fede
       }),
 
     addOutboxActivity: (username, activity) =>
-      query("addOutboxActivity", async () => {
-        await db
-          .prepare(
-            "INSERT INTO federation_outbox (username, activity_json, created_at) VALUES (?, ?, ?)",
-          )
-          .bind(username, JSON.stringify(activity), nowIso())
-          .run();
+      Effect.gen(function* () {
+        const createdAt = yield* nowIso;
+        yield* query("addOutboxActivity", async () => {
+          await db
+            .prepare(
+              "INSERT INTO federation_outbox (username, activity_json, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(username, JSON.stringify(activity), createdAt)
+            .run();
+        });
       }),
 
     listOutboxActivities: (username) =>
@@ -126,13 +133,16 @@ export const makeD1FederationStoreLayer = (db: D1DatabaseLike): Layer.Layer<Fede
       }),
 
     addFollower: (target, follower) =>
-      query("addFollower", async () => {
-        await db
-          .prepare(
-            "INSERT OR IGNORE INTO federation_followers (target, follower, created_at) VALUES (?, ?, ?)",
-          )
-          .bind(target, follower, nowIso())
-          .run();
+      Effect.gen(function* () {
+        const createdAt = yield* nowIso;
+        yield* query("addFollower", async () => {
+          await db
+            .prepare(
+              "INSERT OR IGNORE INTO federation_followers (target, follower, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(target, follower, createdAt)
+            .run();
+        });
       }),
 
     listFollowers: (target) =>
@@ -147,13 +157,16 @@ export const makeD1FederationStoreLayer = (db: D1DatabaseLike): Layer.Layer<Fede
       }),
 
     addStar: (repoTarget, actor) =>
-      query("addStar", async () => {
-        await db
-          .prepare(
-            "INSERT OR IGNORE INTO federation_stars (repo_target, actor, created_at) VALUES (?, ?, ?)",
-          )
-          .bind(repoTarget, actor, nowIso())
-          .run();
+      Effect.gen(function* () {
+        const createdAt = yield* nowIso;
+        yield* query("addStar", async () => {
+          await db
+            .prepare(
+              "INSERT OR IGNORE INTO federation_stars (repo_target, actor, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(repoTarget, actor, createdAt)
+            .run();
+        });
       }),
 
     listStars: (repoTarget) =>
@@ -168,17 +181,20 @@ export const makeD1FederationStoreLayer = (db: D1DatabaseLike): Layer.Layer<Fede
       }),
 
     setActorPublicKey: (username, publicKeyPem) =>
-      query("setActorPublicKey", async () => {
-        await db
-          .prepare(
-            `INSERT INTO federation_actor_keys (username, public_key_pem, updated_at)
-             VALUES (?, ?, ?)
-             ON CONFLICT(username) DO UPDATE SET
-               public_key_pem = excluded.public_key_pem,
-               updated_at = excluded.updated_at`,
-          )
-          .bind(username, publicKeyPem, nowIso())
-          .run();
+      Effect.gen(function* () {
+        const updatedAt = yield* nowIso;
+        yield* query("setActorPublicKey", async () => {
+          await db
+            .prepare(
+              `INSERT INTO federation_actor_keys (username, public_key_pem, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(username) DO UPDATE SET
+                 public_key_pem = excluded.public_key_pem,
+                 updated_at = excluded.updated_at`,
+            )
+            .bind(username, publicKeyPem, updatedAt)
+            .run();
+        });
       }),
 
     getActorPublicKey: (username) =>
@@ -193,3 +209,5 @@ export const makeD1FederationStoreLayer = (db: D1DatabaseLike): Layer.Layer<Fede
       }),
   });
 };
+
+export const makeD1FederationStoreLayer = makeSqliteFederationStoreLayer;

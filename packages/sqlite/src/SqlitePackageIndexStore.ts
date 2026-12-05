@@ -1,9 +1,9 @@
-import { ForgeStorageError } from "@effect-forge/core";
+import { ForgeStorageError, nowIso } from "@effect-forge/core";
 import { type NpmPackument, PackageIndexStore } from "@effect-forge/registry";
 import { Effect, Layer } from "effect";
-import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
+import { execSqlStatements, type SqlDatabaseLike } from "./SqlDatabase.js";
 
-export const D1_PACKAGE_INDEX_SCHEMA_SQL = `
+export const SQLITE_PACKAGE_INDEX_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS npm_packages (
   owner TEXT NOT NULL COLLATE NOCASE,
   pkg_name TEXT NOT NULL,
@@ -13,24 +13,27 @@ CREATE TABLE IF NOT EXISTS npm_packages (
 );
 `;
 
-const nowIso = () => new Date().toISOString();
+export const D1_PACKAGE_INDEX_SCHEMA_SQL = SQLITE_PACKAGE_INDEX_SCHEMA_SQL;
 
-export const migrateD1PackageIndexSchema = (
-  db: D1DatabaseLike,
+export const migrateSqlitePackageIndexSchema = (
+  db: SqlDatabaseLike,
 ): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: () => execD1Statements(db, D1_PACKAGE_INDEX_SCHEMA_SQL),
+    try: () => execSqlStatements(db, SQLITE_PACKAGE_INDEX_SCHEMA_SQL),
     catch: (cause) =>
-      new ForgeStorageError({ message: "Failed to migrate D1 package index schema", cause }),
+      new ForgeStorageError({ message: "Failed to migrate SQLite package index schema", cause }),
   });
 
-export const makeD1PackageIndexStoreLayer = (
-  db: D1DatabaseLike,
+export const migrateD1PackageIndexSchema = migrateSqlitePackageIndexSchema;
+
+export const makeSqlitePackageIndexStoreLayer = (
+  db: SqlDatabaseLike,
 ): Layer.Layer<PackageIndexStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ForgeStorageError({ message: `D1 package index ${op} failed`, cause }),
+      catch: (cause) =>
+        new ForgeStorageError({ message: `SQLite package index ${op} failed`, cause }),
     });
 
   return Layer.succeed(PackageIndexStore, {
@@ -47,17 +50,20 @@ export const makeD1PackageIndexStoreLayer = (
       }),
 
     putPackument: (owner, pkgName, packument) =>
-      query("putPackument", async () => {
-        await db
-          .prepare(
-            `INSERT INTO npm_packages (owner, pkg_name, packument_json, updated_at)
-             VALUES (?, ?, ?, ?)
-             ON CONFLICT(owner, pkg_name) DO UPDATE SET
-               packument_json = excluded.packument_json,
-               updated_at = excluded.updated_at`,
-          )
-          .bind(owner, pkgName, JSON.stringify(packument), nowIso())
-          .run();
+      Effect.gen(function* () {
+        const updatedAt = yield* nowIso;
+        yield* query("putPackument", async () => {
+          await db
+            .prepare(
+              `INSERT INTO npm_packages (owner, pkg_name, packument_json, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT(owner, pkg_name) DO UPDATE SET
+                 packument_json = excluded.packument_json,
+                 updated_at = excluded.updated_at`,
+            )
+            .bind(owner, pkgName, JSON.stringify(packument), updatedAt)
+            .run();
+        });
       }),
 
     listPackages: (owner) =>
@@ -72,3 +78,5 @@ export const makeD1PackageIndexStoreLayer = (
       }),
   });
 };
+
+export const makeD1PackageIndexStoreLayer = makeSqlitePackageIndexStoreLayer;

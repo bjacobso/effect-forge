@@ -11,14 +11,16 @@ import {
   EnvironmentStore,
   ForgeNotFoundError,
   ForgeStorageError,
+  nextId,
+  nowIso,
   type SecretMetadata,
   SecretsKey,
   SecretsStore,
 } from "@effect-forge/core";
 import { Effect, Layer, Option } from "effect";
-import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
+import { execSqlStatements, type SqlDatabaseLike } from "./SqlDatabase.js";
 
-export const D1_FACTORY_SCHEMA_SQL = `
+export const SQLITE_FACTORY_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS repo_secrets (
   id TEXT PRIMARY KEY,
   repo_id TEXT NOT NULL,
@@ -69,8 +71,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 );
 `;
 
-const nowIso = () => new Date().toISOString();
-const newId = () => globalThis.crypto.randomUUID();
+export const D1_FACTORY_SCHEMA_SQL = SQLITE_FACTORY_SCHEMA_SQL;
 
 const normalizeEnvScope = (environment?: string | null): string =>
   environment ? environment.trim().toLowerCase() : "";
@@ -120,17 +121,19 @@ const mapAuditLog = (row: Record<string, unknown>): AuditLogEntry => ({
   createdAt: String(row.created_at),
 });
 
-export const migrateD1FactorySchema = (
-  db: D1DatabaseLike,
+export const migrateSqliteFactorySchema = (
+  db: SqlDatabaseLike,
 ): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: () => execD1Statements(db, D1_FACTORY_SCHEMA_SQL),
+    try: () => execSqlStatements(db, SQLITE_FACTORY_SCHEMA_SQL),
     catch: (cause) =>
-      new ForgeStorageError({ message: "Failed to migrate D1 factory schema", cause }),
+      new ForgeStorageError({ message: "Failed to migrate SQLite factory schema", cause }),
   });
 
-export const makeD1SecretsStoreLayer = (
-  db: D1DatabaseLike,
+export const migrateD1FactorySchema = migrateSqliteFactorySchema;
+
+export const makeSqliteSecretsStoreLayer = (
+  db: SqlDatabaseLike,
   keyMaterial?: string,
 ): Layer.Layer<SecretsStore> =>
   Layer.effect(
@@ -144,7 +147,8 @@ export const makeD1SecretsStoreLayer = (
       const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
         Effect.tryPromise({
           try: fn,
-          catch: (cause) => new ForgeStorageError({ message: `D1 secrets ${op} failed`, cause }),
+          catch: (cause) =>
+            new ForgeStorageError({ message: `SQLite secrets ${op} failed`, cause }),
         });
 
       return {
@@ -161,9 +165,10 @@ export const makeD1SecretsStoreLayer = (
                 .first(),
             );
             const encrypted = yield* encryptSecret(input.value, effectiveKey);
-            const now = nowIso();
+            const id = existingRow ? String(existingRow.id) : yield* nextId;
+            const now = yield* nowIso;
             const metadata: SecretMetadata = {
-              id: existingRow ? String(existingRow.id) : newId(),
+              id,
               repoId: input.repoId,
               name: input.name,
               environment: envValue,
@@ -258,11 +263,16 @@ export const makeD1SecretsStoreLayer = (
     }),
   );
 
-export const makeD1EnvironmentStoreLayer = (db: D1DatabaseLike): Layer.Layer<EnvironmentStore> => {
+export const makeD1SecretsStoreLayer = makeSqliteSecretsStoreLayer;
+
+export const makeSqliteEnvironmentStoreLayer = (
+  db: SqlDatabaseLike,
+): Layer.Layer<EnvironmentStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ForgeStorageError({ message: `D1 environments ${op} failed`, cause }),
+      catch: (cause) =>
+        new ForgeStorageError({ message: `SQLite environments ${op} failed`, cause }),
     });
 
   return Layer.succeed(EnvironmentStore, {
@@ -275,13 +285,15 @@ export const makeD1EnvironmentStoreLayer = (db: D1DatabaseLike): Layer.Layer<Env
             .first(),
         );
         const existing = existingRow ? mapEnvironment(existingRow) : undefined;
+        const id = existing?.id ?? (yield* nextId);
+        const createdAt = existing?.createdAt ?? (yield* nowIso);
         const env: Environment = {
-          id: existing?.id ?? newId(),
+          id,
           repoId: input.repoId,
           name: existing?.name ?? input.name,
           requireApproval: input.requireApproval ?? existing?.requireApproval ?? false,
           reviewers: input.reviewers ? [...input.reviewers] : (existing?.reviewers ?? []),
-          createdAt: existing?.createdAt ?? nowIso(),
+          createdAt,
         };
         yield* query("upsertEnvironment", () =>
           db
@@ -330,9 +342,10 @@ export const makeD1EnvironmentStoreLayer = (db: D1DatabaseLike): Layer.Layer<Env
 
     createDeployment: (input) =>
       Effect.gen(function* () {
-        const now = nowIso();
+        const id = yield* nextId;
+        const now = yield* nowIso;
         const deployment: Deployment = {
-          id: newId(),
+          id,
           repoId: input.repoId,
           environment: input.environment,
           commitOid: input.commitOid,
@@ -400,12 +413,13 @@ export const makeD1EnvironmentStoreLayer = (db: D1DatabaseLike): Layer.Layer<Env
           });
         }
         const existing = mapDeployment(row);
+        const updatedAt = yield* nowIso;
         const updated: Deployment = {
           ...existing,
           status: patch.status ?? existing.status,
           approvedBy: patch.approvedBy !== undefined ? patch.approvedBy : existing.approvedBy,
           summary: patch.summary ?? existing.summary,
-          updatedAt: nowIso(),
+          updatedAt,
         };
         yield* query("updateDeployment", () =>
           db
@@ -443,25 +457,29 @@ export const makeD1EnvironmentStoreLayer = (db: D1DatabaseLike): Layer.Layer<Env
   });
 };
 
-export const makeD1AuditStoreLayer = (db: D1DatabaseLike): Layer.Layer<AuditStore> => {
+export const makeD1EnvironmentStoreLayer = makeSqliteEnvironmentStoreLayer;
+
+export const makeSqliteAuditStoreLayer = (db: SqlDatabaseLike): Layer.Layer<AuditStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ForgeStorageError({ message: `D1 audit ${op} failed`, cause }),
+      catch: (cause) => new ForgeStorageError({ message: `SQLite audit ${op} failed`, cause }),
     });
 
   return Layer.succeed(AuditStore, {
     record: (input) =>
       Effect.gen(function* () {
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
         const entry: AuditLogEntry = {
-          id: newId(),
+          id,
           repoId: input.repoId,
           actor: input.actor,
           actorType: input.actorType ?? "human",
           action: input.action,
           target: input.target,
           metadata: input.metadata ?? {},
-          createdAt: nowIso(),
+          createdAt,
         };
         yield* query("record", () =>
           db
@@ -493,3 +511,5 @@ export const makeD1AuditStoreLayer = (db: D1DatabaseLike): Layer.Layer<AuditStor
       }),
   });
 };
+
+export const makeD1AuditStoreLayer = makeSqliteAuditStoreLayer;

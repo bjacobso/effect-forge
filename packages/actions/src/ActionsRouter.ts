@@ -1,6 +1,11 @@
-import { Effect, Layer, Stream } from "effect";
+import { Effect, Layer, Schema, Stream } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { type ActionsError, ActionsService, type StepLog } from "./Engine.js";
+import {
+  type ActionsError,
+  ActionsService,
+  ActionsValidationError,
+  type StepLog,
+} from "./Engine.js";
 
 const errorToResponse = (err: ActionsError): HttpServerResponse.HttpServerResponse => {
   switch (err._tag) {
@@ -29,13 +34,57 @@ const handleActions = <R>(
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R> =>
   Effect.catch(eff, (err) => Effect.succeed(errorToResponse(err)));
 
-const readJsonBody = <T extends Record<string, unknown>>(
+const DispatchBodySchema = Schema.Struct({
+  workflow: Schema.optional(Schema.String),
+  yaml: Schema.optional(Schema.String),
+  event: Schema.optional(Schema.String),
+  ref: Schema.optional(Schema.String),
+  sha: Schema.optional(Schema.String),
+  inputs: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  secrets: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+  environment: Schema.optional(Schema.String),
+  requireApproval: Schema.optional(Schema.Boolean),
+  timeoutMs: Schema.optional(Schema.Number),
+  async: Schema.optional(Schema.Boolean),
+});
+
+const ApproveBodySchema = Schema.Struct({
+  approver: Schema.optional(Schema.String),
+});
+
+const decodeJsonBody = <S extends Schema.Top & { readonly DecodingServices: never }>(
   req: HttpServerRequest.HttpServerRequest,
-): Effect.Effect<T, never> =>
-  req.json.pipe(
-    Effect.map((v) => (typeof v === "object" && v !== null ? (v as T) : ({} as T))),
-    Effect.catch(() => Effect.succeed({} as T)),
-  );
+  schema: S,
+  options?: { readonly allowEmpty?: boolean | undefined },
+): Effect.Effect<S["Type"], ActionsValidationError> =>
+  Effect.gen(function* () {
+    const rawText = yield* req.text.pipe(
+      Effect.mapError(() => new ActionsValidationError({ message: "Failed to read request body" })),
+    );
+    let parsed: unknown;
+    if (rawText.trim() === "") {
+      if (options?.allowEmpty) {
+        parsed = {};
+      } else {
+        return yield* Effect.fail(
+          new ActionsValidationError({ message: "Request body cannot be empty" }),
+        );
+      }
+    } else {
+      parsed = yield* Effect.try({
+        try: () => JSON.parse(rawText) as unknown,
+        catch: () => new ActionsValidationError({ message: "Invalid JSON request body" }),
+      });
+    }
+    return yield* Schema.decodeUnknownEffect(schema)(parsed).pipe(
+      Effect.mapError(
+        (err) =>
+          new ActionsValidationError({
+            message: `Invalid request payload: ${String(err)}`,
+          }),
+      ),
+    );
+  });
 
 const queryParam = (req: HttpServerRequest.HttpServerRequest, key: string): string | undefined => {
   const url = new URL(req.url, "http://localhost");
@@ -51,7 +100,7 @@ const formatLogsAsText = (logs: ReadonlyArray<StepLog>): string =>
     .join("\n");
 
 /**
- * Registers Forgejo-compatible Actions API routes onto an Effect `HttpRouter`:
+ * Registers Actions API routes onto an Effect `HttpRouter`:
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs`
  * - `POST /api/v1/repos/:owner/:repo/actions/dispatch`
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId`
@@ -82,19 +131,7 @@ export const ActionsRoutesLive = HttpRouter.use((router) =>
           const params = yield* HttpRouter.params;
           const owner = params.owner ?? "";
           const repo = params.repo ?? "";
-          const body = yield* readJsonBody<{
-            workflow?: string | undefined;
-            yaml?: string | undefined;
-            event?: string | undefined;
-            ref?: string | undefined;
-            sha?: string | undefined;
-            inputs?: Record<string, string> | undefined;
-            secrets?: Record<string, string> | undefined;
-            environment?: string | undefined;
-            requireApproval?: boolean | undefined;
-            timeoutMs?: number | undefined;
-            async?: boolean | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, DispatchBodySchema, { allowEmpty: true });
 
           const run = yield* actions.dispatch({
             owner,
@@ -139,7 +176,7 @@ export const ActionsRoutesLive = HttpRouter.use((router) =>
           const repo = params.repo ?? "";
           const runId = params.runId ?? "";
           yield* actions.getRun(owner, repo, runId);
-          const body = yield* readJsonBody<{ approver?: string | undefined }>(req);
+          const body = yield* decodeJsonBody(req, ApproveBodySchema, { allowEmpty: true });
           const approver = body.approver?.trim() || "admin";
           const approved = yield* actions.approveRun(runId, approver);
           return HttpServerResponse.jsonUnsafe(approved);

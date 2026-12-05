@@ -1,49 +1,88 @@
 import * as path from "node:path";
 import {
+  ActionsGitEventBusSubscriptionLive,
   ActionsRoutesLive,
-  ActionsService,
   ActionsServiceLive,
-  makeActionsGitEventDispatcher,
 } from "@effect-forge/actions";
-import {
-  makeD1ActionsStoreLayer,
-  makeD1AuditStoreLayer,
-  makeD1CollaborationStoreLayer,
-  makeD1CommitStatusStoreLayer,
-  makeD1EnvironmentStoreLayer,
-  makeD1FederationStoreLayer,
-  makeD1MetadataStoreLayer,
-  makeD1MultiTenantStoreLayer,
-  makeD1PackageIndexStoreLayer,
-  makeD1SecretsStoreLayer,
-  makeSqlGitRefStoreLayer,
-  migrateAllD1Schemas,
-} from "@effect-forge/cloudflare";
 import {
   ForgeService,
   ForgeServiceLive,
+  hashPassword,
+  HttpWebhookDispatcherLive,
+  InMemoryGitEventBusLive,
   LfsServiceLive,
-  makeMutableGitEventDispatcher,
-  NoopWebhookDispatcherLive,
+  nowUnixSeconds,
   TokenAuthServiceLive,
 } from "@effect-forge/core";
 import { FederationRoutesLive } from "@effect-forge/federation";
 import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
+import { makeForgePublicUrlLayer } from "@effect-forge/http";
 import {
+  makeNodeForgeServerScoped,
   makeNodeFsBlobStoreLayer,
   makeNodeFsGitObjectStoreLayer,
   makeNodeShellStepRunnerLayer,
-  makeNodeSqliteD1,
-  makeNodeSqliteSqlStorage,
-  startNodeForgeServer,
+  makeNodeSqliteD1Scoped,
+  makeNodeSqliteSqlStorageScoped,
 } from "@effect-forge/node";
 import { RegistryRoutesLive } from "@effect-forge/registry";
+import {
+  makeSqlGitRefStoreLayer,
+  makeSqliteActionsStoreLayer,
+  makeSqliteAuditStoreLayer,
+  makeSqliteCollaborationStoreLayer,
+  makeSqliteCommitStatusStoreLayer,
+  makeSqliteEnvironmentStoreLayer,
+  makeSqliteFederationStoreLayer,
+  makeSqliteMetadataStoreLayer,
+  makeSqliteMultiTenantStoreLayer,
+  makeSqlitePackageIndexStoreLayer,
+  makeSqliteSecretsStoreLayer,
+  migrateAllSqliteSchemas,
+} from "@effect-forge/sqlite";
 import { ForgeUiRoutesLive } from "@effect-forge/ui";
-import { Effect, Layer } from "effect";
+import { Console, Effect, Layer } from "effect";
 
 const host = process.env.HOST ?? "127.0.0.1";
 const port = Number.parseInt(process.env.PORT ?? "3000", 10);
 const dataDir = path.resolve(process.env.FORGE_DATA_DIR ?? ".effect-forge");
+const publicUrl = process.env.FORGE_PUBLIC_URL;
+const useFactoryApi = process.env.FORGE_FACTORY_API === "true";
+
+const bootstrapEnvUsers = Effect.gen(function* () {
+  const forge = yield* ForgeService;
+
+  const ensureUser = (username: string, password: string, isAdmin: boolean) =>
+    Effect.gen(function* () {
+      const passwordHash = yield* hashPassword(password);
+      const existing = yield* forge.getUser(username).pipe(Effect.result);
+      if (existing._tag === "Success") {
+        yield* forge.updateUser(username, { passwordHash }).pipe(Effect.ignore);
+      } else {
+        yield* forge
+          .createUser({
+            username,
+            email: `${username}@effect-forge.local`,
+            displayName: username,
+            isAdmin,
+            passwordHash,
+          })
+          .pipe(Effect.ignore);
+      }
+    });
+
+  const adminUser = process.env.FORGE_ADMIN_USER;
+  const adminPassword = process.env.FORGE_ADMIN_PASSWORD;
+  if (adminUser && adminPassword) {
+    yield* ensureUser(adminUser, adminPassword, true);
+  }
+
+  const botUser = process.env.FORGE_BOT_USER;
+  const botPassword = process.env.FORGE_BOT_PASSWORD;
+  if (botUser && botPassword) {
+    yield* ensureUser(botUser, botPassword, false);
+  }
+});
 
 const DEMO_WORKFLOW_YAML = `name: Validate Repo
 on: [push, pull_request]
@@ -67,7 +106,7 @@ const seedDemoData = Effect.gen(function* () {
     return;
   }
 
-  const nowSec = Math.floor(Date.now() / 1000);
+  const nowSec = yield* nowUnixSeconds;
   const author = {
     name: "Ben Jacobson",
     email: "ben@effect-forge.local",
@@ -198,111 +237,130 @@ const seedDemoData = Effect.gen(function* () {
   });
 });
 
-const start = async () => {
-  const d1Handle = makeNodeSqliteD1(path.join(dataDir, "forge.db"));
-  const refsHandle = makeNodeSqliteSqlStorage(path.join(dataDir, "refs.db"));
+const waitForShutdownSignal = Effect.callback<void>((resume) => {
+  const onSignal = () => {
+    resume(Effect.void);
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  return Effect.sync(() => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  });
+});
 
-  await Effect.runPromise(migrateAllD1Schemas(d1Handle.db));
+const main = Effect.scoped(
+  Effect.gen(function* () {
+    const dbHandle = yield* makeNodeSqliteD1Scoped(path.join(dataDir, "forge.db"));
+    const refsHandle = yield* makeNodeSqliteSqlStorageScoped(path.join(dataDir, "refs.db"));
 
-  const metadataLayer = makeD1MetadataStoreLayer(d1Handle.db);
-  const collabLayer = makeD1CollaborationStoreLayer(d1Handle.db);
-  const multiTenantLayer = makeD1MultiTenantStoreLayer(d1Handle.db);
-  const commitStatusLayer = makeD1CommitStatusStoreLayer(d1Handle.db);
-  const actionsStoreLayer = makeD1ActionsStoreLayer(d1Handle.db);
-  const packageIndexLayer = makeD1PackageIndexStoreLayer(d1Handle.db);
-  const federationStoreLayer = makeD1FederationStoreLayer(d1Handle.db);
-  const secretsStoreLayer = makeD1SecretsStoreLayer(d1Handle.db, process.env.FORGE_SECRETS_KEY);
-  const environmentStoreLayer = makeD1EnvironmentStoreLayer(d1Handle.db);
-  const auditStoreLayer = makeD1AuditStoreLayer(d1Handle.db);
+    yield* migrateAllSqliteSchemas(dbHandle.db);
 
-  const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
-  const gitBackendLayer = PureTsGitBackendLive.pipe(
-    Layer.provide(
-      Layer.merge(
-        makeNodeFsGitObjectStoreLayer(path.join(dataDir, "objects")),
-        makeSqlGitRefStoreLayer(refsHandle.storage),
-      ),
-    ),
-  );
-  const authLayer = TokenAuthServiceLive.pipe(Layer.provide(metadataLayer));
-  const lfsLayer = LfsServiceLive.pipe(Layer.provide(blobLayer));
-  const actionsLayer = ActionsServiceLive.pipe(
-    Layer.provide(Layer.merge(makeNodeShellStepRunnerLayer(), actionsStoreLayer)),
-  );
+    const metadataLayer = makeSqliteMetadataStoreLayer(dbHandle.db);
+    const collabLayer = makeSqliteCollaborationStoreLayer(dbHandle.db);
+    const multiTenantLayer = makeSqliteMultiTenantStoreLayer(dbHandle.db);
+    const commitStatusLayer = makeSqliteCommitStatusStoreLayer(dbHandle.db);
+    const actionsStoreLayer = makeSqliteActionsStoreLayer(dbHandle.db);
+    const packageIndexLayer = makeSqlitePackageIndexStoreLayer(dbHandle.db);
+    const federationStoreLayer = makeSqliteFederationStoreLayer(dbHandle.db);
+    const secretsStoreLayer = makeSqliteSecretsStoreLayer(
+      dbHandle.db,
+      process.env.FORGE_SECRETS_KEY,
+    );
+    const environmentStoreLayer = makeSqliteEnvironmentStoreLayer(dbHandle.db);
+    const auditStoreLayer = makeSqliteAuditStoreLayer(dbHandle.db);
 
-  const mutableDispatcher = makeMutableGitEventDispatcher();
-
-  const forgeServiceLayer = ForgeServiceLive.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        metadataLayer,
-        collabLayer,
-        multiTenantLayer,
-        commitStatusLayer,
-        secretsStoreLayer,
-        environmentStoreLayer,
-        auditStoreLayer,
-        mutableDispatcher.layer,
-        gitBackendLayer,
-        NoopWebhookDispatcherLive,
-        authLayer,
-        blobLayer,
-      ),
-    ),
-  );
-
-  const appLayer = Layer.mergeAll(
-    forgeServiceLayer,
-    actionsLayer,
-    gitBackendLayer,
-    lfsLayer,
-    authLayer,
-    blobLayer,
-    multiTenantLayer,
-  ).pipe(
-    Layer.tap((ctx) =>
-      Effect.gen(function* () {
-        const forge = yield* ForgeService;
-        const actions = yield* ActionsService;
-        mutableDispatcher.setDispatcher(makeActionsGitEventDispatcher(actions, forge));
-        yield* seedDemoData;
-      }).pipe(
-        Effect.provide(ctx),
-        Effect.catch((err) =>
-          Effect.sync(() => console.error("Failed to initialize local app:", err)),
+    const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
+    const gitBackendLayer = PureTsGitBackendLive.pipe(
+      Layer.provide(
+        Layer.merge(
+          makeNodeFsGitObjectStoreLayer(path.join(dataDir, "objects")),
+          makeSqlGitRefStoreLayer(refsHandle.storage),
         ),
       ),
-    ),
-  );
+    );
+    const authLayer = TokenAuthServiceLive.pipe(Layer.provide(metadataLayer));
+    const lfsLayer = LfsServiceLive.pipe(Layer.provide(blobLayer));
+    const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(metadataLayer));
+    const eventBusLayer = InMemoryGitEventBusLive;
+    const actionsLayer = ActionsServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(makeNodeShellStepRunnerLayer(), actionsStoreLayer, webhookLayer),
+      ),
+    );
 
-  const extraRoutes = Layer.mergeAll(
-    ForgeUiRoutesLive,
-    ActionsRoutesLive.pipe(Layer.provide(actionsLayer)),
-    RegistryRoutesLive.pipe(Layer.provide(Layer.merge(blobLayer, packageIndexLayer))),
-    FederationRoutesLive.pipe(Layer.provide(federationStoreLayer)),
-  );
+    const forgeServiceLayer = ForgeServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          metadataLayer,
+          collabLayer,
+          multiTenantLayer,
+          commitStatusLayer,
+          secretsStoreLayer,
+          environmentStoreLayer,
+          auditStoreLayer,
+          eventBusLayer,
+          gitBackendLayer,
+          webhookLayer,
+          authLayer,
+          blobLayer,
+        ),
+      ),
+    );
 
-  const server = await startNodeForgeServer(appLayer, { host, port, extraRoutes });
+    const baseAppLayer = Layer.mergeAll(
+      forgeServiceLayer,
+      actionsLayer,
+      eventBusLayer,
+      gitBackendLayer,
+      lfsLayer,
+      authLayer,
+      blobLayer,
+      multiTenantLayer,
+      ...(publicUrl ? [makeForgePublicUrlLayer(publicUrl)] : []),
+    );
 
-  console.log("");
-  console.log("Effect Forge local dev server is running (persistent on disk)!");
-  console.log(`  Data dir:   ${dataDir}`);
-  console.log(`  Web UI:     ${server.url}`);
-  console.log(`  Demo repo:  ${server.url}/ben/effect-forge-demo`);
-  console.log(`  Actions UI: ${server.url}/ben/effect-forge-demo/actions`);
-  console.log(`  REST API:   ${server.url}/api/v1/version`);
-  console.log(`  Git clone:  git clone ${server.url}/ben/effect-forge-demo.git`);
-  console.log("");
+    const appLayer = Layer.merge(
+      baseAppLayer,
+      ActionsGitEventBusSubscriptionLive.pipe(Layer.provide(baseAppLayer)),
+    ).pipe(
+      Layer.tap((ctx) =>
+        Effect.gen(function* () {
+          yield* bootstrapEnvUsers;
+          yield* seedDemoData;
+        }).pipe(
+          Effect.provide(ctx),
+          Effect.catch((err) => Console.error("Failed to bootstrap/seed local app:", err)),
+        ),
+      ),
+    );
 
-  const shutdown = async () => {
-    await server.close();
-    d1Handle.close();
-    refsHandle.close();
-    process.exit(0);
-  };
+    const extraRoutes = Layer.mergeAll(
+      ForgeUiRoutesLive,
+      ActionsRoutesLive.pipe(Layer.provide(actionsLayer)),
+      RegistryRoutesLive.pipe(Layer.provide(Layer.merge(blobLayer, packageIndexLayer))),
+      FederationRoutesLive.pipe(Layer.provide(federationStoreLayer)),
+    );
 
-  process.once("SIGINT", () => void shutdown());
-  process.once("SIGTERM", () => void shutdown());
-};
+    const server = yield* makeNodeForgeServerScoped(appLayer, {
+      host,
+      port,
+      extraRoutes,
+      useFactoryApi,
+    });
 
-await start();
+    yield* Console.log("");
+    yield* Console.log("Effect Forge local dev server is running (persistent on disk)!");
+    yield* Console.log(`  Data dir:   ${dataDir}`);
+    yield* Console.log(`  Web UI:     ${server.url}`);
+    yield* Console.log(`  Demo repo:  ${server.url}/ben/effect-forge-demo`);
+    yield* Console.log(`  Actions UI: ${server.url}/ben/effect-forge-demo/actions`);
+    yield* Console.log(`  REST API:   ${server.url}/api/v1/version`);
+    yield* Console.log(`  Git clone:  git clone ${server.url}/ben/effect-forge-demo.git`);
+    yield* Console.log("");
+
+    yield* waitForShutdownSignal;
+  }),
+);
+
+await Effect.runPromise(main);
