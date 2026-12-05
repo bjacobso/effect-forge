@@ -16,7 +16,7 @@ import {
   makeD1MetadataStoreLayer,
   makeSqlGitRefStoreLayer,
   migrateAllD1Schemas,
-} from "@effect-forge/cloudflare";
+} from "@effect-forge/sqlite";
 import {
   ForgeService,
   ForgeServiceLive,

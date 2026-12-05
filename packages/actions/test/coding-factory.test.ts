@@ -2,9 +2,12 @@ import {
   ForgeService,
   ForgeServiceLive,
   GitEventDispatcher,
+  InMemoryGitEventBusLive,
   InMemoryMetadataStoreLive,
   makeMutableGitEventDispatcher,
   NoopWebhookDispatcherLive,
+  WebhookDispatcher,
+  type WebhookEvent,
 } from "@effect-forge/core";
 import {
   InMemoryGitObjectStoreLive,
@@ -18,10 +21,13 @@ import {
   ActionsService,
   ActionsServiceLive,
   ActionsStore,
+  makeActionsConcurrencyLayer,
   makeActionsGitEventDispatcher,
   makeEffectStepRunnerLayer,
   makeHttpSandboxStepRunnerLayer,
   makeInMemoryActionsStore,
+  StepRunner,
+  subscribeActionsToGitEventBus,
 } from "../src/index.js";
 
 const VALIDATE_JSON_WORKFLOW = `
@@ -316,8 +322,11 @@ jobs:
     expect(result.runsAfterProvision).toHaveLength(1);
     const firstRun = result.runsAfterProvision[0]!;
     expect(firstRun.status).toBe("success");
+    expect(firstRun.workflowId).toBe("validate.yml");
+    expect(typeof firstRun.durationNs).toBe("number");
+    expect(firstRun.jobs[0]?.id).toBeTruthy();
     expect(result.statusesAfterProvision).toHaveLength(1);
-    expect(result.statusesAfterProvision[0]?.context).toBe("actions/Validate JSON");
+    expect(result.statusesAfterProvision[0]?.context).toBe("Validate JSON / validate (push)");
     expect(result.statusesAfterProvision[0]?.state).toBe("success");
     expect(result.statusesAfterProvision[0]?.targetUrl).toBe(
       `/acme/sf-config/actions/runs/${firstRun.id}`,
@@ -373,5 +382,139 @@ jobs:
 
     expect(statuses).toHaveLength(1);
     expect(statuses[0]?.state).toBe("success");
+  });
+
+  it("supports workflow/job status contexts, pull_request_sync, getJobLogs, listRunsByHeadSha, shared job workspaceId, concurrency, and action_run webhooks", async () => {
+    const webhooks: Array<WebhookEvent> = [];
+    const seenWorkspaceIds: Array<string> = [];
+    const completedWorkspaces: Array<string> = [];
+
+    const webhookLayer = Layer.succeed(WebhookDispatcher, {
+      dispatch: (evt) =>
+        Effect.sync(() => {
+          webhooks.push(evt);
+        }),
+    });
+
+    const trackingRunner = Layer.succeed(StepRunner, {
+      runStep: (ctx) =>
+        Effect.gen(function* () {
+          if (ctx.workspaceId) {
+            seenWorkspaceIds.push(ctx.workspaceId);
+          }
+          yield* ctx.log(`step:${ctx.step.uses ?? ctx.step.run ?? ""}`);
+          return { exitCode: 0 };
+        }),
+      onJobComplete: (ctx) =>
+        Effect.sync(() => {
+          completedWorkspaces.push(ctx.workspaceId);
+        }),
+    });
+
+    const gitLayer = PureTsGitBackendLive.pipe(
+      Layer.provide(Layer.merge(InMemoryGitObjectStoreLive, InMemoryGitRefStoreLive)),
+    );
+    const busLayer = InMemoryGitEventBusLive;
+    const forgeLayer = ForgeServiceLive.pipe(
+      Layer.provide(Layer.mergeAll(InMemoryMetadataStoreLive, gitLayer, webhookLayer, busLayer)),
+    );
+    const actionsLayer = ActionsServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(trackingRunner, webhookLayer, forgeLayer, makeActionsConcurrencyLayer(2)),
+      ),
+    );
+    const fullLayer = Layer.mergeAll(forgeLayer, actionsLayer, busLayer);
+
+    const CI_PR_ONLY_YAML = `
+name: ci
+on: [pull_request]
+jobs:
+  validate:
+    runs-on: host
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check account
+        run: echo ok
+`;
+
+    const result = await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          yield* subscribeActionsToGitEventBus;
+          const forge = yield* ForgeService;
+          const actions = yield* ActionsService;
+
+          yield* forge.createUser({ username: "acme", email: "acme@example.com" });
+          yield* forge.provisionRepo({
+            owner: "acme",
+            name: "acct",
+            files: {
+              ".forgejo/workflows/ci.yml": CI_PR_ONLY_YAML,
+              "account.json": '{"ok":true}',
+            },
+          });
+
+          // Create feature branch via commitFiles + open PR
+          const prCommit1 = yield* forge.commitFiles("acme", "acct", {
+            branch: "feat/update",
+            message: "Initial PR change",
+            author: { name: "Acme", email: "acme@example.com" },
+            files: {
+              ".forgejo/workflows/ci.yml": CI_PR_ONLY_YAML,
+              "account.json": '{"ok":true,"v":1}',
+            },
+          });
+          yield* forge.createPullRequest("acme", "acct", {
+            title: "Update account",
+            headRef: "feat/update",
+            baseRef: "main",
+            authorUsername: "acme",
+          });
+
+          // Push a second commit to the open PR branch -> pull_request_sync!
+          const prCommit2 = yield* forge.commitFiles("acme", "acct", {
+            branch: "feat/update",
+            message: "Second PR change",
+            author: { name: "Acme", email: "acme@example.com" },
+            files: { "account.json": '{"ok":true,"v":2}' },
+          });
+
+          const runsForCommit2 = yield* actions.listRunsByHeadSha("acme", "acct", prCommit2);
+          const statusesForCommit2 = yield* forge.listCommitStatuses("acme", "acct", prCommit2);
+          const jobId = runsForCommit2[0]?.jobs[0]?.id ?? "";
+          const jobLogs = yield* actions.getJobLogs(jobId);
+
+          return { prCommit1, prCommit2, runsForCommit2, statusesForCommit2, jobLogs };
+        }),
+      ).pipe(Effect.provide(fullLayer)),
+    );
+
+    expect(result.runsForCommit2).toHaveLength(1);
+    const run = result.runsForCommit2[0]!;
+    expect(run.workflowId).toBe("ci.yml");
+    expect(run.event).toBe("pull_request");
+    expect(typeof run.durationNs).toBe("number");
+    expect(result.statusesForCommit2[0]?.context).toBe("ci / validate (pull_request)");
+    expect(result.statusesForCommit2[0]?.state).toBe("success");
+    expect(result.jobLogs.some((l) => l.message === "step:actions/checkout@v4")).toBe(true);
+    expect(result.jobLogs.some((l) => l.message === "step:echo ok")).toBe(true);
+
+    // Both steps in a job received the exact same workspaceId, and onJobComplete fired
+    expect(seenWorkspaceIds.length).toBeGreaterThanOrEqual(4);
+    expect(seenWorkspaceIds[0]).toBe(seenWorkspaceIds[1]);
+    expect(completedWorkspaces.length).toBeGreaterThanOrEqual(2);
+
+    // Webhook action_run_success emitted with run.repository.name and run.event_payload string
+    const actionHooks = webhooks.filter((w) => w.event === "action_run_success");
+    expect(actionHooks.length).toBeGreaterThanOrEqual(2);
+    const runPayload = actionHooks[0]?.payload["run"] as {
+      repository?: { name?: string };
+      event_payload?: string;
+    };
+    expect(runPayload?.repository?.name).toBe("acct");
+    expect(typeof runPayload?.event_payload).toBe("string");
+    expect(JSON.parse(runPayload.event_payload ?? "{}")).toMatchObject({
+      repository: { name: "acct" },
+    });
   });
 });

@@ -16,8 +16,11 @@
   "dependencies": {
     "@effect-forge/actions": "workspace:*",
     "@effect-forge/core": "workspace:*",
-    "@effect-forge/federation": "workspace:*",
     "@effect-forge/git": "workspace:*",
+    "@effect-forge/sqlite": "workspace:*"
+  },
+  "devDependencies": {
+    "@effect-forge/federation": "workspace:*",
     "@effect-forge/registry": "workspace:*"
   },
   "peerDependencies": {

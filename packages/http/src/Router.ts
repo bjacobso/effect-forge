@@ -1,14 +1,10 @@
 import {
   type ArchiveFormat,
-  type AuditActorType,
-  type CommitStatusState,
   type ForgeError,
   ForgeService,
-  ForgeValidationError,
   LfsService,
-  type MergeStrategy,
-  type PermissionLevel,
-  type PullRequestReviewState,
+  nowIso,
+  nowUnixSeconds,
 } from "@effect-forge/core";
 import {
   diffCommit,
@@ -26,6 +22,33 @@ import {
   enforceWriteAuth,
   resolveAuthContext,
 } from "./AuthMiddleware.js";
+import {
+  AddCollaboratorBodySchema,
+  AddCommentBodySchema,
+  AddPullRequestReviewBodySchema,
+  ApproveDeploymentBodySchema,
+  CreateDeploymentBodySchema,
+  CreateIssueBodySchema,
+  CreateOrgBodySchema,
+  CreatePullRequestBodySchema,
+  CreateReleaseBodySchema,
+  CreateRepoBodySchema,
+  CreateTeamBodySchema,
+  CreateTokenBodySchema,
+  CreateUserBodySchema,
+  decodeJsonBody,
+  decodeOptionalJsonBody,
+  LfsBatchBodySchema,
+  MergePullRequestBodySchema,
+  ProvisionRepoBodySchema,
+  RollbackDeploymentBodySchema,
+  SetBranchProtectionBodySchema,
+  SetCommitStatusBodySchema,
+  SetSecretBodySchema,
+  UpdateIssueBodySchema,
+  UploadReleaseAssetJsonBodySchema,
+  UpsertEnvironmentBodySchema,
+} from "./RequestSchemas.js";
 
 const errorToResponse = (err: ForgeError): HttpServerResponse.HttpServerResponse => {
   switch (err._tag) {
@@ -74,14 +97,6 @@ const handleForge = <R>(
 ): Effect.Effect<HttpServerResponse.HttpServerResponse, never, R> =>
   Effect.catch(eff, (err) => Effect.succeed(errorToResponse(err)));
 
-const readJsonBody = <T extends Record<string, unknown>>(
-  req: HttpServerRequest.HttpServerRequest,
-): Effect.Effect<T, never> =>
-  req.json.pipe(
-    Effect.map((v) => (typeof v === "object" && v !== null ? (v as T) : ({} as T))),
-    Effect.catch(() => Effect.succeed({} as T)),
-  );
-
 const readBytesBody = (
   req: HttpServerRequest.HttpServerRequest,
 ): Effect.Effect<Uint8Array, never> =>
@@ -120,11 +135,11 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
     yield* router.add(
       "GET",
       "/healthz",
-      Effect.sync(() =>
+      Effect.map(nowIso, (timestamp) =>
         HttpServerResponse.jsonUnsafe({
           status: "ok",
           service: "effect-forge",
-          timestamp: new Date().toISOString(),
+          timestamp,
         }),
       ),
     );
@@ -146,12 +161,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           yield* enforceWriteAuth(req, authCtx);
-          const body = yield* readJsonBody<{
-            username: string;
-            email: string;
-            displayName?: string | undefined;
-            isAdmin?: boolean | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreateUserBodySchema);
           const user = yield* forge.createUser({
             username: body.username,
             email: body.email,
@@ -185,10 +195,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           yield* authenticateRequest(req, false, authCtx);
           const params = yield* HttpRouter.params;
           const user = yield* forge.getUser(params.username ?? "");
-          const body = yield* readJsonBody<{
-            name?: string | undefined;
-            scopes?: ReadonlyArray<string> | undefined;
-          }>(req);
+          const body = yield* decodeOptionalJsonBody(req, CreateTokenBodySchema);
           const minted = yield* authCtx.auth.value.createToken(
             user.id,
             body.name ?? "api-token",
@@ -220,11 +227,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           yield* enforceWriteAuth(req, authCtx);
-          const body = yield* readJsonBody<{
-            name: string;
-            displayName?: string | undefined;
-            description?: string | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreateOrgBodySchema);
           const org = yield* forge.createOrg({
             name: body.name,
             displayName: body.displayName,
@@ -260,11 +263,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
         Effect.gen(function* () {
           yield* enforceWriteAuth(req, authCtx);
           const params = yield* HttpRouter.params;
-          const body = yield* readJsonBody<{
-            name: string;
-            description?: string | undefined;
-            permission?: PermissionLevel | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreateTeamBodySchema);
           const team = yield* forge.createTeam(params.org ?? "", {
             name: body.name,
             description: body.description,
@@ -295,23 +294,8 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           yield* enforceWriteAuth(req, authCtx);
-          const body = yield* readJsonBody<{
-            owner: string;
-            name: string;
-            description?: string | undefined;
-            defaultBranch?: string | undefined;
-            isPrivate?: boolean | undefined;
-            files?: Readonly<Record<string, string>> | undefined;
-            author?:
-              | {
-                  name: string;
-                  email: string;
-                  timestamp?: number | undefined;
-                  timezone?: string | undefined;
-                }
-              | undefined;
-            commitMessage?: string | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, ProvisionRepoBodySchema);
+          const timestamp = yield* nowUnixSeconds;
           const result = yield* forge.provisionRepo({
             owner: body.owner,
             name: body.name,
@@ -323,7 +307,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
               ? {
                   name: body.author.name,
                   email: body.author.email,
-                  timestamp: body.author.timestamp ?? Math.floor(Date.now() / 1000),
+                  timestamp: body.author.timestamp ?? timestamp,
                   timezone: body.author.timezone ?? "+0000",
                 }
               : undefined,
@@ -338,14 +322,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
       handleForge(
         Effect.gen(function* () {
           yield* enforceWriteAuth(req, authCtx);
-          const body = yield* readJsonBody<{
-            owner: string;
-            name: string;
-            description?: string | undefined;
-            defaultBranch?: string | undefined;
-            isPrivate?: boolean | undefined;
-            autoInit?: boolean | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreateRepoBodySchema);
           const repo = yield* forge.createRepo(body);
           return HttpServerResponse.jsonUnsafe(repo, { status: 201 });
         }),
@@ -399,12 +376,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            context: string;
-            state: CommitStatusState;
-            description?: string | undefined;
-            targetUrl?: string | null | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, SetCommitStatusBodySchema);
           const status = yield* forge.setCommitStatus(owner, repoName, params.oid ?? "", body);
           return HttpServerResponse.jsonUnsafe(status, { status: 201 });
         }),
@@ -553,11 +525,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            branchPattern: string;
-            requireApprovals?: number | undefined;
-            allowForcePush?: boolean | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, SetBranchProtectionBodySchema);
           const rule = yield* forge.setBranchProtection(owner, repoName, body);
           return HttpServerResponse.jsonUnsafe(rule);
         }),
@@ -587,9 +555,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            permission?: PermissionLevel | undefined;
-          }>(req);
+          const body = yield* decodeOptionalJsonBody(req, AddCollaboratorBodySchema);
           const collaborator = yield* forge.addCollaborator(
             owner,
             repoName,
@@ -624,14 +590,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            tagName: string;
-            title: string;
-            body?: string | undefined;
-            draft?: boolean | undefined;
-            prerelease?: boolean | undefined;
-            authorUsername: string;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreateReleaseBodySchema);
           const release = yield* forge.createRelease(owner, repoName, body);
           return HttpServerResponse.jsonUnsafe(release, { status: 201 });
         }),
@@ -660,16 +619,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
             return HttpServerResponse.jsonUnsafe(asset, { status: 201 });
           }
 
-          const body = yield* readJsonBody<{
-            name?: string | undefined;
-            contentType?: string | undefined;
-            content?: string | undefined;
-          }>(req);
-          if (!body.name) {
-            return yield* new ForgeValidationError({
-              message: "Release asset name is required (pass ?name=... query parameter)",
-            });
-          }
+          const body = yield* decodeJsonBody(req, UploadReleaseAssetJsonBodySchema);
           const data = new TextEncoder().encode(body.content ?? "");
           const asset = yield* forge.uploadReleaseAsset(owner, repoName, releaseId, {
             name: body.name,
@@ -732,17 +682,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const secretName = params.name ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            value?: string | undefined;
-            environment?: string | null | undefined;
-            actor?: string | undefined;
-            actorType?: AuditActorType | undefined;
-          }>(req);
-          if (typeof body.value !== "string") {
-            return yield* new ForgeValidationError({
-              message: "Secret value must be a string",
-            });
-          }
+          const body = yield* decodeJsonBody(req, SetSecretBodySchema);
           const meta = yield* forge.setSecret(owner, repoName, secretName, body.value, {
             environment: body.environment,
             actor:
@@ -794,10 +734,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const envName = params.envName ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            requireApproval?: boolean | undefined;
-            reviewers?: ReadonlyArray<string> | undefined;
-          }>(req);
+          const body = yield* decodeOptionalJsonBody(req, UpsertEnvironmentBodySchema);
           const env = yield* forge.upsertEnvironment(owner, repoName, {
             name: envName,
             requireApproval: body.requireApproval,
@@ -832,14 +769,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            environment: string;
-            ref?: string | undefined;
-            commitOid?: string | undefined;
-            requestedBy?: string | undefined;
-            actorType?: AuditActorType | undefined;
-            summary?: string | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreateDeploymentBodySchema);
           const deployment = yield* forge.createDeployment(owner, repoName, {
             environment: body.environment,
             ref: body.ref,
@@ -864,10 +794,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const id = params.id ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            approver?: string | undefined;
-            summary?: string | undefined;
-          }>(req);
+          const body = yield* decodeOptionalJsonBody(req, ApproveDeploymentBodySchema);
           const approver =
             body.approver ??
             Option.map(maybeUser, (u) => u.username).pipe(Option.getOrElse(() => "admin"));
@@ -892,10 +819,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const id = params.id ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            actor?: string | undefined;
-            summary?: string | undefined;
-          }>(req);
+          const body = yield* decodeOptionalJsonBody(req, RollbackDeploymentBodySchema);
           const actor =
             body.actor ??
             Option.map(maybeUser, (u) => u.username).pipe(Option.getOrElse(() => "admin"));
@@ -956,12 +880,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            title: string;
-            body?: string | undefined;
-            authorUsername: string;
-            labels?: ReadonlyArray<string> | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreateIssueBodySchema);
           const issue = yield* forge.createIssue(owner, repoName, body);
           return HttpServerResponse.jsonUnsafe(issue, { status: 201 });
         }),
@@ -994,12 +913,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            title?: string | undefined;
-            body?: string | undefined;
-            state?: "open" | "closed" | undefined;
-            labels?: ReadonlyArray<string> | undefined;
-          }>(req);
+          const body = yield* decodeOptionalJsonBody(req, UpdateIssueBodySchema);
           const issue = yield* forge.updateIssue(
             owner,
             repoName,
@@ -1038,7 +952,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{ authorUsername: string; body: string }>(req);
+          const body = yield* decodeJsonBody(req, AddCommentBodySchema);
           const comment = yield* forge.addComment(
             owner,
             repoName,
@@ -1076,13 +990,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            title: string;
-            body?: string | undefined;
-            authorUsername: string;
-            headRef: string;
-            baseRef?: string | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, CreatePullRequestBodySchema);
           const pr = yield* forge.createPullRequest(owner, repoName, body);
           return HttpServerResponse.jsonUnsafe(pr, { status: 201 });
         }),
@@ -1160,11 +1068,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            authorUsername: string;
-            state: PullRequestReviewState;
-            body?: string | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, AddPullRequestReviewBodySchema);
           const review = yield* forge.addPullRequestReview(
             owner,
             repoName,
@@ -1184,11 +1088,8 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
           yield* enforceRepoWriteAuth(req, repo, authCtx);
-          const body = yield* readJsonBody<{
-            name?: string | undefined;
-            email?: string | undefined;
-            strategy?: MergeStrategy | undefined;
-          }>(req);
+          const body = yield* decodeOptionalJsonBody(req, MergePullRequestBodySchema);
+          const timestamp = yield* nowUnixSeconds;
           const result = yield* forge.mergePullRequest(
             owner,
             repoName,
@@ -1196,7 +1097,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
             {
               name: body.name ?? "effect-forge",
               email: body.email ?? "merge@effect-forge.local",
-              timestamp: Math.floor(Date.now() / 1000),
+              timestamp,
               timezone: "+0000",
             },
             body.strategy ? { strategy: body.strategy } : undefined,
@@ -1220,10 +1121,7 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
           const owner = params.owner ?? "";
           const repoName = params.repo ?? "";
           const repo = yield* forge.getRepo(owner, repoName);
-          const body = yield* readJsonBody<{
-            operation: "download" | "upload";
-            objects?: ReadonlyArray<{ oid: string; size: number }> | undefined;
-          }>(req);
+          const body = yield* decodeJsonBody(req, LfsBatchBodySchema);
           if (body.operation === "upload") {
             yield* enforceRepoWriteAuth(req, repo, authCtx);
           } else {

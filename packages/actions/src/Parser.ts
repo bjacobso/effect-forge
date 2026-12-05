@@ -624,8 +624,7 @@ const parseJobs = (rawJobs: YamlValue | undefined): Readonly<Record<string, Work
 };
 
 /**
- * Synchronously parses a Forgejo/GitHub Actions workflow YAML string into a
- * validated `WorkflowDefinition`.
+ * Synchronously parses a workflow YAML string into a validated `WorkflowDefinition`.
  */
 export const parseWorkflowYamlSync = (
   yamlSource: string,
@@ -660,8 +659,7 @@ export const parseWorkflowYamlSync = (
 };
 
 /**
- * Parses a `.forgejo/workflows/*.yml` workflow definition into a typed
- * `WorkflowDefinition` Effect.
+ * Parses a workflow YAML definition into a typed `WorkflowDefinition` Effect.
  */
 export const parseWorkflowYaml = (
   yamlSource: string,

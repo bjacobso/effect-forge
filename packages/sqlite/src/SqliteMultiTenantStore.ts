@@ -3,6 +3,8 @@ import {
   ForgeNotFoundError,
   ForgeStorageError,
   MultiTenantStore,
+  nextId,
+  nowIso,
   type Organization,
   type PermissionLevel,
   type Release,
@@ -11,9 +13,9 @@ import {
   type Team,
 } from "@effect-forge/core";
 import { Effect, Layer } from "effect";
-import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
+import { execSqlStatements, type SqlDatabaseLike } from "./SqlDatabase.js";
 
-export const D1_MULTITENANT_SCHEMA_SQL = `
+export const SQLITE_MULTITENANT_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS organizations (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -73,8 +75,7 @@ CREATE TABLE IF NOT EXISTS release_assets (
 );
 `;
 
-const nowIso = () => new Date().toISOString();
-const newId = () => globalThis.crypto.randomUUID();
+export const D1_MULTITENANT_SCHEMA_SQL = SQLITE_MULTITENANT_SCHEMA_SQL;
 
 const isUniqueConstraintError = (cause: unknown): boolean =>
   String(cause).toLowerCase().includes("unique");
@@ -105,20 +106,25 @@ const mapReleaseAsset = (row: Record<string, unknown>): ReleaseAsset => ({
   createdAt: String(row.created_at),
 });
 
-export const migrateD1MultiTenantSchema = (
-  db: D1DatabaseLike,
+export const migrateSqliteMultiTenantSchema = (
+  db: SqlDatabaseLike,
 ): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: () => execD1Statements(db, D1_MULTITENANT_SCHEMA_SQL),
+    try: () => execSqlStatements(db, SQLITE_MULTITENANT_SCHEMA_SQL),
     catch: (cause) =>
-      new ForgeStorageError({ message: "Failed to migrate D1 multi-tenant schema", cause }),
+      new ForgeStorageError({ message: "Failed to migrate SQLite multi-tenant schema", cause }),
   });
 
-export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<MultiTenantStore> => {
+export const migrateD1MultiTenantSchema = migrateSqliteMultiTenantSchema;
+
+export const makeSqliteMultiTenantStoreLayer = (
+  db: SqlDatabaseLike,
+): Layer.Layer<MultiTenantStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ForgeStorageError({ message: `D1 multi-tenant ${op} failed`, cause }),
+      catch: (cause) =>
+        new ForgeStorageError({ message: `SQLite multi-tenant ${op} failed`, cause }),
     });
 
   const loadTeamMembers = async (teamId: string): Promise<Array<string>> => {
@@ -171,12 +177,14 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
   return Layer.succeed(MultiTenantStore, {
     createOrg: (input) =>
       Effect.gen(function* () {
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
         const org: Organization = {
-          id: newId(),
+          id,
           name: input.name,
           displayName: input.displayName ?? input.name,
           description: input.description ?? "",
-          createdAt: nowIso(),
+          createdAt,
         };
         yield* Effect.tryPromise({
           try: () =>
@@ -192,7 +200,7 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
                   entity: "Organization",
                   message: `Organization "${input.name}" already exists`,
                 })
-              : new ForgeStorageError({ message: "D1 createOrg failed", cause }),
+              : new ForgeStorageError({ message: "SQLite createOrg failed", cause }),
         });
         return org;
       }),
@@ -219,14 +227,16 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
 
     createTeam: (input) =>
       Effect.gen(function* () {
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
         const team: Team = {
-          id: newId(),
+          id,
           orgId: input.orgId,
           name: input.name,
           description: input.description ?? "",
           permission: input.permission ?? "read",
           members: [],
-          createdAt: nowIso(),
+          createdAt,
         };
         yield* Effect.tryPromise({
           try: () =>
@@ -249,7 +259,7 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
                   entity: "Team",
                   message: `Team "${input.name}" already exists in organization`,
                 })
-              : new ForgeStorageError({ message: "D1 createTeam failed", cause }),
+              : new ForgeStorageError({ message: "SQLite createTeam failed", cause }),
         });
         return team;
       }),
@@ -275,12 +285,13 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
           return yield* new ForgeNotFoundError({ entity: "Team", key: `${orgId}/${teamName}` });
         }
         const teamId = String(row.id);
+        const createdAt = yield* nowIso;
         yield* query("addTeamMember", () =>
           db
             .prepare(
               "INSERT OR IGNORE INTO team_members (team_id, username, created_at) VALUES (?, ?, ?)",
             )
-            .bind(teamId, username, nowIso())
+            .bind(teamId, username, createdAt)
             .run(),
         );
         return yield* query("loadUpdatedTeam", () => mapTeam(row));
@@ -297,12 +308,14 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
             .first(),
         );
         const existing = existingRow ? mapCollaborator(existingRow) : undefined;
+        const id = existing?.id ?? (yield* nextId);
+        const createdAt = existing?.createdAt ?? (yield* nowIso);
         const collab: RepoCollaborator = {
-          id: existing?.id ?? newId(),
+          id,
           repoId,
           username: existing?.username ?? username,
           permission,
-          createdAt: existing?.createdAt ?? nowIso(),
+          createdAt,
         };
         yield* query("upsertCollaborator", () =>
           db
@@ -328,8 +341,10 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
 
     createRelease: (input) =>
       Effect.gen(function* () {
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
         const release: Release = {
-          id: newId(),
+          id,
           repoId: input.repoId,
           tagName: input.tagName,
           title: input.title,
@@ -338,7 +353,7 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
           prerelease: input.prerelease ?? false,
           authorUsername: input.authorUsername,
           assets: [],
-          createdAt: nowIso(),
+          createdAt,
         };
         yield* Effect.tryPromise({
           try: () =>
@@ -364,7 +379,7 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
                   entity: "Release",
                   message: `Release for tag "${input.tagName}" already exists`,
                 })
-              : new ForgeStorageError({ message: "D1 createRelease failed", cause }),
+              : new ForgeStorageError({ message: "SQLite createRelease failed", cause }),
         });
         return release;
       }),
@@ -409,14 +424,16 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
             key: `${repoId}/${input.releaseId}`,
           });
         }
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
         const asset: ReleaseAsset = {
-          id: newId(),
+          id,
           releaseId: input.releaseId,
           name: input.name,
           contentType: input.contentType,
           size: input.size,
           blobKey: input.blobKey,
-          createdAt: nowIso(),
+          createdAt,
         };
         yield* query("addReleaseAsset", () =>
           db
@@ -445,3 +462,5 @@ export const makeD1MultiTenantStoreLayer = (db: D1DatabaseLike): Layer.Layer<Mul
       }),
   });
 };
+
+export const makeD1MultiTenantStoreLayer = makeSqliteMultiTenantStoreLayer;

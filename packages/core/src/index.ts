@@ -3,6 +3,7 @@ export * from "./Errors.js";
 export * from "./ForgeService.js";
 export * from "./InMemory.js";
 export * from "./Lfs.js";
+export * from "./Runtime.js";
 export * from "./Schema.js";
 export * from "./Secrets.js";
 export * from "./Services.js";

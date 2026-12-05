@@ -8,7 +8,8 @@ import type {
   Repository,
 } from "@effect-forge/core";
 import type { GitCommit, GitTreeEntry, MergeResult } from "@effect-forge/git";
-import { Context, Data, Effect, Layer } from "effect";
+import { Context, Data, Effect, Layer, Option } from "effect";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 
 export class ForgeClientError extends Data.TaggedError("ForgeClientError")<{
   readonly status?: number | undefined;
@@ -122,70 +123,101 @@ export class ForgeClient extends Context.Service<ForgeClient, ForgeClientShape>(
   "@effect-forge/mcp/ForgeClient",
 ) {}
 
-export const makeForgeClient = (options: ForgeClientOptions): ForgeClientShape => {
+const resolveDefaultHttpClient = (
+  fetcher?: typeof globalThis.fetch,
+): Effect.Effect<HttpClient.HttpClient> => {
+  const fetchLayer =
+    fetcher !== undefined
+      ? FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetcher)))
+      : FetchHttpClient.layer;
+  return Effect.gen(function* () {
+    return yield* HttpClient.HttpClient;
+  }).pipe(Effect.provide(fetchLayer));
+};
+
+const makeForgeClientWithTransport = (
+  options: ForgeClientOptions,
+  getClient: Effect.Effect<HttpClient.HttpClient>,
+): ForgeClientShape => {
   const baseUrl = options.baseUrl.replace(/\/+$/, "");
-  const fetcher = options.fetcher ?? globalThis.fetch;
 
-  const buildHeaders = (extra?: Readonly<Record<string, string>>): Record<string, string> => ({
-    ...(options.token !== undefined ? { authorization: `Bearer ${options.token}` } : {}),
-    ...extra,
-  });
-
-  const requestJson = <T>(
-    method: string,
+  const buildRequest = (
+    method: "GET" | "POST",
     path: string,
     body?: unknown,
-  ): Effect.Effect<T, ForgeClientError> =>
-    Effect.tryPromise({
-      try: async () => {
-        const res = await fetcher(`${baseUrl}${path}`, {
-          method,
-          headers: buildHeaders(
-            body !== undefined ? { "content-type": "application/json" } : undefined,
-          ),
-          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        });
-        if (!res.ok) {
-          const text = await res.text().catch(() => res.statusText);
-          throw new ForgeClientError({
-            status: res.status,
-            message: `${method} ${path} failed (${res.status}): ${text}`,
-          });
-        }
-        return (await res.json()) as T;
-      },
-      catch: (cause) =>
-        cause instanceof ForgeClientError
-          ? cause
-          : new ForgeClientError({
+  ): HttpClientRequest.HttpClientRequest => {
+    let req =
+      method === "POST"
+        ? HttpClientRequest.post(`${baseUrl}${path}`)
+        : HttpClientRequest.get(`${baseUrl}${path}`);
+
+    if (options.token !== undefined) {
+      req = HttpClientRequest.bearerToken(req, options.token);
+    }
+
+    if (body !== undefined) {
+      req = HttpClientRequest.bodyJsonUnsafe(req, body);
+    }
+
+    return req;
+  };
+
+  const executeChecked = (method: "GET" | "POST", path: string, body?: unknown) =>
+    Effect.gen(function* () {
+      const client = yield* getClient;
+      const req = buildRequest(method, path, body);
+      const res = yield* client.execute(req).pipe(
+        Effect.mapError(
+          (cause) =>
+            new ForgeClientError({
               message: `${method} ${path} request failed`,
               cause,
             }),
+        ),
+      );
+      if (res.status < 200 || res.status >= 300) {
+        const text = yield* res.text.pipe(Effect.catch(() => Effect.succeed("")));
+        return yield* new ForgeClientError({
+          status: res.status,
+          message: `${method} ${path} failed (${res.status}): ${text}`,
+        });
+      }
+      return res;
+    });
+
+  const requestJson = <T>(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+  ): Effect.Effect<T, ForgeClientError> =>
+    Effect.gen(function* () {
+      const res = yield* executeChecked(method, path, body);
+      const parsed = yield* res.json.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ForgeClientError({
+              status: res.status,
+              message: `${method} ${path} failed to decode JSON response`,
+              cause,
+            }),
+        ),
+      );
+      return parsed as T;
     });
 
   const requestText = (path: string): Effect.Effect<string, ForgeClientError> =>
-    Effect.tryPromise({
-      try: async () => {
-        const res = await fetcher(`${baseUrl}${path}`, {
-          method: "GET",
-          headers: buildHeaders(),
-        });
-        if (!res.ok) {
-          const text = await res.text().catch(() => res.statusText);
-          throw new ForgeClientError({
-            status: res.status,
-            message: `GET ${path} failed (${res.status}): ${text}`,
-          });
-        }
-        return await res.text();
-      },
-      catch: (cause) =>
-        cause instanceof ForgeClientError
-          ? cause
-          : new ForgeClientError({
-              message: `GET ${path} request failed`,
+    Effect.gen(function* () {
+      const res = yield* executeChecked("GET", path);
+      return yield* res.text.pipe(
+        Effect.mapError(
+          (cause) =>
+            new ForgeClientError({
+              status: res.status,
+              message: `GET ${path} failed to decode text response`,
               cause,
             }),
+        ),
+      );
     });
 
   const enc = encodeURIComponent;
@@ -241,5 +273,39 @@ export const makeForgeClient = (options: ForgeClientOptions): ForgeClientShape =
   };
 };
 
+/**
+ * Constructs a `ForgeClientShape` backed by Effect `HttpClient` (`FetchHttpClient.layer`),
+ * optionally using a custom `options.fetcher` override.
+ */
+export const makeForgeClient = (
+  options: ForgeClientOptions,
+  httpClient?: HttpClient.HttpClient,
+): ForgeClientShape =>
+  makeForgeClientWithTransport(
+    options,
+    httpClient !== undefined
+      ? Effect.succeed(httpClient)
+      : resolveDefaultHttpClient(options.fetcher),
+  );
+
+/**
+ * Provides `ForgeClient` using an ambient `HttpClient.HttpClient` service if present
+ * (via `Effect.serviceOption`), falling back to `FetchHttpClient.layer`.
+ * When `options.fetcher` is provided, it overrides the underlying `FetchHttpClient.Fetch`
+ * transport for test compatibility.
+ */
 export const makeForgeClientLayer = (options: ForgeClientOptions): Layer.Layer<ForgeClient> =>
-  Layer.sync(ForgeClient, () => makeForgeClient(options));
+  Layer.effect(
+    ForgeClient,
+    Effect.gen(function* () {
+      if (options.fetcher !== undefined) {
+        const client = yield* resolveDefaultHttpClient(options.fetcher);
+        return makeForgeClient(options, client);
+      }
+      const maybeClient = yield* Effect.serviceOption(HttpClient.HttpClient);
+      const client = Option.isSome(maybeClient)
+        ? maybeClient.value
+        : yield* resolveDefaultHttpClient();
+      return makeForgeClient(options, client);
+    }),
+  );

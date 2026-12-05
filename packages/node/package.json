@@ -15,10 +15,10 @@
   },
   "dependencies": {
     "@effect-forge/actions": "workspace:*",
-    "@effect-forge/cloudflare": "workspace:*",
     "@effect-forge/core": "workspace:*",
     "@effect-forge/git": "workspace:*",
-    "@effect-forge/http": "workspace:*"
+    "@effect-forge/http": "workspace:*",
+    "@effect-forge/sqlite": "workspace:*"
   },
   "devDependencies": {
     "@effect-forge/ui": "workspace:*"

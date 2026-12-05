@@ -22,7 +22,7 @@ import {
   PureTsGitBackendLive,
 } from "@effect-forge/git";
 import { Effect, Layer } from "effect";
-import { HttpRouter, HttpServerResponse } from "effect/http";
+import { FetchHttpClient, HttpRouter, HttpServerResponse } from "effect/http";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ForgeClient,
@@ -424,5 +424,72 @@ describe("@effect-forge/mcp", () => {
     expect((parsed.result as { serverInfo: { name: string } }).serverInfo.name).toBe(
       "effect-forge-mcp",
     );
+  });
+
+  it("decodes JSON-RPC envelopes with Schema and supports ambient Effect HttpClient in ForgeClient", async () => {
+    const app = makeMcpWebHandler(makeCodingFactoryLayer());
+    disposers.push(app.dispose);
+
+    // Invalid jsonrpc version rejected by Schema.decodeUnknownEffect
+    const badVersion = await app.handler(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "1.0", id: 1, method: "ping" }),
+      }),
+    );
+    expect(badVersion.status).toBe(400);
+    const badVersionBody = (await badVersion.json()) as JsonRpcResponse;
+    expect(badVersionBody.error?.code).toBe(-32600);
+
+    // Missing method rejected by Schema.decodeUnknownEffect
+    const missingMethod = await app.handler(
+      new Request("http://localhost/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2 }),
+      }),
+    );
+    expect(missingMethod.status).toBe(400);
+    const missingMethodBody = (await missingMethod.json()) as JsonRpcResponse;
+    expect(missingMethodBody.error?.code).toBe(-32600);
+
+    // Ambient HttpClient.HttpClient provided via FetchHttpClient.layer (no options.fetcher)
+    const customFetch: typeof globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/api/v1/users/acme/repos")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "r1",
+              owner: "acme",
+              name: "ambient-http",
+              description: "via ambient HttpClient",
+              defaultBranch: "main",
+              isPrivate: false,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const httpClientLayer = FetchHttpClient.layer.pipe(
+      Layer.provide(Layer.succeed(FetchHttpClient.Fetch, customFetch)),
+    );
+    const clientLayer = makeForgeClientLayer({ baseUrl: "http://forge.local" }).pipe(
+      Layer.provide(httpClientLayer),
+    );
+
+    const repos = await Effect.runPromise(
+      Effect.gen(function* () {
+        const client = yield* ForgeClient;
+        return yield* client.listRepos("acme");
+      }).pipe(Effect.provide(clientLayer)),
+    );
+    expect(repos).toHaveLength(1);
+    expect(repos[0]?.name).toBe("ambient-http");
   });
 });

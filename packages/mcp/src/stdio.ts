@@ -1,7 +1,7 @@
 import type { ActionsServiceShape } from "@effect-forge/actions";
 import type { ForgeServiceShape } from "@effect-forge/core";
 import { Effect } from "effect";
-import { handleMcpJsonRpc, type JsonRpcRequest } from "./McpServer.js";
+import { handleMcpJsonRpc } from "./McpServer.js";
 
 export interface StdioReadable {
   readonly on: (event: "data", listener: (chunk: Uint8Array | string) => void) => unknown;
@@ -61,9 +61,9 @@ export const startMcpStdioServer = (options: McpStdioOptions): McpStdioHandle =>
     const trimmed = line.trim();
     if (trimmed.length === 0) return;
 
-    let parsed: JsonRpcRequest;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      parsed = JSON.parse(trimmed);
     } catch {
       output.write(
         `${JSON.stringify({
