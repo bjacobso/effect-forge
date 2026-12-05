@@ -13,12 +13,15 @@ export interface WorkflowStep {
   readonly with?: Readonly<Record<string, string>> | undefined;
   readonly env?: Readonly<Record<string, string>> | undefined;
   readonly continueOnError?: boolean | undefined;
+  readonly timeoutMinutes?: number | undefined;
 }
 
 export interface WorkflowJob {
   readonly id: string;
   readonly name?: string | undefined;
   readonly runsOn: string;
+  readonly environment?: string | undefined;
+  readonly timeoutMinutes?: number | undefined;
   readonly needs?: ReadonlyArray<string> | undefined;
   readonly env?: Readonly<Record<string, string>> | undefined;
   readonly steps: ReadonlyArray<WorkflowStep>;
@@ -494,6 +497,15 @@ const parseStep = (rawStep: YamlValue, jobId: string, index: number): WorkflowSt
   const envRecord = toStringRecord(rawStep["env"], `jobs.${jobId}.steps[${index}].env`);
   const continueOnError =
     typeof rawStep["continue-on-error"] === "boolean" ? rawStep["continue-on-error"] : undefined;
+  const rawStepTimeout = rawStep["timeout-minutes"];
+  let timeoutMinutes: number | undefined;
+  if (typeof rawStepTimeout === "number" && Number.isFinite(rawStepTimeout) && rawStepTimeout > 0) {
+    timeoutMinutes = rawStepTimeout;
+  } else if (rawStepTimeout !== undefined && rawStepTimeout !== null) {
+    throw new WorkflowParseError({
+      message: `Job "${jobId}" step #${index + 1} "timeout-minutes" must be a positive number`,
+    });
+  }
 
   if (run === undefined && uses === undefined) {
     throw new WorkflowParseError({
@@ -509,6 +521,7 @@ const parseStep = (rawStep: YamlValue, jobId: string, index: number): WorkflowSt
     ...(withRecord !== undefined ? { with: withRecord } : {}),
     ...(envRecord !== undefined ? { env: envRecord } : {}),
     ...(continueOnError !== undefined ? { continueOnError } : {}),
+    ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
   };
 };
 
@@ -570,11 +583,39 @@ const parseJobs = (rawJobs: YamlValue | undefined): Readonly<Record<string, Work
     const needs = parseNeeds(rawJob["needs"], jobId);
     const env = toStringRecord(rawJob["env"], `jobs.${jobId}.env`);
 
+    const rawEnvironment = rawJob["environment"];
+    let environment: string | undefined;
+    if (typeof rawEnvironment === "string" && rawEnvironment.trim() !== "") {
+      environment = rawEnvironment.trim();
+    } else if (
+      isPlainObject(rawEnvironment) &&
+      typeof rawEnvironment["name"] === "string" &&
+      rawEnvironment["name"].trim() !== ""
+    ) {
+      environment = rawEnvironment["name"].trim();
+    } else if (rawEnvironment !== undefined && rawEnvironment !== null) {
+      throw new WorkflowParseError({
+        message: `Job "${jobId}" "environment" must be a non-empty string or object with "name"`,
+      });
+    }
+
+    const rawTimeout = rawJob["timeout-minutes"];
+    let timeoutMinutes: number | undefined;
+    if (typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0) {
+      timeoutMinutes = rawTimeout;
+    } else if (rawTimeout !== undefined && rawTimeout !== null) {
+      throw new WorkflowParseError({
+        message: `Job "${jobId}" "timeout-minutes" must be a positive number`,
+      });
+    }
+
     jobs[jobId] = {
       id: jobId,
       runsOn,
       steps,
       ...(name !== undefined ? { name } : {}),
+      ...(environment !== undefined ? { environment } : {}),
+      ...(timeoutMinutes !== undefined ? { timeoutMinutes } : {}),
       ...(needs !== undefined ? { needs } : {}),
       ...(env !== undefined ? { env } : {}),
     };

@@ -18,6 +18,7 @@ import {
   computeUnifiedDiff,
   type DiffFileView,
 } from "./CommitsPage.js";
+import { DeploymentsPageComponent } from "./DeploymentsPage.js";
 import {
   EditFilePageComponent,
   LoginPageComponent,
@@ -1122,6 +1123,185 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
             currentUser,
           });
           return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Actions: Approve Gated Workflow Run
+    yield* router.add("POST", "/:owner/:repo/actions/runs/:runId/approve", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const runId = params.runId ?? "";
+
+          if (actionsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Actions Unavailable",
+              message: "ActionsService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const actions = actionsOpt.value;
+          const approveResult = yield* actions
+            .approveRun(runId, currentUser ?? owner)
+            .pipe(Effect.result);
+          if (approveResult._tag === "Failure") {
+            const err = approveResult.failure;
+            const status = err._tag === "ActionsNotFoundError" ? 404 : 400;
+            const html = yield* renderPage(ErrorPageComponent, {
+              status,
+              title: status === 404 ? "Not Found" : "Bad Request",
+              message: "message" in err ? err.message : `Workflow run "${runId}" not found.`,
+            });
+            return htmlResponse(html, status);
+          }
+
+          return redirectResponse(
+            `/${owner}/${repoName}/actions/runs/${encodeURIComponent(runId)}`,
+          );
+        }),
+      ),
+    );
+
+    // Deployments, Environments, Encrypted Secrets & Audit Log
+    yield* router.add("GET", "/:owner/:repo/deployments", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          const [environments, deployments, secrets, auditLogs] = yield* Effect.all([
+            forge.listEnvironments(owner, repoName),
+            forge.listDeployments(owner, repoName),
+            forge.listSecretNames(owner, repoName),
+            forge.listAuditLogs(owner, repoName, 50),
+          ]);
+          const html = yield* renderPage(DeploymentsPageComponent, {
+            repo,
+            environments: [...environments],
+            deployments: [...deployments],
+            secrets: [...secrets],
+            auditLogs: [...auditLogs],
+            currentUser,
+            error: null,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/:owner/:repo/environments", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const form = yield* readFormBody(req);
+          const envName = (form.name ?? "").trim();
+          const requireApproval = form.requireApproval === "on" || form.requireApproval === "true";
+          if (envName.length > 0) {
+            yield* forge.upsertEnvironment(owner, repoName, {
+              name: envName,
+              requireApproval,
+            });
+          }
+          return redirectResponse(`/${owner}/${repoName}/deployments`);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/:owner/:repo/deployments", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const form = yield* readFormBody(req);
+          const environment = (form.environment ?? "").trim();
+          const ref = (form.ref ?? "").trim() || undefined;
+          const summary = (form.summary ?? "").trim() || undefined;
+          if (environment.length > 0) {
+            yield* forge.createDeployment(owner, repoName, {
+              environment,
+              ref,
+              requestedBy: currentUser ?? owner,
+              summary,
+            });
+          }
+          return redirectResponse(`/${owner}/${repoName}/deployments`);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/:owner/:repo/deployments/:id/approve", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const id = params.id ?? "";
+          yield* forge.approveDeployment(owner, repoName, id, currentUser ?? owner);
+          return redirectResponse(`/${owner}/${repoName}/deployments`);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/:owner/:repo/deployments/:id/rollback", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const id = params.id ?? "";
+          yield* forge.rollbackDeployment(owner, repoName, id, currentUser ?? owner);
+          return redirectResponse(`/${owner}/${repoName}/deployments`);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/:owner/:repo/secrets", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const form = yield* readFormBody(req);
+          const secretName = (form.name ?? "").trim();
+          const secretValue = form.value ?? "";
+          const environment = (form.environment ?? "").trim() || null;
+          if (secretName.length > 0 && secretValue.length > 0) {
+            yield* forge.setSecret(owner, repoName, secretName, secretValue, {
+              environment,
+              actor: currentUser ?? owner,
+            });
+          }
+          return redirectResponse(`/${owner}/${repoName}/deployments`);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/:owner/:repo/secrets/:name/delete", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const secretName = params.name ?? "";
+          const form = yield* readFormBody(req);
+          const environment = (form.environment ?? "").trim() || null;
+          yield* forge.deleteSecret(owner, repoName, secretName, environment);
+          return redirectResponse(`/${owner}/${repoName}/deployments`);
         }),
       ),
     );

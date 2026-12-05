@@ -885,4 +885,149 @@ describe("@effect-forge/http", () => {
     expect(statuses[0]?.state).toBe("success");
     expect(statuses[0]?.targetUrl).toBe("/acme/sf-config/actions/runs/run-1");
   });
+
+  it("handles /healthz, encrypted secrets CRUD, environments, deployments, and audit logs", async () => {
+    const handler = createApp();
+
+    // Health check
+    const healthRes = await handler(new Request("http://localhost/healthz"));
+    expect(healthRes.status).toBe(200);
+    const health = (await healthRes.json()) as {
+      status: string;
+      service: string;
+      timestamp: string;
+    };
+    expect(health.status).toBe("ok");
+    expect(health.service).toBe("effect-forge");
+    expect(health.timestamp).toBeTruthy();
+
+    // Provision repo
+    const provRes = await handler(
+      jsonRequest("/api/v1/repos/provision", {
+        method: "POST",
+        body: {
+          owner: "acme",
+          name: "factory",
+          files: { "config/app.json": '{"ok":true}\n' },
+        },
+      }),
+    );
+    expect(provRes.status).toBe(201);
+    const { commitOid } = (await provRes.json()) as { commitOid: string };
+
+    // Set encrypted secret
+    const secretVal = "super-secret-token-xyz-987";
+    const putSecretRes = await handler(
+      jsonRequest("/api/v1/repos/acme/factory/secrets/SF_API_TOKEN", {
+        method: "PUT",
+        body: { value: secretVal, actor: "alice" },
+      }),
+    );
+    expect(putSecretRes.status).toBe(200);
+    const putSecretText = await putSecretRes.text();
+    expect(putSecretText).not.toContain(secretVal);
+    expect(JSON.parse(putSecretText)).toMatchObject({ name: "SF_API_TOKEN" });
+
+    // List secrets returns metadata only — never plaintext values
+    const listSecretsRes = await handler(
+      new Request("http://localhost/api/v1/repos/acme/factory/secrets"),
+    );
+    expect(listSecretsRes.status).toBe(200);
+    const listSecretsText = await listSecretsRes.text();
+    expect(listSecretsText).not.toContain(secretVal);
+    const secretList = JSON.parse(listSecretsText) as Array<{ name: string }>;
+    expect(secretList.some((s) => s.name === "SF_API_TOKEN")).toBe(true);
+
+    // Delete secret
+    const delSecretRes = await handler(
+      new Request("http://localhost/api/v1/repos/acme/factory/secrets/SF_API_TOKEN", {
+        method: "DELETE",
+      }),
+    );
+    expect(delSecretRes.status).toBe(204);
+
+    const listAfterDel = (await (
+      await handler(new Request("http://localhost/api/v1/repos/acme/factory/secrets"))
+    ).json()) as Array<{ name: string }>;
+    expect(listAfterDel).toHaveLength(0);
+
+    // Upsert and list environments
+    const putEnvRes = await handler(
+      jsonRequest("/api/v1/repos/acme/factory/environments/production", {
+        method: "PUT",
+        body: { requireApproval: true, reviewers: ["alice"] },
+      }),
+    );
+    expect(putEnvRes.status).toBe(200);
+
+    const listEnvsRes = await handler(
+      new Request("http://localhost/api/v1/repos/acme/factory/environments"),
+    );
+    expect(listEnvsRes.status).toBe(200);
+    const envs = (await listEnvsRes.json()) as Array<{ name: string; requireApproval: boolean }>;
+    expect(envs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: "production", requireApproval: true }),
+      ]),
+    );
+
+    // Create gated deployment -> pending_approval
+    const createDepRes = await handler(
+      jsonRequest("/api/v1/repos/acme/factory/deployments", {
+        method: "POST",
+        body: {
+          environment: "production",
+          commitOid,
+          ref: "refs/heads/main",
+          requestedBy: "agent-bot",
+          actorType: "agent",
+          summary: "Deploy config update",
+        },
+      }),
+    );
+    expect(createDepRes.status).toBe(201);
+    const createdDep = (await createDepRes.json()) as { id: string; status: string };
+    expect(createdDep.status).toBe("pending_approval");
+
+    // Approve deployment -> success
+    const approveRes = await handler(
+      jsonRequest(`/api/v1/repos/acme/factory/deployments/${createdDep.id}/approve`, {
+        method: "POST",
+        body: { approver: "alice", summary: "Approved for prod" },
+      }),
+    );
+    expect(approveRes.status).toBe(200);
+    const approvedDep = (await approveRes.json()) as { status: string; approvedBy: string };
+    expect(approvedDep.status).toBe("success");
+    expect(approvedDep.approvedBy).toBe("alice");
+
+    // Rollback deployment -> rolled_back
+    const rollbackRes = await handler(
+      jsonRequest(`/api/v1/repos/acme/factory/deployments/${createdDep.id}/rollback`, {
+        method: "POST",
+        body: { actor: "alice", summary: "Reverting change" },
+      }),
+    );
+    expect(rollbackRes.status).toBe(200);
+    const rolledBackDep = (await rollbackRes.json()) as { status: string };
+    expect(rolledBackDep.status).toBe("rolled_back");
+
+    // List deployments
+    const listDepsRes = await handler(
+      new Request("http://localhost/api/v1/repos/acme/factory/deployments?environment=production"),
+    );
+    expect(listDepsRes.status).toBe(200);
+    const deps = (await listDepsRes.json()) as Array<{ id: string }>;
+    expect(deps.some((d) => d.id === createdDep.id)).toBe(true);
+
+    // Audit log has recorded entries
+    const auditRes = await handler(new Request("http://localhost/api/v1/repos/acme/factory/audit"));
+    expect(auditRes.status).toBe(200);
+    const auditEntries = (await auditRes.json()) as Array<{ action: string }>;
+    const actions = auditEntries.map((e) => e.action);
+    expect(actions).toContain("secret.set");
+    expect(actions).toContain("deployment.created");
+    expect(actions).toContain("deployment.approved");
+    expect(actions).toContain("deployment.rolled_back");
+  });
 });

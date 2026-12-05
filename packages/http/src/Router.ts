@@ -1,5 +1,6 @@
 import {
   type ArchiveFormat,
+  type AuditActorType,
   type CommitStatusState,
   type ForgeError,
   ForgeService,
@@ -116,6 +117,18 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
     const maybeLfs = yield* Effect.serviceOption(LfsService);
 
     // Health & Version
+    yield* router.add(
+      "GET",
+      "/healthz",
+      Effect.sync(() =>
+        HttpServerResponse.jsonUnsafe({
+          status: "ok",
+          service: "effect-forge",
+          timestamp: new Date().toISOString(),
+        }),
+      ),
+    );
+
     yield* router.add(
       "GET",
       "/api/v1/version",
@@ -690,6 +703,231 @@ export const ForgeRoutesLive = HttpRouter.use((router) =>
               "content-disposition": `attachment; filename="${asset.name}"`,
             },
           });
+        }),
+      ),
+    );
+
+    // Encrypted Secrets (metadata only on GET; plaintext values are never returned)
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/secrets", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const env = queryParam(req, "environment");
+          const secrets = yield* forge.listSecretNames(owner, repoName, env);
+          return HttpServerResponse.jsonUnsafe(secrets);
+        }),
+      ),
+    );
+
+    yield* router.add("PUT", "/api/v1/repos/:owner/:repo/secrets/:name", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const secretName = params.name ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            value?: string | undefined;
+            environment?: string | null | undefined;
+            actor?: string | undefined;
+            actorType?: AuditActorType | undefined;
+          }>(req);
+          if (typeof body.value !== "string") {
+            return yield* new ForgeValidationError({
+              message: "Secret value must be a string",
+            });
+          }
+          const meta = yield* forge.setSecret(owner, repoName, secretName, body.value, {
+            environment: body.environment,
+            actor:
+              body.actor ?? Option.map(maybeUser, (u) => u.username).pipe(Option.getOrUndefined),
+            actorType: body.actorType,
+          });
+          return HttpServerResponse.jsonUnsafe(meta);
+        }),
+      ),
+    );
+
+    yield* router.add("DELETE", "/api/v1/repos/:owner/:repo/secrets/:name", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const secretName = params.name ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const env = queryParam(req, "environment");
+          yield* forge.deleteSecret(owner, repoName, secretName, env);
+          return HttpServerResponse.empty({ status: 204 });
+        }),
+      ),
+    );
+
+    // Environments
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/environments", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const envs = yield* forge.listEnvironments(owner, repoName);
+          return HttpServerResponse.jsonUnsafe(envs);
+        }),
+      ),
+    );
+
+    yield* router.add("PUT", "/api/v1/repos/:owner/:repo/environments/:envName", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const envName = params.envName ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            requireApproval?: boolean | undefined;
+            reviewers?: ReadonlyArray<string> | undefined;
+          }>(req);
+          const env = yield* forge.upsertEnvironment(owner, repoName, {
+            name: envName,
+            requireApproval: body.requireApproval,
+            reviewers: body.reviewers,
+          });
+          return HttpServerResponse.jsonUnsafe(env);
+        }),
+      ),
+    );
+
+    // Deployments
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/deployments", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const env = queryParam(req, "environment");
+          const deployments = yield* forge.listDeployments(owner, repoName, env);
+          return HttpServerResponse.jsonUnsafe(deployments);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/deployments", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            environment: string;
+            ref?: string | undefined;
+            commitOid?: string | undefined;
+            requestedBy?: string | undefined;
+            actorType?: AuditActorType | undefined;
+            summary?: string | undefined;
+          }>(req);
+          const deployment = yield* forge.createDeployment(owner, repoName, {
+            environment: body.environment,
+            ref: body.ref,
+            commitOid: body.commitOid,
+            requestedBy:
+              body.requestedBy ??
+              Option.map(maybeUser, (u) => u.username).pipe(Option.getOrElse(() => "system")),
+            actorType: body.actorType,
+            summary: body.summary,
+          });
+          return HttpServerResponse.jsonUnsafe(deployment, { status: 201 });
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/deployments/:id/approve", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const id = params.id ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            approver?: string | undefined;
+            summary?: string | undefined;
+          }>(req);
+          const approver =
+            body.approver ??
+            Option.map(maybeUser, (u) => u.username).pipe(Option.getOrElse(() => "admin"));
+          const deployment = yield* forge.approveDeployment(
+            owner,
+            repoName,
+            id,
+            approver,
+            body.summary !== undefined ? { summary: body.summary } : undefined,
+          );
+          return HttpServerResponse.jsonUnsafe(deployment);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/deployments/:id/rollback", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const id = params.id ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          const maybeUser = yield* enforceRepoWriteAuth(req, repo, authCtx);
+          const body = yield* readJsonBody<{
+            actor?: string | undefined;
+            summary?: string | undefined;
+          }>(req);
+          const actor =
+            body.actor ??
+            Option.map(maybeUser, (u) => u.username).pipe(Option.getOrElse(() => "admin"));
+          const deployment = yield* forge.rollbackDeployment(
+            owner,
+            repoName,
+            id,
+            actor,
+            body.summary !== undefined ? { summary: body.summary } : undefined,
+          );
+          return HttpServerResponse.jsonUnsafe(deployment);
+        }),
+      ),
+    );
+
+    // Immutable Audit Log
+    yield* router.add("GET", "/api/v1/repos/:owner/:repo/audit", (req) =>
+      handleForge(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+          yield* enforceRepoReadAuth(req, repo, authCtx);
+          const limitRaw = queryParam(req, "limit");
+          const limit = limitRaw ? Number.parseInt(limitRaw, 10) : undefined;
+          const entries = yield* forge.listAuditLogs(
+            owner,
+            repoName,
+            limit !== undefined && !Number.isNaN(limit) ? limit : undefined,
+          );
+          return HttpServerResponse.jsonUnsafe(entries);
         }),
       ),
     );

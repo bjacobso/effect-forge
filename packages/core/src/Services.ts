@@ -7,10 +7,15 @@ import type {
 } from "./Errors.js";
 import type {
   AccessTokenRecord,
+  AuditActorType,
+  AuditLogEntry,
   BranchProtectionRule,
   Comment,
   CommitStatus,
   CommitStatusState,
+  Deployment,
+  DeploymentStatus,
+  Environment,
   Issue,
   IssueState,
   Organization,
@@ -382,3 +387,81 @@ export class GitEventDispatcher extends Context.Service<
   GitEventDispatcher,
   GitEventDispatcherShape
 >()("@effect-forge/core/GitEventDispatcher") {}
+
+export interface UpsertEnvironmentInput {
+  readonly repoId: string;
+  readonly name: string;
+  readonly requireApproval?: boolean | undefined;
+  readonly reviewers?: ReadonlyArray<string> | undefined;
+}
+
+export interface CreateDeploymentInput {
+  readonly repoId: string;
+  readonly environment: string;
+  readonly commitOid: string;
+  readonly ref: string;
+  readonly status?: DeploymentStatus | undefined;
+  readonly requestedBy: string;
+  readonly approvedBy?: string | null | undefined;
+  readonly summary?: string | undefined;
+}
+
+export interface UpdateDeploymentInput {
+  readonly status?: DeploymentStatus | undefined;
+  readonly approvedBy?: string | null | undefined;
+  readonly summary?: string | undefined;
+}
+
+export interface EnvironmentStoreShape {
+  readonly upsertEnvironment: (
+    input: UpsertEnvironmentInput,
+  ) => Effect.Effect<Environment, ForgeStorageError>;
+  readonly getEnvironment: (
+    repoId: string,
+    name: string,
+  ) => Effect.Effect<Environment, ForgeNotFoundError | ForgeStorageError>;
+  readonly listEnvironments: (
+    repoId: string,
+  ) => Effect.Effect<ReadonlyArray<Environment>, ForgeStorageError>;
+  readonly createDeployment: (
+    input: CreateDeploymentInput,
+  ) => Effect.Effect<Deployment, ForgeStorageError>;
+  readonly getDeployment: (
+    repoId: string,
+    deploymentId: string,
+  ) => Effect.Effect<Deployment, ForgeNotFoundError | ForgeStorageError>;
+  readonly updateDeployment: (
+    repoId: string,
+    deploymentId: string,
+    patch: UpdateDeploymentInput,
+  ) => Effect.Effect<Deployment, ForgeNotFoundError | ForgeStorageError>;
+  readonly listDeployments: (
+    repoId: string,
+    environment?: string,
+  ) => Effect.Effect<ReadonlyArray<Deployment>, ForgeStorageError>;
+}
+
+export class EnvironmentStore extends Context.Service<EnvironmentStore, EnvironmentStoreShape>()(
+  "@effect-forge/core/EnvironmentStore",
+) {}
+
+export interface RecordAuditInput {
+  readonly repoId: string;
+  readonly actor: string;
+  readonly actorType?: AuditActorType | undefined;
+  readonly action: string;
+  readonly target: string;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+}
+
+export interface AuditStoreShape {
+  readonly record: (input: RecordAuditInput) => Effect.Effect<AuditLogEntry, ForgeStorageError>;
+  readonly listByRepo: (
+    repoId: string,
+    limit?: number,
+  ) => Effect.Effect<ReadonlyArray<AuditLogEntry>, ForgeStorageError>;
+}
+
+export class AuditStore extends Context.Service<AuditStore, AuditStoreShape>()(
+  "@effect-forge/core/AuditStore",
+) {}

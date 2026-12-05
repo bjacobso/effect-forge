@@ -55,6 +55,8 @@ const formatLogsAsText = (logs: ReadonlyArray<StepLog>): string =>
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs`
  * - `POST /api/v1/repos/:owner/:repo/actions/dispatch`
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId`
+ * - `POST /api/v1/repos/:owner/:repo/actions/runs/:runId/approve`
+ * - `POST /api/v1/repos/:owner/:repo/actions/runs/:runId/cancel`
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId/logs`
  * - `GET  /api/v1/repos/:owner/:repo/actions/runs/:runId/logs/stream` (SSE)
  */
@@ -87,6 +89,10 @@ export const ActionsRoutesLive = HttpRouter.use((router) =>
             ref?: string | undefined;
             sha?: string | undefined;
             inputs?: Record<string, string> | undefined;
+            secrets?: Record<string, string> | undefined;
+            environment?: string | undefined;
+            requireApproval?: boolean | undefined;
+            timeoutMs?: number | undefined;
             async?: boolean | undefined;
           }>(req);
 
@@ -99,6 +105,12 @@ export const ActionsRoutesLive = HttpRouter.use((router) =>
             ...(body.ref !== undefined ? { ref: body.ref } : {}),
             ...(body.sha !== undefined ? { sha: body.sha } : {}),
             ...(body.inputs !== undefined ? { inputs: body.inputs } : {}),
+            ...(body.secrets !== undefined ? { secrets: body.secrets } : {}),
+            ...(body.environment !== undefined ? { environment: body.environment } : {}),
+            ...(body.requireApproval !== undefined
+              ? { requireApproval: body.requireApproval }
+              : {}),
+            ...(body.timeoutMs !== undefined ? { timeoutMs: body.timeoutMs } : {}),
             ...(body.async !== undefined ? { async: body.async } : {}),
           });
           return HttpServerResponse.jsonUnsafe(run, { status: 201 });
@@ -115,6 +127,36 @@ export const ActionsRoutesLive = HttpRouter.use((router) =>
           const runId = params.runId ?? "";
           const run = yield* actions.getRun(owner, repo, runId);
           return HttpServerResponse.jsonUnsafe(run);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/actions/runs/:runId/approve", (req) =>
+      handleActions(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repo = params.repo ?? "";
+          const runId = params.runId ?? "";
+          yield* actions.getRun(owner, repo, runId);
+          const body = yield* readJsonBody<{ approver?: string | undefined }>(req);
+          const approver = body.approver?.trim() || "admin";
+          const approved = yield* actions.approveRun(runId, approver);
+          return HttpServerResponse.jsonUnsafe(approved);
+        }),
+      ),
+    );
+
+    yield* router.add("POST", "/api/v1/repos/:owner/:repo/actions/runs/:runId/cancel", () =>
+      handleActions(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repo = params.repo ?? "";
+          const runId = params.runId ?? "";
+          yield* actions.getRun(owner, repo, runId);
+          const cancelled = yield* actions.cancelRun(runId);
+          return HttpServerResponse.jsonUnsafe(cancelled);
         }),
       ),
     );

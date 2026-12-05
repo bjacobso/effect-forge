@@ -15,12 +15,15 @@ import {
   handleRepoDurableObjectRequest,
   makeActionRunnerDoGitEventDispatcherLayer,
   makeD1ActionsStoreLayer,
+  makeD1AuditStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
+  makeD1EnvironmentStoreLayer,
   makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
   makeD1MultiTenantStoreLayer,
   makeD1PackageIndexStoreLayer,
+  makeD1SecretsStoreLayer,
   makeDurableObjectGitBackendLayer,
   makeQueueGitEventDispatcherLayer,
   makeR2BlobStoreLayer,
@@ -50,6 +53,7 @@ export interface ForgeWorkerEnv {
   readonly REPO_DO: DurableObjectNamespaceLike;
   readonly ACTION_RUNNER_DO?: DurableObjectNamespaceLike | undefined;
   readonly ACTIONS_QUEUE?: CloudflareQueueLike | undefined;
+  readonly FORGE_SECRETS_KEY?: string | undefined;
 }
 
 interface DurableObjectStateLike {
@@ -75,6 +79,9 @@ const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
   const d1FederationLayer = makeD1FederationStoreLayer(env.FORGE_DB);
   const d1ActionsStoreLayer = makeD1ActionsStoreLayer(env.FORGE_DB);
   const d1CommitStatusLayer = makeD1CommitStatusStoreLayer(env.FORGE_DB);
+  const d1SecretsLayer = makeD1SecretsStoreLayer(env.FORGE_DB, env.FORGE_SECRETS_KEY);
+  const d1EnvironmentLayer = makeD1EnvironmentStoreLayer(env.FORGE_DB);
+  const d1AuditLayer = makeD1AuditStoreLayer(env.FORGE_DB);
   const r2BlobLayer = makeR2BlobStoreLayer(env.FORGE_OBJECTS);
   const gitBackendLayer = makeDurableObjectGitBackendLayer(env.REPO_DO, env.FORGE_OBJECTS);
   const authLayer = TokenAuthServiceLive.pipe(Layer.provide(d1MetadataLayer));
@@ -90,6 +97,9 @@ const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
     d1CollabLayer,
     d1MultiTenantLayer,
     d1CommitStatusLayer,
+    d1SecretsLayer,
+    d1EnvironmentLayer,
+    d1AuditLayer,
     gitBackendLayer,
     webhookLayer,
     authLayer,

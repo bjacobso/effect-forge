@@ -3,9 +3,12 @@ import { Effect, Layer } from "effect";
 import { ForgeConflictError, ForgeNotFoundError, ForgeUnauthorizedError } from "./Errors.js";
 import type {
   AccessTokenRecord,
+  AuditLogEntry,
   BranchProtectionRule,
   Comment,
   CommitStatus,
+  Deployment,
+  Environment,
   Issue,
   Organization,
   PullRequest,
@@ -19,6 +22,8 @@ import type {
   Webhook,
 } from "./Schema.js";
 import {
+  AuditStore,
+  type AuditStoreShape,
   AuthService,
   BlobStore,
   type BlobStoreShape,
@@ -26,6 +31,8 @@ import {
   type CollaborationStoreShape,
   CommitStatusStore,
   type CommitStatusStoreShape,
+  EnvironmentStore,
+  type EnvironmentStoreShape,
   GitEventDispatcher,
   type GitEventDispatcherShape,
   MetadataStore,
@@ -673,6 +680,151 @@ export const makeMutableGitEventDispatcher = (): {
     },
   };
 };
+
+export const makeInMemoryEnvironmentStore = (): EnvironmentStoreShape => {
+  const envsByRepo = new Map<string, Map<string, Environment>>();
+  const deploymentsByRepo = new Map<string, Map<string, Deployment>>();
+
+  return {
+    upsertEnvironment: (input) =>
+      Effect.sync(() => {
+        let map = envsByRepo.get(input.repoId);
+        if (!map) {
+          map = new Map();
+          envsByRepo.set(input.repoId, map);
+        }
+        const key = input.name.toLowerCase();
+        const existing = map.get(key);
+        const env: Environment = {
+          id: existing?.id ?? newId(),
+          repoId: input.repoId,
+          name: input.name,
+          requireApproval: input.requireApproval ?? existing?.requireApproval ?? false,
+          reviewers: input.reviewers ? [...input.reviewers] : [...(existing?.reviewers ?? [])],
+          createdAt: existing?.createdAt ?? nowIso(),
+        };
+        map.set(key, env);
+        return env;
+      }),
+
+    getEnvironment: (repoId, name) =>
+      Effect.suspend(() => {
+        const env = envsByRepo.get(repoId)?.get(name.toLowerCase());
+        return env
+          ? Effect.succeed(env)
+          : Effect.fail(
+              new ForgeNotFoundError({ entity: "Environment", key: `${repoId}/${name}` }),
+            );
+      }),
+
+    listEnvironments: (repoId) =>
+      Effect.sync(() => Array.from(envsByRepo.get(repoId)?.values() ?? [])),
+
+    createDeployment: (input) =>
+      Effect.sync(() => {
+        let map = deploymentsByRepo.get(input.repoId);
+        if (!map) {
+          map = new Map();
+          deploymentsByRepo.set(input.repoId, map);
+        }
+        const now = nowIso();
+        const deployment: Deployment = {
+          id: newId(),
+          repoId: input.repoId,
+          environment: input.environment,
+          commitOid: input.commitOid,
+          ref: input.ref,
+          status: input.status ?? "running",
+          requestedBy: input.requestedBy,
+          approvedBy: input.approvedBy ?? null,
+          summary: input.summary ?? "",
+          createdAt: now,
+          updatedAt: now,
+        };
+        map.set(deployment.id, deployment);
+        return deployment;
+      }),
+
+    getDeployment: (repoId, deploymentId) =>
+      Effect.suspend(() => {
+        const dep = deploymentsByRepo.get(repoId)?.get(deploymentId);
+        return dep
+          ? Effect.succeed(dep)
+          : Effect.fail(
+              new ForgeNotFoundError({ entity: "Deployment", key: `${repoId}/${deploymentId}` }),
+            );
+      }),
+
+    updateDeployment: (repoId, deploymentId, patch) =>
+      Effect.suspend(() => {
+        const map = deploymentsByRepo.get(repoId);
+        const existing = map?.get(deploymentId);
+        if (!existing || !map) {
+          return Effect.fail(
+            new ForgeNotFoundError({ entity: "Deployment", key: `${repoId}/${deploymentId}` }),
+          );
+        }
+        const updated: Deployment = {
+          ...existing,
+          status: patch.status ?? existing.status,
+          approvedBy: patch.approvedBy !== undefined ? patch.approvedBy : existing.approvedBy,
+          summary: patch.summary ?? existing.summary,
+          updatedAt: nowIso(),
+        };
+        map.set(deploymentId, updated);
+        return Effect.succeed(updated);
+      }),
+
+    listDeployments: (repoId, environment) =>
+      Effect.sync(() => {
+        const all = Array.from(deploymentsByRepo.get(repoId)?.values() ?? []);
+        const filtered = environment
+          ? all.filter((d) => d.environment.toLowerCase() === environment.toLowerCase())
+          : all;
+        return filtered.reverse();
+      }),
+  };
+};
+
+export const InMemoryEnvironmentStoreLive: Layer.Layer<EnvironmentStore> = Layer.sync(
+  EnvironmentStore,
+  makeInMemoryEnvironmentStore,
+);
+
+export const makeInMemoryAuditStore = (): AuditStoreShape => {
+  const entriesByRepo = new Map<string, Array<AuditLogEntry>>();
+
+  return {
+    record: (input) =>
+      Effect.sync(() => {
+        const entry: AuditLogEntry = {
+          id: newId(),
+          repoId: input.repoId,
+          actor: input.actor,
+          actorType: input.actorType ?? "human",
+          action: input.action,
+          target: input.target,
+          metadata: { ...input.metadata },
+          createdAt: nowIso(),
+        };
+        const list = entriesByRepo.get(input.repoId) ?? [];
+        list.push(entry);
+        entriesByRepo.set(input.repoId, list);
+        return entry;
+      }),
+
+    listByRepo: (repoId, limit) =>
+      Effect.sync(() => {
+        const list = [...(entriesByRepo.get(repoId) ?? [])].reverse();
+        return limit !== undefined ? list.slice(0, limit) : list;
+      }),
+  };
+};
+
+export const InMemoryAuditStoreLive: Layer.Layer<AuditStore> = Layer.sync(
+  AuditStore,
+  makeInMemoryAuditStore,
+);
 
 export const TokenAuthServiceLive: Layer.Layer<AuthService, never, MetadataStore> = Layer.effect(
   AuthService,

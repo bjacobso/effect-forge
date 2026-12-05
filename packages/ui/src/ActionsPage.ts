@@ -21,12 +21,21 @@ import {
   x,
 } from "./primitives.js";
 
-export const RunStatusSchema = Schema.Literals(["queued", "running", "success", "failure"]);
-export const StepStatusSchema = Schema.Literals([
+export const RunStatusSchema = Schema.Literals([
   "queued",
+  "waiting_for_approval",
   "running",
   "success",
   "failure",
+  "cancelled",
+]);
+export const StepStatusSchema = Schema.Literals([
+  "queued",
+  "waiting_for_approval",
+  "running",
+  "success",
+  "failure",
+  "cancelled",
   "skipped",
 ]);
 export const LogStreamSchema = Schema.Literals(["stdout", "stderr", "system"]);
@@ -82,7 +91,14 @@ export const WorkflowRunViewSchema = Schema.Struct({
 });
 export type WorkflowRunView = typeof WorkflowRunViewSchema.Type;
 
-type AnyRunStatus = "queued" | "running" | "success" | "failure" | "skipped";
+type AnyRunStatus =
+  | "queued"
+  | "waiting_for_approval"
+  | "running"
+  | "success"
+  | "failure"
+  | "cancelled"
+  | "skipped";
 
 const runStatusTone = (status: AnyRunStatus): BadgeTone => {
   switch (status) {
@@ -93,7 +109,9 @@ const runStatusTone = (status: AnyRunStatus): BadgeTone => {
     case "running":
       return "accent";
     case "queued":
+    case "waiting_for_approval":
       return "warning";
+    case "cancelled":
     case "skipped":
       return "default";
   }
@@ -112,9 +130,7 @@ const formatDuration = (startedAt?: string, completedAt?: string): string | unde
   return `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`;
 };
 
-const toRuneStatus = (
-  status: "queued" | "running" | "success" | "failure" | "skipped",
-): RuneStatus => {
+const toRuneStatus = (status: AnyRunStatus): RuneStatus => {
   switch (status) {
     case "success":
       return "success";
@@ -123,7 +139,9 @@ const toRuneStatus = (
     case "running":
       return "running";
     case "queued":
+    case "waiting_for_approval":
       return "pending";
+    case "cancelled":
     case "skipped":
       return "muted";
   }
@@ -386,6 +404,22 @@ export const ActionRunDetailPageComponent = Html.component({
             h.span.class(x("muted")).children(formatTimestamp(run.createdAt)),
           ],
           actions: [
+            run.status === "waiting_for_approval"
+              ? h.form
+                  .class(x("inlineForm"))
+                  .attr("method", "post")
+                  .attr(
+                    "action",
+                    `/${repo.owner}/${repo.name}/actions/runs/${encodeURIComponent(run.id)}/approve`,
+                  )
+                  .children(
+                    Button(h, {
+                      label: "Approve Run",
+                      variant: "primary",
+                      type: "submit",
+                    }),
+                  )
+              : undefined,
             Button(h, { label: "Raw Logs", href: rawLogsHref }),
             Button(h, { label: "All runs", href: actionsHref, variant: "ghost" }),
           ],

@@ -193,3 +193,62 @@ export const CommitStatusSchema = Schema.Struct({
   updatedAt: Schema.String,
 });
 export type CommitStatus = typeof CommitStatusSchema.Type;
+
+export const SecretMetadataSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  name: Schema.String,
+  environment: Schema.NullOr(Schema.String),
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type SecretMetadata = typeof SecretMetadataSchema.Type;
+
+export const EnvironmentSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  name: Schema.String,
+  requireApproval: Schema.Boolean,
+  reviewers: Schema.Array(Schema.String),
+  createdAt: Schema.String,
+});
+export type Environment = typeof EnvironmentSchema.Type;
+
+export const DeploymentStatusSchema = Schema.Literals([
+  "pending_approval",
+  "running",
+  "success",
+  "failure",
+  "rolled_back",
+]);
+export type DeploymentStatus = typeof DeploymentStatusSchema.Type;
+
+export const DeploymentSchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  environment: Schema.String,
+  commitOid: Schema.String,
+  ref: Schema.String,
+  status: DeploymentStatusSchema,
+  requestedBy: Schema.String,
+  approvedBy: Schema.NullOr(Schema.String),
+  summary: Schema.String,
+  createdAt: Schema.String,
+  updatedAt: Schema.String,
+});
+export type Deployment = typeof DeploymentSchema.Type;
+
+export const AuditActorTypeSchema = Schema.Literals(["human", "agent", "system"]);
+export type AuditActorType = typeof AuditActorTypeSchema.Type;
+
+export const AuditLogEntrySchema = Schema.Struct({
+  id: Schema.String,
+  repoId: Schema.String,
+  actor: Schema.String,
+  actorType: AuditActorTypeSchema,
+  action: Schema.String,
+  target: Schema.String,
+  metadata: Schema.Record(Schema.String, Schema.Unknown),
+  createdAt: Schema.String,
+});
+export type AuditLogEntry = typeof AuditLogEntrySchema.Type;
