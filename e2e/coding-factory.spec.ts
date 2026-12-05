@@ -43,6 +43,7 @@ interface CodingFactoryHarness {
   readonly baseUrl: string;
   readonly successRunId: string;
   readonly prNumber: number;
+  readonly issueNumber: number;
   readonly shutdown: () => Promise<void>;
 }
 
@@ -287,6 +288,7 @@ jobs:
     baseUrl,
     successRunId: successRun.id,
     prNumber: pr.number,
+    issueNumber: issue.number,
     shutdown: async () => {
       await server.close();
       d1.close();
@@ -416,4 +418,40 @@ test("Coding Factory full visual E2E walkthrough and screenshots", async ({ page
 
   expect(pageErrors).toEqual([]);
   expect(consoleErrors).toEqual([]);
+});
+
+test("Mobile walkthrough: every page fits a phone viewport without horizontal scroll", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const base = `${harness.baseUrl}/acme/salesforce-config`;
+  const pages: ReadonlyArray<readonly [string, string]> = [
+    ["m01-home.png", `${harness.baseUrl}/`],
+    ["m02-repo-overview.png", base],
+    ["m03-file-viewer.png", `${base}/blob/main?path=config/account.json`],
+    ["m04-file-editor.png", `${base}/edit/main?path=config/account.json`],
+    ["m05-commits.png", `${base}/commits/main`],
+    ["m06-actions-runs.png", `${base}/actions`],
+    [
+      "m07-actions-run-detail.png",
+      `${base}/actions/runs/${encodeURIComponent(harness.successRunId)}`,
+    ],
+    ["m08-pull-request.png", `${base}/pulls/${harness.prNumber}`],
+    ["m09-pulls.png", `${base}/pulls`],
+    ["m10-issues.png", `${base}/issues`],
+    ["m11-issue-detail.png", `${base}/issues/${harness.issueNumber}`],
+    ["m12-ui-zoo.png", `${harness.baseUrl}/ui`],
+    ["m13-new-repo.png", `${harness.baseUrl}/new`],
+  ];
+
+  const overflowing: Array<string> = [];
+  for (const [filename, url] of pages) {
+    await page.goto(url, { waitUntil: "networkidle" });
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - window.innerWidth,
+    );
+    if (overflow > 1) overflowing.push(`${filename}: +${overflow}px`);
+    await page.screenshot({ path: path.join(SCREENSHOT_DIR, filename), fullPage: true });
+  }
+  expect(overflowing).toEqual([]);
 });

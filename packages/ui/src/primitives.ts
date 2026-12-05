@@ -236,6 +236,8 @@ export interface WorkspaceTabItem {
   readonly badge?: string | undefined;
   readonly active?: boolean | undefined;
   readonly status?: RuneStatus | undefined;
+  /** Drop this tab on phones (e.g. when the page header already shows it). */
+  readonly hideOnMobile?: boolean | undefined;
 }
 
 export interface WorkspaceBarProps<Msg = never> {
@@ -255,7 +257,11 @@ export const WorkspaceBar = <Msg>(h: Html.H<Msg>, props: WorkspaceBarProps<Msg>)
         ? h.a
             .class(sxClass(compiledStyles.workspaceTab, compiledStyles.workspaceBrand))
             .attr("href", props.brandHref ?? "/")
-            .children(LetterBadge(h, props.brand[0] ?? "F"), h.span.children(props.brand))
+            .attr("aria-label", props.brand)
+            .children(
+              LetterBadge(h, props.brand[0] ?? "F"),
+              h.span.class(x("workspaceBrandText")).children(props.brand),
+            )
         : undefined,
       ...props.tabs.map((tab) =>
         h.a
@@ -263,6 +269,7 @@ export const WorkspaceBar = <Msg>(h: Html.H<Msg>, props: WorkspaceBarProps<Msg>)
             sxClass(
               compiledStyles.workspaceTab,
               tab.active ? compiledStyles.workspaceTabActive : undefined,
+              tab.hideOnMobile ? compiledStyles.mobileHidden : undefined,
             ),
           )
           .attr("href", tab.href)
@@ -282,6 +289,7 @@ export const WorkspaceBar = <Msg>(h: Html.H<Msg>, props: WorkspaceBarProps<Msg>)
               sxClass(
                 compiledStyles.workspaceTab,
                 props.zooActive ? compiledStyles.workspaceTabActive : undefined,
+                compiledStyles.mobileHidden,
               ),
             )
             .attr("href", "/ui")
@@ -802,7 +810,15 @@ export interface ToolbarProps<Msg = never> {
   readonly left?: RuneNode<Msg> | ReadonlyArray<RuneNode<Msg> | undefined> | undefined;
   readonly tabs?: ReadonlyArray<ToolbarTab> | undefined;
   readonly right?: RuneNode<Msg> | ReadonlyArray<RuneNode<Msg> | undefined> | undefined;
+  /** Hide the segmented tabs below 640px (e.g. Split/Unified, which is forced to unified there). */
+  readonly hideTabsOnMobile?: boolean | undefined;
 }
+
+/** Class strings for toolbar tabs, so inline scripts can move the active state. */
+export const toolbarTabClasses = (): { readonly active: string; readonly inactive: string } => ({
+  active: x("toolbarTab", "toolbarTabActive"),
+  inactive: x("toolbarTab"),
+});
 
 export const Toolbar = <Msg>(h: Html.H<Msg>, props: ToolbarProps<Msg>): RuneNode<Msg> => {
   const leftNodes = toNodeArray(props.left);
@@ -811,7 +827,7 @@ export const Toolbar = <Msg>(h: Html.H<Msg>, props: ToolbarProps<Msg>): RuneNode
     h.div.class(sxClass(compiledStyles.toolbarLeft)).children(...leftNodes),
     h.div.class(sxClass(compiledStyles.toolbarRight)).children(
       props.tabs && props.tabs.length > 0
-        ? h.div.class(sxClass(compiledStyles.toolbarGroup)).children(
+        ? h.div.class(x("toolbarGroup", props.hideTabsOnMobile && "mobileHidden")).children(
             ...props.tabs.map((tab) => {
               const cls = sxClass(
                 compiledStyles.toolbarTab,
@@ -821,7 +837,11 @@ export const Toolbar = <Msg>(h: Html.H<Msg>, props: ToolbarProps<Msg>): RuneNode
                 return h.a.class(cls).attr("href", tab.href).children(tab.label);
               }
               let el = h.button.class(cls).attr("type", "button");
-              if (tab.dataValue) el = el.attr("data-toolbar-value", tab.dataValue);
+              if (tab.dataValue) {
+                el = el
+                  .attr("data-toolbar-value", tab.dataValue)
+                  .attr("aria-pressed", tab.active === true ? "true" : "false");
+              }
               if (tab.onClick) el = el.attr("onclick", tab.onClick);
               return el.children(tab.label);
             }),

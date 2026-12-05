@@ -104,6 +104,7 @@ export const pageShell = <Msg>(
       href: `/${repo.owner}/${repo.repo}`,
       active: true,
       status: "success",
+      hideOnMobile: true,
     });
   }
 
@@ -121,7 +122,7 @@ export const pageShell = <Msg>(
       showZooLink: true,
       zooActive: options.zooActive ?? false,
       right: [
-        h.a.class(x("navLink")).attr("href", "/api/v1/version").children("API"),
+        h.a.class(x("navLink", "mobileHidden")).attr("href", "/api/v1/version").children("API"),
         currentUser
           ? h.span.class(x("navUser")).children(`@${currentUser}`)
           : h.a.class(x("navLink")).attr("href", "/login").children("Sign In"),

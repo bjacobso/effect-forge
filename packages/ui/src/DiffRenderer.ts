@@ -1,6 +1,13 @@
 import type { Html } from "effect/ui/html";
 import { compiledStyles } from "./generated/stylex.css.js";
-import { Badge, joinClasses, type RuneNode, sxClass, Toolbar } from "./primitives.js";
+import {
+  Badge,
+  joinClasses,
+  type RuneNode,
+  sxClass,
+  Toolbar,
+  toolbarTabClasses,
+} from "./primitives.js";
 
 export type DiffMode = "split" | "unified";
 
@@ -315,8 +322,10 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
   const stats = countDiffStats(input.unifiedDiff);
   const splitRows = buildSplitRows(hunks);
 
+  const tabCls = toolbarTabClasses();
+  // Switch mode and move the active highlight to the clicked tab.
   const toggleJs = (nextMode: DiffMode) =>
-    `const wrap=this.closest('.rune-diff-view');if(wrap){wrap.setAttribute('data-diff-mode','${nextMode}');}`;
+    `const wrap=this.closest('.rune-diff-view');if(wrap){wrap.setAttribute('data-diff-mode','${nextMode}');wrap.querySelectorAll('[data-toolbar-value]').forEach(function(b){b.className=b.getAttribute('data-toolbar-value')==='${nextMode}'?${JSON.stringify(tabCls.active).replace(/"/g, "'")}:${JSON.stringify(tabCls.inactive).replace(/"/g, "'")};b.setAttribute('aria-pressed',String(b.getAttribute('data-toolbar-value')==='${nextMode}'));});}`;
 
   const statusTone =
     input.status === "added" ? "success" : input.status === "deleted" ? "danger" : "warning";
@@ -325,6 +334,14 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
     .class(joinClasses("rune-diff-split", sxClass(compiledStyles.diffScroll)))
     .children(
       h.table.class(sxClass(compiledStyles.diffTable)).children(
+        // Fixed layout takes widths from the first row; a colspan collapse row
+        // there would split all four columns evenly, so pin them explicitly.
+        h.colgroup.children(
+          h.col.class(sxClass(compiledStyles.diffGutterCol)),
+          h.col,
+          h.col.class(sxClass(compiledStyles.diffGutterCol)),
+          h.col,
+        ),
         h.tbody.children(
           ...splitRows.map((row) => {
             if (row.kind === "collapse") {
@@ -454,6 +471,7 @@ export const renderDiffView = <Msg>(h: Html.H<Msg>, input: DiffFileInput): RuneN
 
   return rootWithId.children(
     Toolbar(h, {
+      hideTabsOnMobile: true,
       left: [
         h.span.class(sxClass(compiledStyles.diffPath)).children(input.path),
         input.status ? Badge(h, { label: input.status, tone: statusTone, mono: true }) : undefined,
