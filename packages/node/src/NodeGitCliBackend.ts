@@ -23,32 +23,51 @@ const runGit = (
   args: ReadonlyArray<string>,
   stdin?: Uint8Array,
 ): Effect.Effect<Uint8Array, GitStorageError> =>
-  Effect.tryPromise({
-    try: () =>
-      new Promise<Uint8Array>((resolve, reject) => {
-        const child = spawn("git", args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
-        const stdoutChunks: Array<Buffer> = [];
-        const stderrChunks: Array<Buffer> = [];
-        child.stdout.on("data", (d: Buffer) => stdoutChunks.push(d));
-        child.stderr.on("data", (d: Buffer) => stderrChunks.push(d));
-        child.on("error", reject);
-        child.on("close", (code) => {
-          if (code === 0) {
-            resolve(new Uint8Array(Buffer.concat(stdoutChunks)));
-          } else {
-            reject(
-              new Error(
+  Effect.callback<Uint8Array, GitStorageError>((resume) => {
+    const child = spawn("git", args, { cwd, stdio: ["pipe", "pipe", "pipe"] });
+    const stdoutChunks: Array<Buffer> = [];
+    const stderrChunks: Array<Buffer> = [];
+    let settled = false;
+
+    child.stdout.on("data", (d: Buffer) => stdoutChunks.push(d));
+    child.stderr.on("data", (d: Buffer) => stderrChunks.push(d));
+
+    child.once("error", (cause) => {
+      if (settled) return;
+      settled = true;
+      resume(Effect.fail(new GitStorageError({ message: `git ${args.join(" ")} failed`, cause })));
+    });
+
+    child.once("close", (code) => {
+      if (settled) return;
+      settled = true;
+      if (code === 0) {
+        resume(Effect.succeed(new Uint8Array(Buffer.concat(stdoutChunks))));
+      } else {
+        resume(
+          Effect.fail(
+            new GitStorageError({
+              message: `git ${args.join(" ")} failed`,
+              cause: new Error(
                 `git ${args.join(" ")} exited with ${code}: ${Buffer.concat(stderrChunks).toString("utf8")}`,
               ),
-            );
-          }
-        });
-        if (stdin && stdin.byteLength > 0) {
-          child.stdin.write(stdin);
-        }
-        child.stdin.end();
-      }),
-    catch: (cause) => new GitStorageError({ message: `git ${args.join(" ")} failed`, cause }),
+            }),
+          ),
+        );
+      }
+    });
+
+    if (stdin && stdin.byteLength > 0) {
+      child.stdin.write(stdin);
+    }
+    child.stdin.end();
+
+    return Effect.sync(() => {
+      if (!settled) {
+        settled = true;
+        child.kill("SIGTERM");
+      }
+    });
   });
 
 /**

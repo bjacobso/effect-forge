@@ -7,6 +7,8 @@ import {
   type Issue,
   type IssueState,
   MetadataStore,
+  nextId,
+  nowIso,
   type PullRequest,
   type PullRequestState,
   type Repository,
@@ -14,15 +16,17 @@ import {
   type Webhook,
 } from "@effect-forge/core";
 import { Effect, Layer } from "effect";
-import { type D1DatabaseLike, execD1Statements } from "./Bindings.js";
+import { addColumnIfMissing, execSqlStatements, type SqlDatabaseLike } from "./SqlDatabase.js";
 
-export const D1_SCHEMA_SQL = `
+export const SQLITE_METADATA_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
   email TEXT NOT NULL,
   display_name TEXT NOT NULL,
   is_admin INTEGER NOT NULL DEFAULT 0,
+  password_hash TEXT,
+  visibility TEXT NOT NULL DEFAULT 'public',
   created_at TEXT NOT NULL
 );
 
@@ -68,6 +72,7 @@ CREATE TABLE IF NOT EXISTS pull_requests (
   head_ref TEXT NOT NULL,
   base_ref TEXT NOT NULL,
   merge_commit_oid TEXT,
+  merged_by TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(repo_id, number)
@@ -89,6 +94,7 @@ CREATE TABLE IF NOT EXISTS access_tokens (
   name TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
   scopes_json TEXT NOT NULL DEFAULT '[]',
+  is_service INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 
@@ -98,24 +104,36 @@ CREATE TABLE IF NOT EXISTS webhooks (
   url TEXT NOT NULL,
   events_json TEXT NOT NULL DEFAULT '[]',
   active INTEGER NOT NULL DEFAULT 1,
+  secret TEXT,
+  is_system INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
 `;
 
-const nowIso = () => new Date().toISOString();
-const newId = () => globalThis.crypto.randomUUID();
+export const D1_SCHEMA_SQL = SQLITE_METADATA_SCHEMA_SQL;
 
 const isUniqueConstraintError = (cause: unknown): boolean =>
   String(cause).toLowerCase().includes("unique");
 
-const mapUser = (row: Record<string, unknown>): User => ({
-  id: String(row.id),
-  username: String(row.username),
-  email: String(row.email),
-  displayName: String(row.display_name),
-  isAdmin: Number(row.is_admin) === 1,
-  createdAt: String(row.created_at),
-});
+const mapUser = (row: Record<string, unknown>): User => {
+  const base: User = {
+    id: String(row.id),
+    username: String(row.username),
+    email: String(row.email),
+    displayName: String(row.display_name),
+    isAdmin: Number(row.is_admin) === 1,
+    createdAt: String(row.created_at),
+  };
+  return {
+    ...base,
+    passwordHash:
+      row.password_hash === null || row.password_hash === undefined
+        ? null
+        : String(row.password_hash),
+    visibility:
+      row.visibility === null || row.visibility === undefined ? "public" : String(row.visibility),
+  };
+};
 
 const mapRepo = (row: Record<string, unknown>): Repository => ({
   id: String(row.id),
@@ -151,7 +169,11 @@ const mapPr = (row: Record<string, unknown>): PullRequest => ({
   authorUsername: String(row.author_username),
   headRef: String(row.head_ref),
   baseRef: String(row.base_ref),
-  mergeCommitOid: row.merge_commit_oid === null ? null : String(row.merge_commit_oid),
+  mergeCommitOid:
+    row.merge_commit_oid === null || row.merge_commit_oid === undefined
+      ? null
+      : String(row.merge_commit_oid),
+  mergedBy: row.merged_by === null || row.merged_by === undefined ? null : String(row.merged_by),
   createdAt: String(row.created_at),
   updatedAt: String(row.updated_at),
 });
@@ -166,17 +188,54 @@ const mapComment = (row: Record<string, unknown>): Comment => ({
   createdAt: String(row.created_at),
 });
 
-export const migrateD1Schema = (db: D1DatabaseLike): Effect.Effect<void, ForgeStorageError> =>
+const mapAccessToken = (row: Record<string, unknown>): AccessTokenRecord => {
+  const isService = Number(row.is_service ?? 0) === 1;
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    name: String(row.name),
+    tokenHash: String(row.token_hash),
+    scopes: JSON.parse(String(row.scopes_json)) as ReadonlyArray<string>,
+    ...(isService ? { isService: true } : {}),
+    createdAt: String(row.created_at),
+  };
+};
+
+const mapWebhook = (row: Record<string, unknown>): Webhook => ({
+  id: String(row.id),
+  repoId: String(row.repo_id),
+  url: String(row.url),
+  events: JSON.parse(String(row.events_json)) as ReadonlyArray<string>,
+  active: Number(row.active) === 1,
+  secret: row.secret === null || row.secret === undefined ? null : String(row.secret),
+  isSystem: Number(row.is_system ?? 0) === 1 || String(row.repo_id) === "*",
+  createdAt: String(row.created_at),
+});
+
+export const migrateSqliteMetadataSchema = (
+  db: SqlDatabaseLike,
+): Effect.Effect<void, ForgeStorageError> =>
   Effect.tryPromise({
-    try: () => execD1Statements(db, D1_SCHEMA_SQL),
-    catch: (cause) => new ForgeStorageError({ message: "Failed to migrate D1 schema", cause }),
+    try: async () => {
+      await execSqlStatements(db, SQLITE_METADATA_SCHEMA_SQL);
+      await addColumnIfMissing(db, "users", "password_hash TEXT");
+      await addColumnIfMissing(db, "users", "visibility TEXT NOT NULL DEFAULT 'public'");
+      await addColumnIfMissing(db, "pull_requests", "merged_by TEXT");
+      await addColumnIfMissing(db, "access_tokens", "is_service INTEGER NOT NULL DEFAULT 0");
+      await addColumnIfMissing(db, "webhooks", "secret TEXT");
+      await addColumnIfMissing(db, "webhooks", "is_system INTEGER NOT NULL DEFAULT 0");
+    },
+    catch: (cause) =>
+      new ForgeStorageError({ message: "Failed to migrate SQLite metadata schema", cause }),
   });
 
-export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<MetadataStore> => {
+export const migrateD1Schema = migrateSqliteMetadataSchema;
+
+export const makeSqliteMetadataStoreLayer = (db: SqlDatabaseLike): Layer.Layer<MetadataStore> => {
   const query = <A>(op: string, fn: () => Promise<A>): Effect.Effect<A, ForgeStorageError> =>
     Effect.tryPromise({
       try: fn,
-      catch: (cause) => new ForgeStorageError({ message: `D1 ${op} failed`, cause }),
+      catch: (cause) => new ForgeStorageError({ message: `SQLite ${op} failed`, cause }),
     });
 
   const allocNumber = (repoId: string): Effect.Effect<number, ForgeStorageError> =>
@@ -197,19 +256,23 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
   return Layer.succeed(MetadataStore, {
     createUser: (input) =>
       Effect.gen(function* () {
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
         const user: User = {
-          id: newId(),
+          id,
           username: input.username,
           email: input.email,
           displayName: input.displayName ?? input.username,
           isAdmin: input.isAdmin ?? false,
-          createdAt: nowIso(),
+          passwordHash: input.passwordHash ?? null,
+          visibility: input.visibility ?? "public",
+          createdAt,
         };
         yield* Effect.tryPromise({
           try: () =>
             db
               .prepare(
-                "INSERT INTO users (id, username, email, display_name, is_admin, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO users (id, username, email, display_name, is_admin, password_hash, visibility, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
               )
               .bind(
                 user.id,
@@ -217,6 +280,8 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
                 user.email,
                 user.displayName,
                 user.isAdmin ? 1 : 0,
+                user.passwordHash ?? null,
+                user.visibility ?? "public",
                 user.createdAt,
               )
               .run(),
@@ -226,7 +291,7 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
                   entity: "User",
                   message: `User "${input.username}" already exists`,
                 })
-              : new ForgeStorageError({ message: "D1 createUser failed", cause }),
+              : new ForgeStorageError({ message: "SQLite createUser failed", cause }),
         });
         return user;
       }),
@@ -258,11 +323,47 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
         return res.results.map(mapUser);
       }),
 
+    updateUser: (username, patch) =>
+      Effect.gen(function* () {
+        const row = yield* query("getUserForUpdate", () =>
+          db
+            .prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE")
+            .bind(username)
+            .first(),
+        );
+        if (!row) return yield* new ForgeNotFoundError({ entity: "User", key: username });
+        const existing = mapUser(row);
+        const updated: User = {
+          ...existing,
+          displayName: patch.displayName ?? existing.displayName,
+          email: patch.email ?? existing.email,
+          passwordHash:
+            patch.passwordHash !== undefined ? patch.passwordHash : (existing.passwordHash ?? null),
+          visibility: patch.visibility ?? existing.visibility ?? "public",
+        };
+        yield* query("updateUser", () =>
+          db
+            .prepare(
+              "UPDATE users SET display_name = ?, email = ?, password_hash = ?, visibility = ? WHERE id = ?",
+            )
+            .bind(
+              updated.displayName,
+              updated.email,
+              updated.passwordHash ?? null,
+              updated.visibility ?? "public",
+              updated.id,
+            )
+            .run(),
+        );
+        return updated;
+      }),
+
     createRepo: (input) =>
       Effect.gen(function* () {
-        const now = nowIso();
+        const id = yield* nextId;
+        const now = yield* nowIso;
         const repo: Repository = {
-          id: newId(),
+          id,
           owner: input.owner,
           name: input.name,
           description: input.description ?? "",
@@ -294,7 +395,7 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
                   entity: "Repository",
                   message: `Repository "${input.owner}/${input.name}" already exists`,
                 })
-              : new ForgeStorageError({ message: "D1 createRepo failed", cause }),
+              : new ForgeStorageError({ message: "SQLite createRepo failed", cause }),
         });
         return repo;
       }),
@@ -324,12 +425,21 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
         return res.results.map(mapRepo);
       }),
 
+    listAllRepos: () =>
+      query("listAllRepos", async () => {
+        const res = await db
+          .prepare("SELECT * FROM repositories ORDER BY owner ASC, name ASC")
+          .all();
+        return res.results.map(mapRepo);
+      }),
+
     createIssue: (input) =>
       Effect.gen(function* () {
         const number = yield* allocNumber(input.repoId);
-        const now = nowIso();
+        const id = yield* nextId;
+        const now = yield* nowIso;
         const issue: Issue = {
-          id: newId(),
+          id,
           repoId: input.repoId,
           number,
           title: input.title,
@@ -402,13 +512,14 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
           return yield* new ForgeNotFoundError({ entity: "Issue", key: `${repoId}#${number}` });
         }
         const existing = mapIssue(row);
+        const updatedAt = yield* nowIso;
         const updated: Issue = {
           ...existing,
           title: patch.title ?? existing.title,
           body: patch.body ?? existing.body,
           state: patch.state ?? existing.state,
           labels: patch.labels ? [...patch.labels] : existing.labels,
-          updatedAt: nowIso(),
+          updatedAt,
         };
         yield* query("updateIssue", () =>
           db
@@ -432,9 +543,10 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
     createPullRequest: (input) =>
       Effect.gen(function* () {
         const number = yield* allocNumber(input.repoId);
-        const now = nowIso();
+        const id = yield* nextId;
+        const now = yield* nowIso;
         const pr: PullRequest = {
-          id: newId(),
+          id,
           repoId: input.repoId,
           number,
           title: input.title,
@@ -444,13 +556,14 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
           headRef: input.headRef,
           baseRef: input.baseRef,
           mergeCommitOid: null,
+          mergedBy: null,
           createdAt: now,
           updatedAt: now,
         };
         yield* query("createPullRequest", () =>
           db
             .prepare(
-              "INSERT INTO pull_requests (id, repo_id, number, title, body, state, author_username, head_ref, base_ref, merge_commit_oid, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+              "INSERT INTO pull_requests (id, repo_id, number, title, body, state, author_username, head_ref, base_ref, merge_commit_oid, merged_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(
               pr.id,
@@ -463,6 +576,7 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
               pr.headRef,
               pr.baseRef,
               pr.mergeCommitOid,
+              pr.mergedBy ?? null,
               pr.createdAt,
               pr.updatedAt,
             )
@@ -519,6 +633,7 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
           });
         }
         const existing = mapPr(row);
+        const updatedAt = yield* nowIso;
         const updated: PullRequest = {
           ...existing,
           title: patch.title ?? existing.title,
@@ -526,18 +641,20 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
           state: patch.state ?? existing.state,
           mergeCommitOid:
             patch.mergeCommitOid !== undefined ? patch.mergeCommitOid : existing.mergeCommitOid,
-          updatedAt: nowIso(),
+          mergedBy: patch.mergedBy !== undefined ? patch.mergedBy : (existing.mergedBy ?? null),
+          updatedAt,
         };
         yield* query("updatePullRequest", () =>
           db
             .prepare(
-              "UPDATE pull_requests SET title = ?, body = ?, state = ?, merge_commit_oid = ?, updated_at = ? WHERE repo_id = ? AND number = ?",
+              "UPDATE pull_requests SET title = ?, body = ?, state = ?, merge_commit_oid = ?, merged_by = ?, updated_at = ? WHERE repo_id = ? AND number = ?",
             )
             .bind(
               updated.title,
               updated.body,
               updated.state,
               updated.mergeCommitOid,
+              updated.mergedBy ?? null,
               updated.updatedAt,
               repoId,
               number,
@@ -549,14 +666,16 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
 
     addComment: (input) =>
       Effect.gen(function* () {
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
         const comment: Comment = {
-          id: newId(),
+          id,
           repoId: input.repoId,
           targetType: input.targetType,
           targetNumber: input.targetNumber,
           authorUsername: input.authorUsername,
           body: input.body,
-          createdAt: nowIso(),
+          createdAt,
         };
         yield* query("addComment", () =>
           db
@@ -592,7 +711,7 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
       query("saveAccessToken", async () => {
         await db
           .prepare(
-            "INSERT INTO access_tokens (id, user_id, name, token_hash, scopes_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO access_tokens (id, user_id, name, token_hash, scopes_json, is_service, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
           )
           .bind(
             record.id,
@@ -600,6 +719,7 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
             record.name,
             record.tokenHash,
             JSON.stringify(record.scopes),
+            record.isService ? 1 : 0,
             record.createdAt,
           )
           .run();
@@ -612,48 +732,113 @@ export const makeD1MetadataStoreLayer = (db: D1DatabaseLike): Layer.Layer<Metada
           .bind(tokenHash)
           .first();
         if (!row) return undefined;
-        return {
-          id: String(row.id),
-          userId: String(row.user_id),
-          name: String(row.name),
-          tokenHash: String(row.token_hash),
-          scopes: JSON.parse(String(row.scopes_json)) as ReadonlyArray<string>,
-          createdAt: String(row.created_at),
-        } satisfies AccessTokenRecord;
+        return mapAccessToken(row);
+      }),
+
+    listAccessTokens: (userId) =>
+      query("listAccessTokens", async () => {
+        const res = await db
+          .prepare("SELECT * FROM access_tokens WHERE user_id = ? ORDER BY created_at ASC")
+          .bind(userId)
+          .all();
+        return res.results.map(mapAccessToken);
+      }),
+
+    deleteAccessToken: (userId, tokenId) =>
+      query("deleteAccessToken", async () => {
+        await db
+          .prepare("DELETE FROM access_tokens WHERE user_id = ? AND (id = ? OR name = ?)")
+          .bind(userId, tokenId, tokenId)
+          .run();
       }),
 
     listWebhooks: (repoId) =>
       query("listWebhooks", async () => {
-        const res = await db.prepare("SELECT * FROM webhooks WHERE repo_id = ?").bind(repoId).all();
-        return res.results.map((row): Webhook => ({
-          id: String(row.id),
-          repoId: String(row.repo_id),
-          url: String(row.url),
-          events: JSON.parse(String(row.events_json)) as ReadonlyArray<string>,
-          active: Number(row.active) === 1,
-          createdAt: String(row.created_at),
-        }));
+        const res = await db
+          .prepare("SELECT * FROM webhooks WHERE repo_id = ? ORDER BY created_at ASC")
+          .bind(repoId)
+          .all();
+        return res.results.map(mapWebhook);
       }),
 
-    createWebhook: (repoId, url, events) =>
+    createWebhook: (repoId, url, events, options) =>
       Effect.gen(function* () {
+        const id = yield* nextId;
+        const createdAt = yield* nowIso;
+        const isSystem = options?.isSystem ?? repoId === "*";
+        const active = options?.active ?? true;
+        const secret = options?.secret ?? null;
         const hook: Webhook = {
-          id: newId(),
+          id,
           repoId,
           url,
           events: [...events],
-          active: true,
-          createdAt: nowIso(),
+          active,
+          secret,
+          isSystem,
+          createdAt,
         };
         yield* query("createWebhook", () =>
           db
             .prepare(
-              "INSERT INTO webhooks (id, repo_id, url, events_json, active, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+              "INSERT INTO webhooks (id, repo_id, url, events_json, active, secret, is_system, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
-            .bind(hook.id, hook.repoId, hook.url, JSON.stringify(hook.events), 1, hook.createdAt)
+            .bind(
+              hook.id,
+              hook.repoId,
+              hook.url,
+              JSON.stringify(hook.events),
+              hook.active ? 1 : 0,
+              hook.secret ?? null,
+              hook.isSystem ? 1 : 0,
+              hook.createdAt,
+            )
             .run(),
         );
         return hook;
       }),
+
+    listSystemWebhooks: () =>
+      query("listSystemWebhooks", async () => {
+        const res = await db
+          .prepare(
+            "SELECT * FROM webhooks WHERE is_system = 1 OR repo_id = '*' ORDER BY created_at ASC",
+          )
+          .all();
+        return res.results.map(mapWebhook);
+      }),
+
+    updateWebhook: (id, patch) =>
+      Effect.gen(function* () {
+        const row = yield* query("getWebhookForUpdate", () =>
+          db.prepare("SELECT * FROM webhooks WHERE id = ?").bind(id).first(),
+        );
+        if (!row) return yield* new ForgeNotFoundError({ entity: "Webhook", key: id });
+        const existing = mapWebhook(row);
+        const updated: Webhook = {
+          ...existing,
+          url: patch.url ?? existing.url,
+          events: patch.events ? [...patch.events] : existing.events,
+          active: patch.active ?? existing.active,
+          secret: patch.secret !== undefined ? patch.secret : (existing.secret ?? null),
+        };
+        yield* query("updateWebhook", () =>
+          db
+            .prepare(
+              "UPDATE webhooks SET url = ?, events_json = ?, active = ?, secret = ? WHERE id = ?",
+            )
+            .bind(
+              updated.url,
+              JSON.stringify(updated.events),
+              updated.active ? 1 : 0,
+              updated.secret ?? null,
+              updated.id,
+            )
+            .run(),
+        );
+        return updated;
+      }),
   });
 };
+
+export const makeD1MetadataStoreLayer = makeSqliteMetadataStoreLayer;

@@ -84,12 +84,12 @@ importers:
       '@effect-forge/actions':
         specifier: workspace:*
         version: link:../../packages/actions
-      '@effect-forge/cloudflare':
-        specifier: workspace:*
-        version: link:../../packages/cloudflare
       '@effect-forge/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@effect-forge/factory-api':
+        specifier: workspace:*
+        version: link:../../packages/factory-api
       '@effect-forge/federation':
         specifier: workspace:*
         version: link:../../packages/federation
@@ -105,6 +105,9 @@ importers:
       '@effect-forge/registry':
         specifier: workspace:*
         version: link:../../packages/registry
+      '@effect-forge/sqlite':
+        specifier: workspace:*
+        version: link:../../packages/sqlite
       '@effect-forge/ui':
         specifier: workspace:*
         version: link:../../packages/ui
@@ -133,21 +136,40 @@ importers:
       '@effect-forge/core':
         specifier: workspace:*
         version: link:../core
-      '@effect-forge/federation':
-        specifier: workspace:*
-        version: link:../federation
       '@effect-forge/git':
         specifier: workspace:*
         version: link:../git
+      '@effect-forge/sqlite':
+        specifier: workspace:*
+        version: link:../sqlite
+      effect:
+        specifier: ^4.2.0
+        version: 4.2.0
+    devDependencies:
+      '@effect-forge/federation':
+        specifier: workspace:*
+        version: link:../federation
       '@effect-forge/registry':
         specifier: workspace:*
         version: link:../registry
+
+  packages/core:
+    dependencies:
+      '@effect-forge/git':
+        specifier: workspace:*
+        version: link:../git
       effect:
         specifier: ^4.2.0
         version: 4.2.0
 
-  packages/core:
+  packages/factory-api:
     dependencies:
+      '@effect-forge/actions':
+        specifier: workspace:*
+        version: link:../actions
+      '@effect-forge/core':
+        specifier: workspace:*
+        version: link:../core
       '@effect-forge/git':
         specifier: workspace:*
         version: link:../git
@@ -202,18 +224,21 @@ importers:
       '@effect-forge/actions':
         specifier: workspace:*
         version: link:../actions
-      '@effect-forge/cloudflare':
-        specifier: workspace:*
-        version: link:../cloudflare
       '@effect-forge/core':
         specifier: workspace:*
         version: link:../core
+      '@effect-forge/factory-api':
+        specifier: workspace:*
+        version: link:../factory-api
       '@effect-forge/git':
         specifier: workspace:*
         version: link:../git
       '@effect-forge/http':
         specifier: workspace:*
         version: link:../http
+      '@effect-forge/sqlite':
+        specifier: workspace:*
+        version: link:../sqlite
       effect:
         specifier: ^4.2.0
         version: 4.2.0
@@ -227,6 +252,27 @@ importers:
       '@effect-forge/core':
         specifier: workspace:*
         version: link:../core
+      effect:
+        specifier: ^4.2.0
+        version: 4.2.0
+
+  packages/sqlite:
+    dependencies:
+      '@effect-forge/actions':
+        specifier: workspace:*
+        version: link:../actions
+      '@effect-forge/core':
+        specifier: workspace:*
+        version: link:../core
+      '@effect-forge/federation':
+        specifier: workspace:*
+        version: link:../federation
+      '@effect-forge/git':
+        specifier: workspace:*
+        version: link:../git
+      '@effect-forge/registry':
+        specifier: workspace:*
+        version: link:../registry
       effect:
         specifier: ^4.2.0
         version: 4.2.0

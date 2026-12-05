@@ -1,6 +1,7 @@
 import { bytesToHex, hexToBytes } from "@effect-forge/git";
 import { Context, Effect, Layer, Option } from "effect";
 import { ForgeStorageError } from "./Errors.js";
+import { nextId, nowIso } from "./Runtime.js";
 import type { SecretMetadata } from "./Schema.js";
 
 const textEncoder = new TextEncoder();
@@ -113,6 +114,76 @@ export const redactSecrets = (text: string, secretValues: ReadonlyArray<string>)
   return result;
 };
 
+const PBKDF2_ITERATIONS = 100_000;
+
+export const hashPassword = (password: string): Effect.Effect<string, ForgeStorageError> =>
+  Effect.tryPromise({
+    try: async () => {
+      const salt = new Uint8Array(16);
+      globalThis.crypto.getRandomValues(salt);
+      const keyMaterial = await globalThis.crypto.subtle.importKey(
+        "raw",
+        toOwnedBytes(textEncoder.encode(password)),
+        "PBKDF2",
+        false,
+        ["deriveBits"],
+      );
+      const bits = await globalThis.crypto.subtle.deriveBits(
+        { name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" },
+        keyMaterial,
+        256,
+      );
+      return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(new Uint8Array(bits))}`;
+    },
+    catch: (cause) =>
+      new ForgeStorageError({
+        message: "Failed to hash password with PBKDF2-SHA256",
+        cause,
+      }),
+  });
+
+export const verifyPassword = (
+  password: string,
+  hash: string,
+): Effect.Effect<boolean, ForgeStorageError> =>
+  Effect.tryPromise({
+    try: async () => {
+      const parts = hash.split("$");
+      if (parts.length !== 4 || parts[0] !== "pbkdf2_sha256") return false;
+      const iterations = Number.parseInt(parts[1] ?? "", 10);
+      const saltHex = parts[2] ?? "";
+      const expectedHex = parts[3] ?? "";
+      if (!Number.isFinite(iterations) || iterations <= 0 || !saltHex || !expectedHex) {
+        return false;
+      }
+      const salt = toOwnedBytes(hexToBytes(saltHex));
+      const keyMaterial = await globalThis.crypto.subtle.importKey(
+        "raw",
+        toOwnedBytes(textEncoder.encode(password)),
+        "PBKDF2",
+        false,
+        ["deriveBits"],
+      );
+      const bits = await globalThis.crypto.subtle.deriveBits(
+        { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+        keyMaterial,
+        256,
+      );
+      const actualHex = bytesToHex(new Uint8Array(bits));
+      if (actualHex.length !== expectedHex.length) return false;
+      let diff = 0;
+      for (let i = 0; i < actualHex.length; i++) {
+        diff |= actualHex.charCodeAt(i) ^ expectedHex.charCodeAt(i);
+      }
+      return diff === 0;
+    },
+    catch: (cause) =>
+      new ForgeStorageError({
+        message: "Failed to verify password with PBKDF2-SHA256",
+        cause,
+      }),
+  });
+
 export interface SecretsKeyShape {
   readonly key: string;
 }
@@ -175,10 +246,11 @@ export const makeInMemorySecretsStore = (keyMaterial?: string): SecretsStoreShap
         const env = input.environment ?? null;
         const mapKey = makeKey(input.repoId, input.name, env);
         const existing = entries.get(mapKey);
-        const now = new Date().toISOString();
+        const now = yield* nowIso;
+        const id = existing?.metadata.id ?? (yield* nextId);
         const encrypted = yield* encryptSecret(input.value, key);
         const metadata: SecretMetadata = {
-          id: existing?.metadata.id ?? globalThis.crypto.randomUUID(),
+          id,
           repoId: input.repoId,
           name: input.name,
           environment: env,

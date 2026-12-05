@@ -14,10 +14,11 @@ import {
   type MergeResult,
   type Oid,
   parseCommit,
+  parsePktLines,
   parseTree,
   type SmartHttpResponse,
 } from "@effect-forge/git";
-import { Context, Effect, Layer, Option } from "effect";
+import { Context, Effect, Layer, Option, type Scope } from "effect";
 import {
   type ArchiveFileEntry,
   type ArchiveFormat,
@@ -28,8 +29,26 @@ import {
   type ForgeError,
   ForgeForbiddenError,
   ForgeNotFoundError,
+  ForgeUnauthorizedError,
   ForgeValidationError,
 } from "./Errors.js";
+import {
+  branchProtectionToMergePolicy,
+  commitStatusToCheck,
+  evaluateGate,
+  type FactoryEvent,
+  type FactoryEventHandler,
+  FactoryEventStore,
+  type FactoryRole,
+  formatGateBlocker,
+  type Gate,
+  makeInMemoryFactoryEventStore,
+  type MergePolicy,
+  mergePolicyToBranchProtectionInput,
+  permissionToFactoryRole,
+  pullRequestReviewToFactoryReview,
+  type SequencedFactoryEvent,
+} from "./FactoryDomain.js";
 import {
   makeInMemoryAuditStore,
   makeInMemoryBlobStore,
@@ -38,6 +57,7 @@ import {
   makeInMemoryEnvironmentStore,
   makeInMemoryMultiTenantStore,
 } from "./InMemory.js";
+import { nextId, nowIso, nowUnixSeconds } from "./Runtime.js";
 import type {
   AccessTokenRecord,
   AuditActorType,
@@ -66,7 +86,7 @@ import type {
   User,
   Webhook,
 } from "./Schema.js";
-import { makeInMemorySecretsStore, SecretsKey, SecretsStore } from "./Secrets.js";
+import { makeInMemorySecretsStore, SecretsKey, SecretsStore, verifyPassword } from "./Secrets.js";
 import {
   AuditStore,
   AuthService,
@@ -75,12 +95,16 @@ import {
   CommitStatusStore,
   type CreateOrganizationInput,
   type CreateUserInput,
+  type CreateWebhookOptions,
   EnvironmentStore,
   type ForgeGitEvent,
+  GitEventBus,
   GitEventDispatcher,
   MetadataStore,
   MultiTenantStore,
   type UpdateIssueInput,
+  type UpdateUserInput,
+  type UpdateWebhookInput,
   WebhookDispatcher,
 } from "./Services.js";
 
@@ -118,6 +142,7 @@ export interface SetForgeCommitStatusInput {
 
 export interface MergePullRequestOptions {
   readonly strategy?: MergeStrategy | undefined;
+  readonly mergedBy?: string | undefined;
 }
 
 export interface ExportArchiveResult {
@@ -130,11 +155,31 @@ export interface ForgeServiceShape {
   readonly createUser: (input: CreateUserInput) => Effect.Effect<User, ForgeError>;
   readonly getUser: (username: string) => Effect.Effect<User, ForgeError>;
   readonly listUsers: () => Effect.Effect<ReadonlyArray<User>, ForgeError>;
+  readonly updateUser: (
+    username: string,
+    patch: UpdateUserInput,
+  ) => Effect.Effect<User, ForgeError>;
+  readonly authenticateBasic: (
+    username: string,
+    password: string,
+  ) => Effect.Effect<User, ForgeError>;
   readonly createAccessToken: (
     username: string,
     name: string,
     scopes?: ReadonlyArray<string>,
   ) => Effect.Effect<{ readonly token: string; readonly record: AccessTokenRecord }, ForgeError>;
+  readonly createServiceToken: (
+    username: string,
+    name: string,
+    scopes?: ReadonlyArray<string>,
+  ) => Effect.Effect<{ readonly token: string; readonly record: AccessTokenRecord }, ForgeError>;
+  readonly listAccessTokens: (
+    username: string,
+  ) => Effect.Effect<ReadonlyArray<AccessTokenRecord>, ForgeError>;
+  readonly deleteAccessToken: (
+    username: string,
+    tokenId: string,
+  ) => Effect.Effect<void, ForgeError>;
 
   readonly createRepo: (input: CreateForgeRepoInput) => Effect.Effect<Repository, ForgeError>;
   readonly provisionRepo: (
@@ -143,6 +188,9 @@ export interface ForgeServiceShape {
   readonly getRepo: (owner: string, name: string) => Effect.Effect<Repository, ForgeError>;
   readonly listReposByOwner: (
     owner: string,
+  ) => Effect.Effect<ReadonlyArray<Repository>, ForgeError>;
+  readonly listAccessibleRepos: (
+    username: string,
   ) => Effect.Effect<ReadonlyArray<Repository>, ForgeError>;
 
   readonly listBranches: (
@@ -290,6 +338,13 @@ export interface ForgeServiceShape {
       readonly branchPattern: string;
       readonly requireApprovals?: number | undefined;
       readonly allowForcePush?: boolean | undefined;
+      readonly enablePush?: boolean | undefined;
+      readonly enableStatusCheck?: boolean | undefined;
+      readonly statusCheckContexts?: ReadonlyArray<string> | undefined;
+      readonly blockOnRejectedReviews?: boolean | undefined;
+      readonly dismissStaleApprovals?: boolean | undefined;
+      readonly enableMergeWhitelist?: boolean | undefined;
+      readonly mergeWhitelistUsernames?: ReadonlyArray<string> | undefined;
     },
   ) => Effect.Effect<BranchProtectionRule, ForgeError>;
   readonly listBranchProtections: (
@@ -302,16 +357,59 @@ export interface ForgeServiceShape {
     branchPattern: string,
   ) => Effect.Effect<void, ForgeError>;
 
+  readonly setMergePolicy: (
+    owner: string,
+    name: string,
+    policy: MergePolicy,
+  ) => Effect.Effect<MergePolicy, ForgeError>;
+  readonly getMergePolicy: (
+    owner: string,
+    name: string,
+    branch: string,
+  ) => Effect.Effect<MergePolicy | undefined, ForgeError>;
+  readonly listMergePolicies: (
+    owner: string,
+    name: string,
+  ) => Effect.Effect<ReadonlyArray<MergePolicy>, ForgeError>;
+  readonly evaluateChangeGate: (
+    owner: string,
+    name: string,
+    number: number,
+    viewer: string | undefined,
+  ) => Effect.Effect<Gate, ForgeError>;
+
+  readonly appendFactoryEvent: (
+    event: FactoryEvent,
+  ) => Effect.Effect<SequencedFactoryEvent, ForgeError>;
+  readonly listFactoryEventsSince: (
+    lastSeq: number,
+  ) => Effect.Effect<ReadonlyArray<SequencedFactoryEvent>, ForgeError>;
+  readonly subscribeFactoryEvents: (
+    handler: FactoryEventHandler,
+  ) => Effect.Effect<void, never, Scope.Scope>;
+
   readonly createWebhook: (
     owner: string,
     name: string,
     url: string,
     events: ReadonlyArray<string>,
+    options?: CreateWebhookOptions,
   ) => Effect.Effect<Webhook, ForgeError>;
   readonly listWebhooks: (
     owner: string,
     name: string,
   ) => Effect.Effect<ReadonlyArray<Webhook>, ForgeError>;
+  readonly listSystemWebhooks: () => Effect.Effect<ReadonlyArray<Webhook>, ForgeError>;
+  readonly createSystemWebhook: (input: {
+    readonly url: string;
+    readonly events: ReadonlyArray<string>;
+    readonly secret?: string | null | undefined;
+    readonly active?: boolean | undefined;
+  }) => Effect.Effect<Webhook, ForgeError>;
+  readonly updateSystemWebhook: (
+    id: string,
+    patch: UpdateWebhookInput,
+  ) => Effect.Effect<Webhook, ForgeError>;
 
   readonly createOrg: (input: CreateOrganizationInput) => Effect.Effect<Organization, ForgeError>;
   readonly getOrg: (name: string) => Effect.Effect<Organization, ForgeError>;
@@ -674,45 +772,188 @@ export const ForgeServiceLive: Layer.Layer<
     const auditStore = Option.isSome(auditStoreOpt)
       ? auditStoreOpt.value
       : makeInMemoryAuditStore();
+    const factoryEventsOpt = yield* Effect.serviceOption(FactoryEventStore);
+    const factoryEvents = Option.isSome(factoryEventsOpt)
+      ? factoryEventsOpt.value
+      : yield* makeInMemoryFactoryEventStore;
+    const emitFactoryEvent = (event: FactoryEvent): Effect.Effect<void> =>
+      Effect.ignore(factoryEvents.append(event));
     const gitEventOpt = yield* Effect.serviceOption(GitEventDispatcher);
+    const gitBusOpt = yield* Effect.serviceOption(GitEventBus);
     const emitGitEvent = (event: ForgeGitEvent): Effect.Effect<void> =>
-      Option.isSome(gitEventOpt) ? gitEventOpt.value.emit(event) : Effect.void;
+      Effect.gen(function* () {
+        if (Option.isSome(gitEventOpt)) {
+          yield* gitEventOpt.value.emit(event);
+        }
+        if (Option.isSome(gitBusOpt)) {
+          yield* gitBusOpt.value.publish(event);
+        }
+      });
     const authOpt = yield* Effect.serviceOption(AuthService);
 
     const resolveRepo = (owner: string, rawName: string) =>
       metadata.getRepo(owner, stripGitSuffix(rawName));
 
-    const enforceBranchProtection = (repoId: string, baseRef: string, pullNumber: number) =>
+    const checkRepoAccessInternal = (
+      repo: Repository,
+      username: string | undefined,
+      required: PermissionLevel,
+    ) =>
       Effect.gen(function* () {
-        const branchName = stripBranchPrefix(baseRef);
+        const neededRank = permissionRank(required);
+        if (!repo.isPrivate && neededRank <= permissionRank("read")) {
+          return true;
+        }
+        if (!username) {
+          return false;
+        }
+        const lowerUser = username.toLowerCase();
+        if (repo.owner.toLowerCase() === lowerUser) {
+          return true;
+        }
+        const user = yield* Effect.catch(metadata.getUserByUsername(username), () =>
+          Effect.succeed(undefined),
+        );
+        if (user?.isAdmin) {
+          return true;
+        }
+        let maxRank = 0;
+        const collaborators = yield* multiTenant.listCollaborators(repo.id);
+        for (const entry of collaborators) {
+          if (entry.username.toLowerCase() === lowerUser) {
+            maxRank = Math.max(maxRank, permissionRank(entry.permission));
+          }
+        }
+        const org = yield* Effect.catch(multiTenant.getOrgByName(repo.owner), () =>
+          Effect.succeed(undefined),
+        );
+        if (org) {
+          const teams = yield* multiTenant.listTeams(org.id);
+          for (const team of teams) {
+            if (team.members.some((m) => m.toLowerCase() === lowerUser)) {
+              maxRank = Math.max(maxRank, permissionRank(team.permission));
+            }
+          }
+        }
+        return maxRank >= neededRank;
+      });
+
+    const enforcePushProtection = (repoId: string, branchRef: string) =>
+      Effect.gen(function* () {
+        const branchName = stripBranchPrefix(branchRef);
         const rules = yield* collab.listBranchProtections(repoId);
         const matching = rules.filter((r) => matchesBranchPattern(r.branchPattern, branchName));
-        if (matching.length === 0) return;
-
-        const requiredApprovals = matching.reduce((max, r) => Math.max(max, r.requireApprovals), 0);
-        const reviews = yield* collab.listPullRequestReviews(repoId, pullNumber);
-
-        // Keep the latest review state per reviewer
-        const latestByReviewer = new Map<string, PullRequestReviewState>();
-        for (const review of reviews) {
-          latestByReviewer.set(review.authorUsername.toLowerCase(), review.state);
-        }
-
-        let approvals = 0;
-        for (const state of latestByReviewer.values()) {
-          if (state === "changes_requested") {
+        for (const rule of matching) {
+          if (rule.enablePush === false) {
             return yield* new ForgeForbiddenError({
-              message: `Branch "${branchName}" is protected: pull request #${pullNumber} has requested changes`,
+              message: `Direct pushes to protected branch "${branchName}" are not allowed`,
             });
           }
-          if (state === "approved") {
-            approvals += 1;
+        }
+      });
+
+    const dismissStaleReviewsForBranch = (repo: Repository, branchRef: string) =>
+      Effect.gen(function* () {
+        const normalized = normalizeBranchRef(branchRef);
+        const openPrs = yield* metadata.listPullRequests(repo.id, "open");
+        const rules = yield* collab.listBranchProtections(repo.id);
+        for (const pr of openPrs) {
+          if (normalizeBranchRef(pr.headRef) !== normalized) continue;
+          const baseName = stripBranchPrefix(pr.baseRef);
+          const matching = rules.filter((r) => matchesBranchPattern(r.branchPattern, baseName));
+          if (matching.some((r) => r.dismissStaleApprovals === true)) {
+            yield* collab.dismissStaleReviews(repo.id, pr.number);
+          }
+          yield* emitFactoryEvent({
+            type: "change.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            number: pr.number,
+            reason: "pushed",
+          });
+        }
+      });
+
+    const buildRepoRoleMap = (repo: Repository) =>
+      Effect.gen(function* () {
+        const roles: Record<string, FactoryRole> = {
+          [repo.owner.toLowerCase()]: "admin",
+        };
+        const users = yield* metadata.listUsers();
+        for (const u of users) {
+          if (u.isAdmin) {
+            roles[u.username.toLowerCase()] = "admin";
           }
         }
+        const collaborators = yield* multiTenant.listCollaborators(repo.id);
+        for (const c of collaborators) {
+          const key = c.username.toLowerCase();
+          const role = permissionToFactoryRole(c.permission);
+          if (roles[key] !== "admin") {
+            roles[key] = role;
+          }
+        }
+        const org = yield* Effect.catch(multiTenant.getOrgByName(repo.owner), () =>
+          Effect.succeed(undefined),
+        );
+        if (org) {
+          const teams = yield* multiTenant.listTeams(org.id);
+          for (const team of teams) {
+            const role = permissionToFactoryRole(team.permission);
+            for (const member of team.members) {
+              const key = member.toLowerCase();
+              if (roles[key] !== "admin" && (role === "admin" || roles[key] !== "writer")) {
+                roles[key] = role;
+              }
+            }
+          }
+        }
+        return roles;
+      });
 
-        if (approvals < requiredApprovals) {
+    const evaluateChangeGateForRepo = (
+      repo: Repository,
+      pr: PullRequest,
+      headOid: Oid,
+      viewer: string | undefined,
+    ) =>
+      Effect.gen(function* () {
+        const branchName = stripBranchPrefix(pr.baseRef);
+        const rules = yield* collab.listBranchProtections(repo.id);
+        const matchingRule = rules.find((r) => matchesBranchPattern(r.branchPattern, branchName));
+        const policy = matchingRule ? branchProtectionToMergePolicy(matchingRule) : undefined;
+        const statuses = yield* commitStatuses.listStatuses(repo.id, headOid);
+        const reviews = yield* collab.listPullRequestReviews(repo.id, pr.number);
+        const roles = yield* buildRepoRoleMap(repo);
+
+        return evaluateGate({
+          policy,
+          change: {
+            author: pr.authorUsername,
+            headSha: headOid,
+            mergeable: true,
+          },
+          checks: statuses.map(commitStatusToCheck),
+          reviews: reviews
+            .filter((r) => r.dismissed !== true)
+            .map(pullRequestReviewToFactoryReview),
+          viewer,
+          roles,
+        });
+      });
+
+    const enforceBranchProtection = (
+      repo: Repository,
+      pr: PullRequest,
+      headOid: Oid,
+      mergerUsername: string,
+    ) =>
+      Effect.gen(function* () {
+        const gate = yield* evaluateChangeGateForRepo(repo, pr, headOid, mergerUsername);
+        if (!gate.canMerge) {
+          const message = gate.blockers.map(formatGateBlocker).join("; ");
           return yield* new ForgeForbiddenError({
-            message: `Branch "${branchName}" requires at least ${requiredApprovals} approval(s), found ${approvals}`,
+            message:
+              message || `Merge blocked by branch policy on "${stripBranchPrefix(pr.baseRef)}"`,
           });
         }
       });
@@ -796,6 +1037,31 @@ export const ForgeServiceLive: Layer.Layer<
       getUser: (username) => metadata.getUserByUsername(username),
       listUsers: () => metadata.listUsers(),
 
+      updateUser: (username, patch) => metadata.updateUser(username, patch),
+
+      authenticateBasic: (username, password) =>
+        Effect.gen(function* () {
+          if (Option.isSome(authOpt)) {
+            return yield* authOpt.value.authenticateBasic(username, password);
+          }
+          const user = yield* Effect.catch(metadata.getUserByUsername(username), () =>
+            Effect.succeed(undefined),
+          );
+          if (user?.passwordHash) {
+            const ok = yield* verifyPassword(password, user.passwordHash);
+            if (ok) return user;
+          }
+          const hash = yield* sha256Hex(password);
+          const record = yield* metadata.findAccessTokenByHash(hash);
+          if (record) {
+            const tokenUser = yield* metadata.getUserById(record.userId);
+            if (!username || tokenUser.username.toLowerCase() === username.toLowerCase()) {
+              return tokenUser;
+            }
+          }
+          return yield* new ForgeUnauthorizedError({ message: "Invalid credentials" });
+        }),
+
       createAccessToken: (username, name, scopes = ["repo", "user"]) =>
         Effect.gen(function* () {
           const user = yield* metadata.getUserByUsername(username);
@@ -807,15 +1073,51 @@ export const ForgeServiceLive: Layer.Layer<
           const token = `ef_${bytesToHex(rawBytes)}`;
           const tokenHash = yield* sha256Hex(token);
           const record: AccessTokenRecord = {
-            id: globalThis.crypto.randomUUID(),
+            id: yield* nextId,
             userId: user.id,
             name,
             tokenHash,
             scopes: [...scopes],
-            createdAt: new Date().toISOString(),
+            isService: false,
+            createdAt: yield* nowIso,
           };
           yield* metadata.saveAccessToken(record);
           return { token, record };
+        }),
+
+      createServiceToken: (username, name, scopes = ["all"]) =>
+        Effect.gen(function* () {
+          const user = yield* metadata.getUserByUsername(username);
+          if (Option.isSome(authOpt)) {
+            return yield* authOpt.value.createServiceToken(user.id, name, scopes);
+          }
+          const rawBytes = new Uint8Array(24);
+          globalThis.crypto.getRandomValues(rawBytes);
+          const token = `ef_${bytesToHex(rawBytes)}`;
+          const tokenHash = yield* sha256Hex(token);
+          const record: AccessTokenRecord = {
+            id: yield* nextId,
+            userId: user.id,
+            name,
+            tokenHash,
+            scopes: [...scopes],
+            isService: true,
+            createdAt: yield* nowIso,
+          };
+          yield* metadata.saveAccessToken(record);
+          return { token, record };
+        }),
+
+      listAccessTokens: (username) =>
+        Effect.gen(function* () {
+          const user = yield* metadata.getUserByUsername(username);
+          return yield* metadata.listAccessTokens(user.id);
+        }),
+
+      deleteAccessToken: (username, tokenId) =>
+        Effect.gen(function* () {
+          const user = yield* metadata.getUserByUsername(username);
+          yield* metadata.deleteAccessToken(user.id, tokenId);
         }),
 
       createRepo: (input) =>
@@ -827,6 +1129,7 @@ export const ForgeServiceLive: Layer.Layer<
           });
           yield* git.initRepo(repo.id, defaultBranch);
           if (input.autoInit) {
+            const timestamp = yield* nowUnixSeconds;
             yield* git.createCommit(repo.id, {
               ref: `refs/heads/${defaultBranch}`,
               files: {
@@ -835,12 +1138,16 @@ export const ForgeServiceLive: Layer.Layer<
               author: {
                 name: input.owner,
                 email: `${input.owner}@effect-forge.local`,
-                timestamp: Math.floor(Date.now() / 1000),
+                timestamp,
                 timezone: "+0000",
               },
               message: "Initial commit\n",
             });
           }
+          yield* emitFactoryEvent({
+            type: "repo.created",
+            repo: `${repo.owner}/${repo.name}`,
+          });
           return repo;
         }),
 
@@ -856,13 +1163,14 @@ export const ForgeServiceLive: Layer.Layer<
           });
           yield* git.initRepo(repo.id, defaultBranch);
           const ref = `refs/heads/${defaultBranch}`;
+          const timestamp = yield* nowUnixSeconds;
           const commitOid = yield* git.createCommit(repo.id, {
             ref,
             files: input.files,
             author: input.author ?? {
               name: input.owner,
               email: `${input.owner}@effect-forge.local`,
-              timestamp: Math.floor(Date.now() / 1000),
+              timestamp,
               timezone: "+0000",
             },
             message: input.commitMessage ?? "Initial commit\n",
@@ -874,6 +1182,16 @@ export const ForgeServiceLive: Layer.Layer<
             name: repo.name,
             ref,
             commitOid,
+          });
+          yield* emitFactoryEvent({
+            type: "repo.created",
+            repo: `${repo.owner}/${repo.name}`,
+          });
+          yield* emitFactoryEvent({
+            type: "branch.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            branch: defaultBranch,
+            sha: commitOid,
           });
           yield* auditStore.record({
             repoId: repo.id,
@@ -888,6 +1206,24 @@ export const ForgeServiceLive: Layer.Layer<
 
       getRepo: (owner, name) => resolveRepo(owner, name),
       listReposByOwner: (owner) => metadata.listReposByOwner(owner),
+
+      listAccessibleRepos: (username) =>
+        Effect.gen(function* () {
+          const allRepos = yield* metadata.listAllRepos();
+          const lower = username.toLowerCase();
+          const result: Array<Repository> = [];
+          for (const repo of allRepos) {
+            if (repo.owner.toLowerCase() === lower) {
+              result.push(repo);
+              continue;
+            }
+            const collabs = yield* multiTenant.listCollaborators(repo.id);
+            if (collabs.some((c) => c.username.toLowerCase() === lower)) {
+              result.push(repo);
+            }
+          }
+          return result;
+        }),
 
       listBranches: (owner, name) =>
         Effect.gen(function* () {
@@ -917,7 +1253,7 @@ export const ForgeServiceLive: Layer.Layer<
       setCommitStatus: (owner, name, commitOid, input) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          return yield* commitStatuses.setStatus({
+          const status = yield* commitStatuses.setStatus({
             repoId: repo.id,
             commitOid,
             context: input.context,
@@ -925,6 +1261,18 @@ export const ForgeServiceLive: Layer.Layer<
             description: input.description,
             targetUrl: input.targetUrl,
           });
+          yield* emitFactoryEvent({
+            type: "checks.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            sha: commitOid,
+            conclusion:
+              status.state === "success"
+                ? "success"
+                : status.state === "failure" || status.state === "error"
+                  ? "failure"
+                  : null,
+          });
+          return status;
         }),
 
       listCommitStatuses: (owner, name, commitOid) =>
@@ -937,12 +1285,14 @@ export const ForgeServiceLive: Layer.Layer<
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
           const ref = normalizeBranchRef(input.branch);
+          yield* enforcePushProtection(repo.id, ref);
           const commitOid = yield* git.createCommit(repo.id, {
             ref,
             files: input.files,
             author: input.author,
             message: input.message,
           });
+          yield* dismissStaleReviewsForBranch(repo, ref);
           yield* emitGitEvent({
             _tag: "Push",
             repoId: repo.id,
@@ -950,6 +1300,12 @@ export const ForgeServiceLive: Layer.Layer<
             name: repo.name,
             ref,
             commitOid,
+          });
+          yield* emitFactoryEvent({
+            type: "branch.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            branch: stripBranchPrefix(ref),
+            sha: commitOid,
           });
           return commitOid;
         }),
@@ -974,7 +1330,8 @@ export const ForgeServiceLive: Layer.Layer<
               filename: `${prefix}.tar.gz`,
             };
           }
-          const data = createZipArchive(files);
+          const defaultMtime = yield* nowUnixSeconds;
+          const data = createZipArchive(files, defaultMtime);
           return {
             data,
             contentType: "application/zip",
@@ -1019,13 +1376,22 @@ export const ForgeServiceLive: Layer.Layer<
       addComment: (owner, name, targetType, targetNumber, authorUsername, body) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          return yield* metadata.addComment({
+          const comment = yield* metadata.addComment({
             repoId: repo.id,
             targetType,
             targetNumber,
             authorUsername,
             body,
           });
+          if (targetType === "pull") {
+            yield* emitFactoryEvent({
+              type: "change.updated",
+              repo: `${repo.owner}/${repo.name}`,
+              number: targetNumber,
+              reason: "commented",
+            });
+          }
+          return comment;
         }),
 
       listComments: (owner, name, targetType, targetNumber) =>
@@ -1065,6 +1431,12 @@ export const ForgeServiceLive: Layer.Layer<
             baseRef,
             commitOid: headOid,
           });
+          yield* emitFactoryEvent({
+            type: "change.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            number: pr.number,
+            reason: "opened",
+          });
           return pr;
         }),
 
@@ -1083,14 +1455,36 @@ export const ForgeServiceLive: Layer.Layer<
       addPullRequestReview: (owner, name, number, input) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          // Ensure PR exists
-          yield* metadata.getPullRequest(repo.id, number);
+          const pr = yield* metadata.getPullRequest(repo.id, number);
+          if (
+            input.state === "approved" &&
+            pr.authorUsername.toLowerCase() === input.authorUsername.toLowerCase()
+          ) {
+            return yield* new ForgeForbiddenError({
+              message: "Pull request authors cannot approve their own pull request",
+            });
+          }
+          if (
+            input.state === "changes_requested" &&
+            (!input.body || input.body.trim().length === 0)
+          ) {
+            return yield* new ForgeValidationError({
+              message: "Review body is required when requesting changes",
+            });
+          }
+          const official = yield* checkRepoAccessInternal(repo, input.authorUsername, "write");
+          const commitOid = yield* Effect.catch(git.resolveRef(repo.id, pr.headRef), () =>
+            Effect.succeed(null),
+          );
           const review = yield* collab.addPullRequestReview({
             repoId: repo.id,
             pullNumber: number,
             authorUsername: input.authorUsername,
             state: input.state,
             body: input.body,
+            commitOid,
+            official,
+            dismissed: false,
           });
           yield* webhooks.dispatch({
             event: "pull_request_review.submitted",
@@ -1101,6 +1495,12 @@ export const ForgeServiceLive: Layer.Layer<
               reviewer: review.authorUsername,
               state: review.state,
             },
+          });
+          yield* emitFactoryEvent({
+            type: "change.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            number,
+            reason: "reviewed",
           });
           return review;
         }),
@@ -1121,13 +1521,16 @@ export const ForgeServiceLive: Layer.Layer<
               message: `Pull request #${number} is already ${pr.state}`,
             });
           }
-          yield* enforceBranchProtection(repo.id, pr.baseRef, number);
+          const headOid = yield* git.resolveRef(repo.id, pr.headRef);
+          const merger = options?.mergedBy ?? author.name;
+          yield* enforceBranchProtection(repo, pr, headOid, merger);
 
           const strategy: MergeStrategy = options?.strategy ?? "merge";
           const merge = yield* executeMerge(repo.id, pr, author, strategy);
           const updated = yield* metadata.updatePullRequest(repo.id, number, {
             state: "merged",
             mergeCommitOid: merge.commitOid,
+            mergedBy: merger,
           });
           yield* webhooks.dispatch({
             event: "pull_request.merged",
@@ -1139,9 +1542,21 @@ export const ForgeServiceLive: Layer.Layer<
               strategy,
             },
           });
+          yield* emitFactoryEvent({
+            type: "change.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            number: updated.number,
+            reason: "merged",
+          });
+          yield* emitFactoryEvent({
+            type: "branch.updated",
+            repo: `${repo.owner}/${repo.name}`,
+            branch: stripBranchPrefix(pr.baseRef),
+            sha: merge.commitOid,
+          });
           yield* auditStore.record({
             repoId: repo.id,
-            actor: author.name,
+            actor: merger,
             actorType: "human",
             action: "pull_request.merged",
             target: `#${updated.number}`,
@@ -1158,6 +1573,13 @@ export const ForgeServiceLive: Layer.Layer<
             branchPattern: input.branchPattern,
             requireApprovals: input.requireApprovals,
             allowForcePush: input.allowForcePush,
+            enablePush: input.enablePush,
+            enableStatusCheck: input.enableStatusCheck,
+            statusCheckContexts: input.statusCheckContexts,
+            blockOnRejectedReviews: input.blockOnRejectedReviews,
+            dismissStaleApprovals: input.dismissStaleApprovals,
+            enableMergeWhitelist: input.enableMergeWhitelist,
+            mergeWhitelistUsernames: input.mergeWhitelistUsernames,
           });
         }),
 
@@ -1173,10 +1595,46 @@ export const ForgeServiceLive: Layer.Layer<
           return yield* collab.deleteBranchProtection(repo.id, branchPattern);
         }),
 
-      createWebhook: (owner, name, url, events) =>
+      setMergePolicy: (owner, name, policy) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          return yield* metadata.createWebhook(repo.id, url, events);
+          const rule = yield* collab.upsertBranchProtection(
+            mergePolicyToBranchProtectionInput(repo.id, policy),
+          );
+          return branchProtectionToMergePolicy(rule);
+        }),
+
+      getMergePolicy: (owner, name, branch) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const rules = yield* collab.listBranchProtections(repo.id);
+          const match = rules.find((r) => matchesBranchPattern(r.branchPattern, branch));
+          return match ? branchProtectionToMergePolicy(match) : undefined;
+        }),
+
+      listMergePolicies: (owner, name) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const rules = yield* collab.listBranchProtections(repo.id);
+          return rules.map(branchProtectionToMergePolicy);
+        }),
+
+      evaluateChangeGate: (owner, name, number, viewer) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const pr = yield* metadata.getPullRequest(repo.id, number);
+          const headOid = yield* git.resolveRef(repo.id, pr.headRef);
+          return yield* evaluateChangeGateForRepo(repo, pr, headOid, viewer);
+        }),
+
+      appendFactoryEvent: (event) => factoryEvents.append(event),
+      listFactoryEventsSince: (lastSeq) => factoryEvents.listSince(lastSeq),
+      subscribeFactoryEvents: (handler) => factoryEvents.subscribe(handler),
+
+      createWebhook: (owner, name, url, events, options) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* metadata.createWebhook(repo.id, url, events, options);
         }),
 
       listWebhooks: (owner, name) =>
@@ -1184,6 +1642,17 @@ export const ForgeServiceLive: Layer.Layer<
           const repo = yield* resolveRepo(owner, name);
           return yield* metadata.listWebhooks(repo.id);
         }),
+
+      listSystemWebhooks: () => metadata.listSystemWebhooks(),
+
+      createSystemWebhook: (input) =>
+        metadata.createWebhook("*", input.url, input.events, {
+          secret: input.secret,
+          isSystem: true,
+          active: input.active ?? true,
+        }),
+
+      updateSystemWebhook: (id, patch) => metadata.updateWebhook(id, patch),
 
       createOrg: (input) => multiTenant.createOrg(input),
       getOrg: (name) => multiTenant.getOrgByName(name),
@@ -1227,54 +1696,7 @@ export const ForgeServiceLive: Layer.Layer<
       checkRepoAccess: (owner, name, username, required) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
-          const neededRank = permissionRank(required);
-
-          // Public repositories grant read access to everyone
-          if (!repo.isPrivate && neededRank <= permissionRank("read")) {
-            return true;
-          }
-
-          if (!username) {
-            return false;
-          }
-
-          const lowerUser = username.toLowerCase();
-          if (repo.owner.toLowerCase() === lowerUser) {
-            return true;
-          }
-
-          // Site admins always have admin access
-          const user = yield* Effect.catch(metadata.getUserByUsername(username), () =>
-            Effect.succeed(undefined),
-          );
-          if (user?.isAdmin) {
-            return true;
-          }
-
-          let maxRank = 0;
-
-          // Direct repo collaborators
-          const collaborators = yield* multiTenant.listCollaborators(repo.id);
-          for (const entry of collaborators) {
-            if (entry.username.toLowerCase() === lowerUser) {
-              maxRank = Math.max(maxRank, permissionRank(entry.permission));
-            }
-          }
-
-          // Organization team membership (if repo.owner is an org)
-          const org = yield* Effect.catch(multiTenant.getOrgByName(repo.owner), () =>
-            Effect.succeed(undefined),
-          );
-          if (org) {
-            const teams = yield* multiTenant.listTeams(org.id);
-            for (const team of teams) {
-              if (team.members.some((m) => m.toLowerCase() === lowerUser)) {
-                maxRank = Math.max(maxRank, permissionRank(team.permission));
-              }
-            }
-          }
-
-          return maxRank >= neededRank;
+          return yield* checkRepoAccessInternal(repo, username, required);
         }),
 
       createRelease: (owner, name, input) =>
@@ -1513,12 +1935,29 @@ export const ForgeServiceLive: Layer.Layer<
       gitReceivePack: (owner, name, requestBody) =>
         Effect.gen(function* () {
           const repo = yield* resolveRepo(owner, name);
+          // Enforce branch push protection before mutating refs
+          const parsedPkt = yield* Effect.catch(
+            parsePktLines(requestBody, { stopAtFlush: true }),
+            () => Effect.succeed(undefined),
+          );
+          if (parsedPkt) {
+            for (const line of parsedPkt.lines) {
+              if (line._tag !== "Data") continue;
+              const cmdPart = line.text.split("\0")[0]?.trim() ?? "";
+              const parts = cmdPart.split(" ");
+              const targetRef = parts[2];
+              if (targetRef) {
+                yield* enforcePushProtection(repo.id, targetRef);
+              }
+            }
+          }
           const beforeRefs = yield* git.listRefs(repo.id);
           const beforeByName = new Map(beforeRefs.map((r) => [r.name, r.oid]));
           const res = yield* git.receivePack(repo.id, requestBody);
           const afterRefs = yield* git.listRefs(repo.id);
           for (const ref of afterRefs) {
             if (beforeByName.get(ref.name) !== ref.oid) {
+              yield* dismissStaleReviewsForBranch(repo, ref.name);
               yield* emitGitEvent({
                 _tag: "Push",
                 repoId: repo.id,
@@ -1526,6 +1965,12 @@ export const ForgeServiceLive: Layer.Layer<
                 name: repo.name,
                 ref: ref.name,
                 commitOid: ref.oid,
+              });
+              yield* emitFactoryEvent({
+                type: "branch.updated",
+                repo: `${repo.owner}/${repo.name}`,
+                branch: stripBranchPrefix(ref.name),
+                sha: ref.oid,
               });
             }
           }

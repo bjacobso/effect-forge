@@ -1,6 +1,7 @@
 import { concatBytes } from "@effect-forge/git";
 import { Effect } from "effect";
 import { ForgeStorageError } from "./Errors.js";
+import { nowUnixSeconds } from "./Runtime.js";
 
 export type ArchiveFormat = "tar.gz" | "zip";
 
@@ -47,9 +48,11 @@ const splitUstarPath = (path: string): { readonly name: string; readonly prefix:
   return { name: path.slice(-100), prefix: "" };
 };
 
-export const createTarArchive = (files: ReadonlyArray<ArchiveFileEntry>): Uint8Array => {
+export const createTarArchive = (
+  files: ReadonlyArray<ArchiveFileEntry>,
+  defaultMtime = 0,
+): Uint8Array => {
   const chunks: Array<Uint8Array> = [];
-  const defaultMtime = Math.floor(Date.now() / 1000);
 
   for (const file of files) {
     const cleanPath = normalizeArchivePath(file.path);
@@ -108,32 +111,34 @@ export const createTarArchive = (files: ReadonlyArray<ArchiveFileEntry>): Uint8A
 export const createTarGzArchive = (
   files: ReadonlyArray<ArchiveFileEntry>,
 ): Effect.Effect<Uint8Array, ForgeStorageError> =>
-  Effect.tryPromise({
-    try: async () => {
-      const tarBytes = createTarArchive(files);
-      const ownedTar = new Uint8Array(tarBytes.byteLength);
-      ownedTar.set(tarBytes);
+  Effect.flatMap(nowUnixSeconds, (defaultMtime) =>
+    Effect.tryPromise({
+      try: async () => {
+        const tarBytes = createTarArchive(files, defaultMtime);
+        const ownedTar = new Uint8Array(tarBytes.byteLength);
+        ownedTar.set(tarBytes);
 
-      const cs = new CompressionStream("gzip");
-      const writer = cs.writable.getWriter();
-      const writePromise = writer.write(ownedTar).then(() => writer.close());
+        const cs = new CompressionStream("gzip");
+        const writer = cs.writable.getWriter();
+        const writePromise = writer.write(ownedTar).then(() => writer.close());
 
-      const reader = cs.readable.getReader();
-      const outChunks: Array<Uint8Array> = [];
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) outChunks.push(value);
-      }
-      await writePromise;
-      return concatBytes(outChunks);
-    },
-    catch: (cause) =>
-      new ForgeStorageError({
-        message: "Failed to create tar.gz archive",
-        cause,
-      }),
-  });
+        const reader = cs.readable.getReader();
+        const outChunks: Array<Uint8Array> = [];
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) outChunks.push(value);
+        }
+        await writePromise;
+        return concatBytes(outChunks);
+      },
+      catch: (cause) =>
+        new ForgeStorageError({
+          message: "Failed to create tar.gz archive",
+          cause,
+        }),
+    }),
+  );
 
 // IEEE 802.3 CRC-32 lookup table
 const CRC32_TABLE = (() => {
@@ -172,12 +177,14 @@ const toDosDateTime = (
   return { dosTime, dosDate };
 };
 
-export const createZipArchive = (files: ReadonlyArray<ArchiveFileEntry>): Uint8Array => {
+export const createZipArchive = (
+  files: ReadonlyArray<ArchiveFileEntry>,
+  defaultMtime = 0,
+): Uint8Array => {
   const localChunks: Array<Uint8Array> = [];
   const centralChunks: Array<Uint8Array> = [];
   let localOffset = 0;
   let entryCount = 0;
-  const defaultMtime = Math.floor(Date.now() / 1000);
 
   for (const file of files) {
     const cleanPath = normalizeArchivePath(file.path);

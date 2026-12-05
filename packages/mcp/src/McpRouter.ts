@@ -2,18 +2,34 @@ import { ActionsService } from "@effect-forge/actions";
 import { ForgeService } from "@effect-forge/core";
 import { Effect, Layer, Option } from "effect";
 import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
-import { handleMcpJsonRpc, type JsonRpcRequest } from "./McpServer.js";
+import { decodeJsonRpcRequest, handleMcpJsonRpc, type JsonRpcRequest } from "./McpServer.js";
 
 const readJsonRpcBody = (
   req: HttpServerRequest.HttpServerRequest,
-): Effect.Effect<JsonRpcRequest | undefined> =>
+): Effect.Effect<
+  | { readonly ok: true; readonly value: JsonRpcRequest }
+  | { readonly ok: false; readonly code: number; readonly message: string }
+> =>
   req.json.pipe(
-    Effect.map((v) =>
-      typeof v === "object" && v !== null && "method" in v
-        ? (v as unknown as JsonRpcRequest)
-        : undefined,
+    Effect.flatMap((raw) =>
+      decodeJsonRpcRequest(raw).pipe(
+        Effect.map((value) => ({ ok: true as const, value })),
+        Effect.catch(() =>
+          Effect.succeed({
+            ok: false as const,
+            code: -32600,
+            message: "Invalid Request: malformed JSON-RPC 2.0 envelope",
+          }),
+        ),
+      ),
     ),
-    Effect.catch(() => Effect.succeed(undefined)),
+    Effect.catch(() =>
+      Effect.succeed({
+        ok: false as const,
+        code: -32700,
+        message: "Parse error: invalid JSON body",
+      }),
+    ),
   );
 
 /**
@@ -28,19 +44,19 @@ export const McpRoutesLive = HttpRouter.use((router) =>
 
     yield* router.add("POST", "/mcp", (req) =>
       Effect.gen(function* () {
-        const rpcRequest = yield* readJsonRpcBody(req);
-        if (!rpcRequest || typeof rpcRequest.method !== "string") {
+        const parsed = yield* readJsonRpcBody(req);
+        if (!parsed.ok) {
           return HttpServerResponse.jsonUnsafe(
             {
               jsonrpc: "2.0",
               id: null,
-              error: { code: -32700, message: "Parse error: invalid JSON-RPC 2.0 request" },
+              error: { code: parsed.code, message: parsed.message },
             },
             { status: 400 },
           );
         }
 
-        const response = yield* handleMcpJsonRpc(rpcRequest, forge, actions);
+        const response = yield* handleMcpJsonRpc(parsed.value, forge, actions);
         if (response === undefined) {
           return HttpServerResponse.empty({ status: 202 });
         }

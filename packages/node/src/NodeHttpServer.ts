@@ -1,7 +1,7 @@
 import * as http from "node:http";
 import type { ForgeService } from "@effect-forge/core";
 import { makeForgeWebHandler } from "@effect-forge/http";
-import type { Layer } from "effect";
+import { Effect, type Layer, type Scope } from "effect";
 import type { HttpRouter } from "effect/http";
 
 export interface RunningForgeServer {
@@ -10,17 +10,19 @@ export interface RunningForgeServer {
   readonly close: () => Promise<void>;
 }
 
+export interface NodeForgeServerOptions<E = never> {
+  readonly port?: number | undefined;
+  readonly host?: string | undefined;
+  readonly extraRoutes?: Layer.Layer<never, E, HttpRouter.HttpRouter | ForgeService> | undefined;
+}
+
 /**
  * Runs an `@effect-forge/http` Web Fetch handler on a `node:http` server.
  * Useful for local development and real `git clone` / `git push` E2E tests.
  */
 export const startNodeForgeServer = async <E>(
   forgeLayer: Layer.Layer<ForgeService, E>,
-  options?: {
-    readonly port?: number;
-    readonly host?: string;
-    readonly extraRoutes?: Layer.Layer<never, E, HttpRouter.HttpRouter | ForgeService>;
-  },
+  options?: NodeForgeServerOptions<E>,
 ): Promise<RunningForgeServer> => {
   const host = options?.host ?? "127.0.0.1";
   const port = options?.port ?? 0;
@@ -84,3 +86,21 @@ export const startNodeForgeServer = async <E>(
     },
   };
 };
+
+/**
+ * Scoped Effect resource wrapping `startNodeForgeServer`.
+ * Automatically closes the `node:http` server and disposes the Effect Web handler
+ * when the enclosing `Scope` exits.
+ */
+export const makeNodeForgeServerScoped = <E>(
+  forgeLayer: Layer.Layer<ForgeService, E>,
+  options?: NodeForgeServerOptions<E>,
+): Effect.Effect<RunningForgeServer, Error, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () => startNodeForgeServer(forgeLayer, options),
+      catch: (cause) =>
+        cause instanceof Error ? cause : new Error(`Failed to start Node Forge server: ${cause}`),
+    }),
+    (server) => Effect.promise(() => server.close()),
+  );

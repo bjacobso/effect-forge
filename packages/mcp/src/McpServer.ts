@@ -1,16 +1,25 @@
 import type { ActionsServiceShape } from "@effect-forge/actions";
 import type { ForgeServiceShape, MergeStrategy } from "@effect-forge/core";
 import type { GitIdentity } from "@effect-forge/git";
-import { Effect } from "effect";
+import { Clock, Effect, Schema } from "effect";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
-export interface JsonRpcRequest {
-  readonly jsonrpc?: string | undefined;
-  readonly id?: string | number | null | undefined;
-  readonly method: string;
-  readonly params?: Readonly<Record<string, unknown>> | undefined;
-}
+export const JsonRpcIdSchema = Schema.NullOr(Schema.Union([Schema.String, Schema.Number]));
+
+export const JsonRpcRequestSchema = Schema.Struct({
+  jsonrpc: Schema.optional(Schema.Literal("2.0")),
+  id: Schema.optional(JsonRpcIdSchema),
+  method: Schema.String,
+  params: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+});
+
+export type JsonRpcRequest = Schema.Schema.Type<typeof JsonRpcRequestSchema>;
+
+/**
+ * Decodes an unknown JSON-RPC 2.0 request envelope using Effect `Schema`.
+ */
+export const decodeJsonRpcRequest = Schema.decodeUnknownEffect(JsonRpcRequestSchema);
 
 export interface JsonRpcErrorObject {
   readonly code: number;
@@ -286,12 +295,13 @@ const asFilesMap = (
   return out;
 };
 
-const makeIdentity = (name?: string, email?: string): GitIdentity => ({
-  name: name ?? "effect-forge-agent",
-  email: email ?? "agent@effect-forge.local",
-  timestamp: Math.floor(Date.now() / 1000),
-  timezone: "+0000",
-});
+const makeIdentity = (name?: string, email?: string): Effect.Effect<GitIdentity> =>
+  Effect.map(Clock.currentTimeMillis, (nowMs) => ({
+    name: name ?? "effect-forge-agent",
+    email: email ?? "agent@effect-forge.local",
+    timestamp: Math.floor(nowMs / 1000),
+    timezone: "+0000",
+  }));
 
 const formatErr = (err: unknown): string => {
   if (typeof err === "object" && err !== null) {
@@ -319,8 +329,10 @@ const executeToolCall = (
         const defaultBranch = asOptionalString(args, "defaultBranch");
         const commitMessage = asOptionalString(args, "commitMessage");
         const isPrivate = typeof args["isPrivate"] === "boolean" ? args["isPrivate"] : undefined;
-        const authorName = asOptionalString(args, "authorName");
-        const authorEmail = asOptionalString(args, "authorEmail");
+        const author = yield* makeIdentity(
+          asOptionalString(args, "authorName"),
+          asOptionalString(args, "authorEmail"),
+        );
         const result = yield* forge.provisionRepo({
           owner,
           name: repoName,
@@ -329,7 +341,7 @@ const executeToolCall = (
           ...(defaultBranch !== undefined ? { defaultBranch } : {}),
           ...(isPrivate !== undefined ? { isPrivate } : {}),
           ...(commitMessage !== undefined ? { commitMessage } : {}),
-          author: makeIdentity(authorName, authorEmail),
+          author,
         });
         return toolSuccess(result);
       }
@@ -364,7 +376,7 @@ const executeToolCall = (
         const branch = asString(args, "branch");
         const files = asFilesMap(args, "files");
         const message = asString(args, "message");
-        const author = makeIdentity(
+        const author = yield* makeIdentity(
           asOptionalString(args, "authorName"),
           asOptionalString(args, "authorEmail"),
         );
@@ -418,7 +430,7 @@ const executeToolCall = (
         const repo = asString(args, "repo");
         const num = typeof args["number"] === "number" ? args["number"] : Number(args["number"]);
         const strategy = asOptionalString(args, "strategy") as MergeStrategy | undefined;
-        const author = makeIdentity(
+        const author = yield* makeIdentity(
           asOptionalString(args, "authorName"),
           asOptionalString(args, "authorEmail"),
         );
@@ -471,14 +483,25 @@ const executeToolCall = (
 
 /**
  * Handles a single MCP JSON-RPC 2.0 request against `ForgeService` and optional `ActionsService`.
+ * Decodes the incoming envelope via Effect `Schema.decodeUnknownEffect`.
  * Returns `undefined` for JSON-RPC notifications (e.g. `notifications/initialized`).
  */
 export const handleMcpJsonRpc = (
-  request: JsonRpcRequest,
+  rawRequest: unknown,
   forge: ForgeServiceShape,
   actions?: ActionsServiceShape,
 ): Effect.Effect<JsonRpcResponse | undefined> =>
   Effect.gen(function* () {
+    const decoded = yield* decodeJsonRpcRequest(rawRequest).pipe(
+      Effect.map((req) => ({ ok: true as const, req })),
+      Effect.catch((err) => Effect.succeed({ ok: false as const, message: formatErr(err) })),
+    );
+
+    if (!decoded.ok) {
+      return errorResponse(null, -32600, `Invalid Request: ${decoded.message}`);
+    }
+
+    const request = decoded.req;
     const id = request.id ?? null;
 
     if (request.method === "notifications/initialized" || request.id === undefined) {
@@ -554,7 +577,7 @@ export const handleMcpJsonRpc = (
         }
 
         if (parts.length === 2) {
-          const repoResult = yield* forge.getRepo(owner, repoName).pipe(
+          return yield* forge.getRepo(owner, repoName).pipe(
             Effect.map((repo) =>
               okResponse(id, {
                 contents: [
@@ -568,7 +591,6 @@ export const handleMcpJsonRpc = (
             ),
             Effect.catch((err) => Effect.succeed(errorResponse(id, -32002, formatErr(err)))),
           );
-          return repoResult;
         }
 
         const ref = parts[2] ?? "HEAD";

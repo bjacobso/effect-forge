@@ -1,4 +1,5 @@
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Option } from "effect";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import {
   inMemoryStepRunner,
   type LogStream,
@@ -123,78 +124,94 @@ interface SandboxResponseBody {
  */
 export const makeHttpSandboxStepRunnerLayer = (
   options: HttpSandboxStepRunnerOptions,
-): Layer.Layer<StepRunner> => {
-  const doFetch = options.fetcher ?? globalThis.fetch;
+): Layer.Layer<StepRunner> =>
+  Layer.effect(
+    StepRunner,
+    Effect.gen(function* () {
+      const maybeClient = yield* Effect.serviceOption(HttpClient.HttpClient);
+      const getFetchClient = Effect.gen(function* () {
+        return yield* HttpClient.HttpClient;
+      }).pipe(Effect.provide(FetchHttpClient.layer));
 
-  return Layer.succeed(StepRunner, {
-    runStep: (ctx) =>
-      Effect.gen(function* () {
-        const payload = {
-          repoId: `${ctx.owner}/${ctx.repo}`,
-          owner: ctx.owner,
-          repo: ctx.repo,
-          runId: ctx.runId,
-          jobId: ctx.jobId,
-          ...(ctx.sha !== undefined ? { sha: ctx.sha } : {}),
-          ref: ctx.ref,
-          files: ctx.files ?? {},
-          step: ctx.step,
-          env: ctx.env,
-        };
+      const client =
+        options.fetcher !== undefined
+          ? yield* getFetchClient.pipe(
+              Effect.provideService(FetchHttpClient.Fetch, options.fetcher),
+            )
+          : Option.isSome(maybeClient)
+            ? maybeClient.value
+            : yield* getFetchClient;
 
-        const response = yield* Effect.tryPromise({
-          try: () =>
-            doFetch(options.endpoint, {
-              method: "POST",
-              headers: {
+      return {
+        runStep: (ctx) =>
+          Effect.gen(function* () {
+            const payload = {
+              repoId: `${ctx.owner}/${ctx.repo}`,
+              owner: ctx.owner,
+              repo: ctx.repo,
+              runId: ctx.runId,
+              jobId: ctx.jobId,
+              ...(ctx.sha !== undefined ? { sha: ctx.sha } : {}),
+              ref: ctx.ref,
+              files: ctx.files ?? {},
+              step: ctx.step,
+              env: ctx.env,
+            };
+
+            const req = HttpClientRequest.post(options.endpoint).pipe(
+              HttpClientRequest.setHeaders({
                 "content-type": "application/json",
                 ...options.headers,
-              },
-              body: JSON.stringify(payload),
-            }),
-          catch: (err) =>
-            new StepExecutionError({
-              message: `HTTP sandbox request failed: ${err instanceof Error ? err.message : String(err)}`,
-              exitCode: 1,
-            }),
-        });
+              }),
+              HttpClientRequest.bodyJsonUnsafe(payload),
+            );
 
-        if (!response.ok) {
-          const text = yield* Effect.tryPromise({
-            try: () => response.text(),
-            catch: () => "",
-          }).pipe(Effect.catch(() => Effect.succeed("")));
-          return yield* Effect.fail(
-            new StepExecutionError({
-              message: `HTTP sandbox returned status ${response.status}${text ? `: ${text}` : ""}`,
-              exitCode: 1,
-            }),
-          );
-        }
+            const response = yield* client.execute(req).pipe(
+              Effect.mapError(
+                (err) =>
+                  new StepExecutionError({
+                    message: `HTTP sandbox request failed: ${String(err)}`,
+                    exitCode: 1,
+                  }),
+              ),
+            );
 
-        const data = yield* Effect.tryPromise({
-          try: () => response.json() as Promise<SandboxResponseBody>,
-          catch: (err) =>
-            new StepExecutionError({
-              message: `Invalid JSON response from HTTP sandbox: ${err instanceof Error ? err.message : String(err)}`,
-              exitCode: 1,
-            }),
-        });
+            if (response.status < 200 || response.status >= 300) {
+              const text = yield* response.text.pipe(Effect.catch(() => Effect.succeed("")));
+              return yield* Effect.fail(
+                new StepExecutionError({
+                  message: `HTTP sandbox returned status ${response.status}${text ? `: ${text}` : ""}`,
+                  exitCode: 1,
+                }),
+              );
+            }
 
-        const logs = data.logs ?? [];
-        for (const entry of logs) {
-          if (typeof entry === "string") {
-            yield* ctx.log(entry, "stdout");
-          } else if (entry && typeof entry.message === "string") {
-            yield* ctx.log(entry.message, entry.stream ?? "stdout");
-          }
-        }
+            const data = yield* response.json.pipe(
+              Effect.map((v) => v as SandboxResponseBody),
+              Effect.mapError(
+                (err) =>
+                  new StepExecutionError({
+                    message: `Invalid JSON response from HTTP sandbox: ${String(err)}`,
+                    exitCode: 1,
+                  }),
+              ),
+            );
 
-        const exitCode = typeof data.exitCode === "number" ? data.exitCode : 0;
-        return {
-          exitCode,
-          ...(data.output !== undefined ? { output: data.output } : {}),
-        };
-      }),
-  });
-};
+            const logs = data.logs ?? [];
+            for (const entry of logs) {
+              if (typeof entry === "string") {
+                yield* ctx.log(entry, "stdout");
+              } else if (entry && typeof entry.message === "string") {
+                yield* ctx.log(entry.message, entry.stream ?? "stdout");
+              }
+            }
+
+            const exitCode = typeof data.exitCode === "number" ? data.exitCode : 0;
+            return {
+              exitCode,
+              ...(data.output !== undefined ? { output: data.output } : {}),
+            };
+          }),
+      };
+    }),
+  );

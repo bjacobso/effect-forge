@@ -9,7 +9,7 @@ import {
   makeSqlGitRefStoreLayer,
   migrateD1CollabSchema,
   migrateD1Schema,
-} from "@effect-forge/cloudflare";
+} from "@effect-forge/sqlite";
 import {
   ForgeServiceLive,
   NoopWebhookDispatcherLive,
@@ -206,7 +206,7 @@ describe("On-disk SQLite + FS persistence & Protocol v2 E2E", () => {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            authorUsername: "alice",
+            authorUsername: "bob",
             state: "approved",
             body: "LGTM across restarts!",
           }),

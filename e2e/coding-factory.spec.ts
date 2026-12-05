@@ -231,8 +231,15 @@ jobs:
     ),
   );
   await Effect.runPromise(
+    forge.createUser({
+      username: "reviewer",
+      email: "reviewer@acme.example",
+      displayName: "Acme Reviewer",
+    }),
+  );
+  await Effect.runPromise(
     forge.addPullRequestReview("acme", "salesforce-config", pr.number, {
-      authorUsername: "acme",
+      authorUsername: "reviewer",
       state: "approved",
       body: "Schema and thresholds look good to merge.",
     }),

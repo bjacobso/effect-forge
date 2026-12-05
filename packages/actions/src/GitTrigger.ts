@@ -2,13 +2,55 @@ import {
   type ForgeGitEvent,
   ForgeService,
   type ForgeServiceShape,
+  GitEventBus,
   GitEventDispatcher,
   type GitEventDispatcherShape,
 } from "@effect-forge/core";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, type Scope } from "effect";
 import { ActionsService, type ActionsServiceShape, type WorkflowRun } from "./Engine.js";
 import { matchesWorkflowTrigger, parseWorkflowYaml } from "./Parser.js";
 
+export const formatActionStatusContext = (
+  workflowName: string,
+  jobName: string,
+  _event?: string,
+): string => `${workflowName}/${jobName}`;
+
+const setWorkflowCommitStatuses = (
+  forge: ForgeServiceShape,
+  owner: string,
+  name: string,
+  commitOid: string,
+  workflowName: string,
+  event: string,
+  jobs: ReadonlyArray<{ readonly name: string; readonly status?: string | undefined }>,
+  stateOverride: "pending" | "success" | "failure" | "error" | undefined,
+  description: (jobName: string) => string,
+  targetUrl?: string | undefined,
+): Effect.Effect<void> =>
+  Effect.forEach(
+    jobs,
+    (job) => {
+      const state =
+        stateOverride ??
+        (job.status === "success"
+          ? "success"
+          : job.status === "cancelled"
+            ? "error"
+            : job.status === "failure"
+              ? "failure"
+              : "pending");
+      return forge
+        .setCommitStatus(owner, name, commitOid, {
+          context: formatActionStatusContext(workflowName, job.name, event),
+          state,
+          description: description(job.name),
+          ...(targetUrl !== undefined ? { targetUrl } : {}),
+        })
+        .pipe(Effect.ignore);
+    },
+    { discard: true },
+  );
 const MAX_TEXT_FILE_BYTES = 1024 * 1024;
 const WORKFLOW_DIR_PREFIXES = [".forge/workflows/", ".forgejo/workflows/"] as const;
 
@@ -118,7 +160,9 @@ const discoverAndRunWorkflowsImpl = (
         continue;
       }
 
-      const statusContext = `actions/${definition.name}`;
+      const jobEntries = Object.values(definition.jobs).map((j) => ({
+        name: j.name ?? j.id,
+      }));
       const targetEnvironment = Object.values(definition.jobs).find(
         (j) => j.environment !== undefined,
       )?.environment;
@@ -138,37 +182,39 @@ const discoverAndRunWorkflowsImpl = (
         .resolveSecrets(owner, name, targetEnvironment ?? null)
         .pipe(Effect.catch(() => Effect.succeed({} as Readonly<Record<string, string>>)));
 
-      yield* forge
-        .setCommitStatus(owner, name, commitOid, {
-          context: statusContext,
-          state: "pending",
-          description: requireApproval
-            ? `Waiting for approval (${targetEnvironment ?? definition.name})`
-            : `Running ${definition.name} (${event})`,
-        })
-        .pipe(Effect.ignore);
+      yield* setWorkflowCommitStatuses(
+        forge,
+        owner,
+        name,
+        commitOid,
+        definition.name,
+        event,
+        jobEntries,
+        "pending",
+        (jobName) =>
+          requireApproval
+            ? `Waiting for approval (${targetEnvironment ?? jobName})`
+            : `Running ${definition.name} / ${jobName} (${event})`,
+      );
 
-      const updateFinalStatus = (completedRun: WorkflowRun): Effect.Effect<void> => {
-        const finalState =
-          completedRun.status === "success"
-            ? "success"
-            : completedRun.status === "cancelled"
-              ? "error"
-              : "failure";
-        return forge
-          .setCommitStatus(owner, name, commitOid, {
-            context: statusContext,
-            state: finalState,
-            description:
-              finalState === "success"
-                ? `${definition.name} passed`
-                : completedRun.status === "cancelled"
-                  ? `${definition.name} cancelled`
-                  : `${definition.name} failed`,
-            targetUrl: `/${owner}/${name}/actions/runs/${completedRun.id}`,
-          })
-          .pipe(Effect.ignore);
-      };
+      const updateFinalStatus = (completedRun: WorkflowRun): Effect.Effect<void> =>
+        setWorkflowCommitStatuses(
+          forge,
+          owner,
+          name,
+          commitOid,
+          definition.name,
+          event,
+          completedRun.jobs.length > 0 ? completedRun.jobs : jobEntries,
+          undefined,
+          (jobName) =>
+            completedRun.status === "success"
+              ? `${definition.name} / ${jobName} passed`
+              : completedRun.status === "cancelled"
+                ? `${definition.name} / ${jobName} cancelled`
+                : `${definition.name} / ${jobName} failed`,
+          `/${owner}/${name}/actions/runs/${completedRun.id}`,
+        );
 
       const runResult = yield* actions
         .dispatch({
@@ -191,26 +237,34 @@ const discoverAndRunWorkflowsImpl = (
         );
 
       if (!runResult.ok) {
-        yield* forge
-          .setCommitStatus(owner, name, commitOid, {
-            context: statusContext,
-            state: "error",
-            description: `Workflow dispatch failed: ${runResult.error._tag}`,
-          })
-          .pipe(Effect.ignore);
+        yield* setWorkflowCommitStatuses(
+          forge,
+          owner,
+          name,
+          commitOid,
+          definition.name,
+          event,
+          jobEntries,
+          "error",
+          () => `Workflow dispatch failed: ${runResult.error._tag}`,
+        );
         continue;
       }
 
       const { run } = runResult;
       if (run.status === "waiting_for_approval") {
-        yield* forge
-          .setCommitStatus(owner, name, commitOid, {
-            context: statusContext,
-            state: "pending",
-            description: `Waiting for approval (${targetEnvironment ?? definition.name})`,
-            targetUrl: `/${owner}/${name}/actions/runs/${run.id}`,
-          })
-          .pipe(Effect.ignore);
+        yield* setWorkflowCommitStatuses(
+          forge,
+          owner,
+          name,
+          commitOid,
+          definition.name,
+          event,
+          run.jobs.length > 0 ? run.jobs : jobEntries,
+          "pending",
+          (jobName) => `Waiting for approval (${targetEnvironment ?? jobName})`,
+          `/${owner}/${name}/actions/runs/${run.id}`,
+        );
       } else {
         yield* updateFinalStatus(run);
       }
@@ -252,15 +306,36 @@ export const makeActionsGitEventDispatcher = (
   emit: (event: ForgeGitEvent) => {
     switch (event._tag) {
       case "Push":
-        return discoverAndRunWorkflowsImpl(
-          actions,
-          forge,
-          event.owner,
-          event.name,
-          "push",
-          event.ref,
-          event.commitOid,
-        ).pipe(Effect.asVoid);
+        return Effect.gen(function* () {
+          yield* discoverAndRunWorkflowsImpl(
+            actions,
+            forge,
+            event.owner,
+            event.name,
+            "push",
+            event.ref,
+            event.commitOid,
+          );
+          // Pushes to an open PR head branch also trigger `on: pull_request` (pull_request_sync semantics)
+          const openPrs = yield* forge
+            .listPullRequests(event.owner, event.name, "open")
+            .pipe(Effect.catch(() => Effect.succeed([] as const)));
+          const pushedBranch = event.ref.replace(/^refs\/heads\//, "");
+          const hasOpenPr = openPrs.some(
+            (pr) => pr.headRef === pushedBranch || pr.headRef === event.ref,
+          );
+          if (hasOpenPr) {
+            yield* discoverAndRunWorkflowsImpl(
+              actions,
+              forge,
+              event.owner,
+              event.name,
+              "pull_request",
+              event.ref,
+              event.commitOid,
+            );
+          }
+        });
       case "PullRequest":
         return discoverAndRunWorkflowsImpl(
           actions,
@@ -291,3 +366,29 @@ export const ActionsGitEventDispatcherLive: Layer.Layer<
     return makeActionsGitEventDispatcher(actions, forge);
   }),
 );
+
+/**
+ * Subscribes `ActionsService` + `ForgeService` to `GitEventBus` within the
+ * current `Scope`. Automatically unsubscribes when the `Scope` closes.
+ */
+export const subscribeActionsToGitEventBus: Effect.Effect<
+  void,
+  never,
+  GitEventBus | ActionsService | ForgeService | Scope.Scope
+> = Effect.gen(function* () {
+  const bus = yield* GitEventBus;
+  const actions = yield* ActionsService;
+  const forge = yield* ForgeService;
+  const dispatcher = makeActionsGitEventDispatcher(actions, forge);
+  yield* bus.subscribe((event) => dispatcher.emit(event));
+});
+
+/**
+ * Scoped layer that wires `ActionsService` onto `GitEventBus` without requiring
+ * mutable dispatcher references.
+ */
+export const ActionsGitEventBusSubscriptionLive: Layer.Layer<
+  never,
+  never,
+  GitEventBus | ActionsService | ForgeService
+> = Layer.effectDiscard(subscribeActionsToGitEventBus);

@@ -1,5 +1,24 @@
-import { ForgeService, redactSecrets } from "@effect-forge/core";
-import { Context, Data, Duration, Effect, Layer, Option, Queue, Schema, Stream } from "effect";
+import {
+  FactoryEventStore,
+  ForgeService,
+  nextId,
+  nowIso,
+  nowMillis,
+  redactSecrets,
+  WebhookDispatcher,
+} from "@effect-forge/core";
+import {
+  Context,
+  Data,
+  Duration,
+  Effect,
+  Layer,
+  Option,
+  Queue,
+  Schema,
+  Semaphore,
+  Stream,
+} from "effect";
 import { Activity, Workflow, WorkflowEngine } from "effect/workflow";
 import {
   matchesWorkflowTrigger,
@@ -64,6 +83,7 @@ export interface StepRun {
 }
 
 export interface JobRun {
+  readonly id?: string | undefined;
   readonly jobId: string;
   readonly name: string;
   readonly runsOn: string;
@@ -79,6 +99,7 @@ export interface WorkflowRun {
   readonly owner: string;
   readonly repo: string;
   readonly workflowName: string;
+  readonly workflowId?: string | undefined;
   readonly workflowPath?: string | undefined;
   readonly event: string;
   readonly ref: string;
@@ -87,6 +108,7 @@ export interface WorkflowRun {
   readonly approvedBy?: string | undefined;
   readonly approvedAt?: string | undefined;
   readonly status: RunStatus;
+  readonly durationNs?: number | undefined;
   readonly jobs: ReadonlyArray<JobRun>;
   readonly createdAt: string;
   readonly startedAt?: string | undefined;
@@ -106,6 +128,9 @@ export interface StepExecutionContext {
   readonly repo: string;
   readonly workflowName: string;
   readonly jobId: string;
+  readonly jobRunId?: string | undefined;
+  readonly workspaceId?: string | undefined;
+  readonly jobWorkingDir?: string | undefined;
   readonly runsOn: string;
   readonly stepIndex: number;
   readonly step: WorkflowStep;
@@ -121,15 +146,45 @@ export interface StepExecutionResult {
   readonly output?: string | undefined;
 }
 
+export interface JobCompleteContext {
+  readonly runId: string;
+  readonly jobId: string;
+  readonly jobRunId: string;
+  readonly workspaceId: string;
+}
+
 export interface StepRunnerShape {
   readonly runStep: (
     ctx: StepExecutionContext,
   ) => Effect.Effect<StepExecutionResult, StepExecutionError>;
+  readonly onJobComplete?: ((ctx: JobCompleteContext) => Effect.Effect<void>) | undefined;
 }
 
 export class StepRunner extends Context.Service<StepRunner, StepRunnerShape>()(
   "@effect-forge/actions/StepRunner",
 ) {}
+
+export const DEFAULT_JOB_CONCURRENCY = 2;
+export const DEFAULT_JOB_TIMEOUT_MS = 30 * 60 * 1000;
+
+export interface ActionsConcurrencyConfigShape {
+  readonly maxConcurrency: number;
+  readonly defaultJobTimeoutMs?: number | undefined;
+}
+
+export class ActionsConcurrencyConfig extends Context.Service<
+  ActionsConcurrencyConfig,
+  ActionsConcurrencyConfigShape
+>()("@effect-forge/actions/ActionsConcurrencyConfig") {}
+
+export const makeActionsConcurrencyLayer = (
+  maxConcurrency: number,
+  defaultJobTimeoutMs: number = DEFAULT_JOB_TIMEOUT_MS,
+): Layer.Layer<ActionsConcurrencyConfig> =>
+  Layer.succeed(ActionsConcurrencyConfig, {
+    maxConcurrency: Math.max(1, Math.floor(maxConcurrency)),
+    defaultJobTimeoutMs,
+  });
 
 const expandEnvVars = (text: string, env: Readonly<Record<string, string>>): string =>
   text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, braced, bare) => {
@@ -307,6 +362,11 @@ export interface ActionsServiceShape {
     owner: string,
     repo: string,
   ) => Effect.Effect<ReadonlyArray<WorkflowRun>, ActionsStorageError>;
+  readonly listRunsByHeadSha: (
+    owner: string,
+    repo: string,
+    headSha: string,
+  ) => Effect.Effect<ReadonlyArray<WorkflowRun>, ActionsStorageError>;
   readonly getRun: (
     owner: string,
     repo: string,
@@ -316,6 +376,9 @@ export interface ActionsServiceShape {
     owner: string,
     repo: string,
     runId: string,
+  ) => Effect.Effect<ReadonlyArray<StepLog>, ActionsNotFoundError | ActionsStorageError>;
+  readonly getJobLogs: (
+    jobId: string,
   ) => Effect.Effect<ReadonlyArray<StepLog>, ActionsNotFoundError | ActionsStorageError>;
   readonly streamRunLogs: (
     owner: string,
@@ -340,6 +403,7 @@ interface MutableStepRun {
 }
 
 interface MutableJobRun {
+  readonly id: string;
   readonly jobId: string;
   readonly name: string;
   readonly runsOn: string;
@@ -355,6 +419,7 @@ interface MutableWorkflowRun {
   readonly owner: string;
   readonly repo: string;
   readonly workflowName: string;
+  readonly workflowId?: string | undefined;
   readonly workflowPath?: string | undefined;
   readonly event: string;
   readonly ref: string;
@@ -363,6 +428,7 @@ interface MutableWorkflowRun {
   approvedBy?: string | undefined;
   approvedAt?: string | undefined;
   status: RunStatus;
+  durationNs?: number | undefined;
   readonly jobs: Array<MutableJobRun>;
   readonly createdAt: string;
   startedAt?: string | undefined;
@@ -395,6 +461,7 @@ const snapshotRun = (run: MutableWorkflowRun): WorkflowRun => ({
   owner: run.owner,
   repo: run.repo,
   workflowName: run.workflowName,
+  ...(run.workflowId !== undefined ? { workflowId: run.workflowId } : {}),
   ...(run.workflowPath !== undefined ? { workflowPath: run.workflowPath } : {}),
   event: run.event,
   ref: run.ref,
@@ -403,10 +470,12 @@ const snapshotRun = (run: MutableWorkflowRun): WorkflowRun => ({
   ...(run.approvedBy !== undefined ? { approvedBy: run.approvedBy } : {}),
   ...(run.approvedAt !== undefined ? { approvedAt: run.approvedAt } : {}),
   status: run.status,
+  ...(run.durationNs !== undefined ? { durationNs: run.durationNs } : {}),
   createdAt: run.createdAt,
   ...(run.startedAt !== undefined ? { startedAt: run.startedAt } : {}),
   ...(run.completedAt !== undefined ? { completedAt: run.completedAt } : {}),
   jobs: run.jobs.map((job) => ({
+    id: job.id,
     jobId: job.jobId,
     name: job.name,
     runsOn: job.runsOn,
@@ -472,12 +541,79 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
     const maybeStore = yield* Effect.serviceOption(ActionsStore);
     const store = Option.isSome(maybeStore) ? maybeStore.value : makeInMemoryActionsStore();
     const maybeForge = yield* Effect.serviceOption(ForgeService);
+    const maybeWebhookDispatcher = yield* Effect.serviceOption(WebhookDispatcher);
+    const maybeFactoryEventStore = yield* Effect.serviceOption(FactoryEventStore);
+    const maybeConcurrency = yield* Effect.serviceOption(ActionsConcurrencyConfig);
+    const maxConcurrency = Option.isSome(maybeConcurrency)
+      ? Math.max(1, maybeConcurrency.value.maxConcurrency)
+      : DEFAULT_JOB_CONCURRENCY;
+    const defaultJobTimeoutMs = Option.isSome(maybeConcurrency)
+      ? (maybeConcurrency.value.defaultJobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS)
+      : DEFAULT_JOB_TIMEOUT_MS;
+    const jobSemaphore = yield* Semaphore.make(maxConcurrency);
 
     const workflowsByRepo = new Map<string, Array<RegisteredWorkflow>>();
     const runsById = new Map<string, MutableWorkflowRun>();
     const runMetaById = new Map<string, RunExecutionMeta>();
+    const jobIndexById = new Map<string, { readonly runId: string; readonly jobId: string }>();
     const cancelledRunIds = new Set<string>();
     const logSubscribers = new Map<string, Set<(entry: StepLog | null) => void>>();
+
+    const emitRunWebhook = (run: WorkflowRun): Effect.Effect<void> => {
+      if (Option.isNone(maybeWebhookDispatcher)) {
+        return Effect.void;
+      }
+      if (run.status !== "success" && run.status !== "failure") {
+        return Effect.void;
+      }
+      const dispatcher = maybeWebhookDispatcher.value;
+      const eventName = run.status === "success" ? "action_run_success" : "action_run_failure";
+      return Effect.gen(function* () {
+        let resolvedRepoId = repoKey(run.owner, run.repo);
+        if (Option.isSome(maybeForge)) {
+          const maybeRepo = yield* maybeForge.value
+            .getRepo(run.owner, run.repo)
+            .pipe(Effect.catch(() => Effect.succeed(undefined)));
+          if (maybeRepo !== undefined) {
+            resolvedRepoId = maybeRepo.id;
+          }
+        }
+        const eventPayload = JSON.stringify({
+          ref: run.ref,
+          head_sha: run.sha ?? "",
+          repository: {
+            name: run.repo,
+            full_name: `${run.owner}/${run.repo}`,
+          },
+        });
+        yield* dispatcher.dispatch({
+          event: eventName,
+          repoId: resolvedRepoId,
+          payload: {
+            action: run.status,
+            repository: {
+              name: run.repo,
+              full_name: `${run.owner}/${run.repo}`,
+              owner: { login: run.owner },
+            },
+            run: {
+              id: run.id,
+              workflow_id: run.workflowId ?? run.workflowPath ?? run.workflowName,
+              name: run.workflowName,
+              event: run.event,
+              status: run.status,
+              head_sha: run.sha ?? "",
+              duration: run.durationNs ?? 0,
+              repository: {
+                name: run.repo,
+                full_name: `${run.owner}/${run.repo}`,
+              },
+              event_payload: eventPayload,
+            },
+          },
+        });
+      }).pipe(Effect.ignore);
+    };
 
     const persistRun = (run: MutableWorkflowRun): Effect.Effect<void> =>
       store.saveRun(snapshotRun(run)).pipe(Effect.ignore);
@@ -519,7 +655,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
 
         if (cancelledRunIds.has(payload.runId)) {
           run.status = "cancelled";
-          run.completedAt = new Date().toISOString();
+          run.completedAt = yield* nowIso;
           yield* persistRun(run);
           closeLogSubscribers(payload.runId);
           return { runId: payload.runId, status: "cancelled" as const };
@@ -527,7 +663,8 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
 
         run.executionId = executionId;
         run.status = "running";
-        run.startedAt = new Date().toISOString();
+        const runStartMs = yield* nowMillis;
+        run.startedAt = yield* nowIso;
         yield* persistRun(run);
 
         const orderedJobs = orderJobsTopologically(meta.definition.jobs);
@@ -544,7 +681,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           if (cancelledRunIds.has(payload.runId)) {
             workflowCancelled = true;
             jobRun.status = "cancelled";
-            jobRun.completedAt = new Date().toISOString();
+            jobRun.completedAt = yield* nowIso;
             for (const stepRun of jobRun.steps) {
               if (stepRun.status === "queued" || stepRun.status === "running") {
                 stepRun.status = "skipped";
@@ -559,12 +696,12 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           );
           if (dependencyFailed) {
             jobRun.status = "failure";
-            jobRun.completedAt = new Date().toISOString();
+            jobRun.completedAt = yield* nowIso;
             for (const stepRun of jobRun.steps) {
               stepRun.status = "skipped";
             }
             yield* appendLog(payload.runId, {
-              timestamp: new Date().toISOString(),
+              timestamp: yield* nowIso,
               jobId: jobDef.id,
               stepIndex: -1,
               stepName: jobRun.name,
@@ -577,164 +714,189 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
             continue;
           }
 
-          jobRun.status = "running";
-          jobRun.startedAt = new Date().toISOString();
-          yield* persistRun(run);
-          let jobFailed = false;
+          const workspaceId = `${payload.runId}-${jobDef.id}`;
+          const executeJob = Effect.gen(function* () {
+            jobRun.status = "running";
+            jobRun.startedAt = yield* nowIso;
+            yield* persistRun(run);
+            let jobFailed = false;
 
-          for (let stepIndex = 0; stepIndex < jobDef.steps.length; stepIndex++) {
-            const stepDef = jobDef.steps[stepIndex];
-            const stepRun = jobRun.steps[stepIndex];
-            if (!stepDef || !stepRun) {
-              continue;
-            }
+            for (let stepIndex = 0; stepIndex < jobDef.steps.length; stepIndex++) {
+              const stepDef = jobDef.steps[stepIndex];
+              const stepRun = jobRun.steps[stepIndex];
+              if (!stepDef || !stepRun) {
+                continue;
+              }
 
-            if (jobFailed) {
-              stepRun.status = "skipped";
-              continue;
-            }
+              if (jobFailed) {
+                stepRun.status = "skipped";
+                continue;
+              }
 
-            if (cancelledRunIds.has(payload.runId)) {
-              workflowCancelled = true;
-              stepRun.status = "skipped";
-              continue;
-            }
+              if (cancelledRunIds.has(payload.runId)) {
+                workflowCancelled = true;
+                stepRun.status = "skipped";
+                continue;
+              }
 
-            const rawMergedEnv: Record<string, string> = {
-              ...meta.secrets,
-              ...meta.definition.env,
-              ...jobDef.env,
-              ...stepDef.env,
-            };
-            if (meta.inputs) {
-              for (const [k, v] of Object.entries(meta.inputs)) {
-                rawMergedEnv[`INPUT_${k.toUpperCase()}`] = v;
+              const rawMergedEnv: Record<string, string> = {
+                ...meta.secrets,
+                ...meta.definition.env,
+                ...jobDef.env,
+                ...stepDef.env,
+              };
+              if (meta.inputs) {
+                for (const [k, v] of Object.entries(meta.inputs)) {
+                  rawMergedEnv[`INPUT_${k.toUpperCase()}`] = v;
+                }
+              }
+              const mergedEnv: Record<string, string> = {};
+              for (const [k, v] of Object.entries(rawMergedEnv)) {
+                mergedEnv[k] = interpolateSecrets(v, meta.secrets);
+              }
+
+              const resolvedStep: WorkflowStep = {
+                ...stepDef,
+                ...(stepDef.run !== undefined
+                  ? { run: interpolateSecrets(stepDef.run, meta.secrets) }
+                  : {}),
+                ...(stepDef.with !== undefined
+                  ? {
+                      with: Object.fromEntries(
+                        Object.entries(stepDef.with).map(([k, v]) => [
+                          k,
+                          interpolateSecrets(v, meta.secrets),
+                        ]),
+                      ),
+                    }
+                  : {}),
+              };
+
+              const effectiveTimeoutMs =
+                meta.timeoutMs ??
+                (stepDef.timeoutMinutes !== undefined
+                  ? stepDef.timeoutMinutes * 60_000
+                  : jobDef.timeoutMinutes !== undefined
+                    ? jobDef.timeoutMinutes * 60_000
+                    : defaultJobTimeoutMs);
+
+              const stepActivity = Activity.make({
+                name: `${payload.runId}:${jobDef.id}:step-${stepIndex}`,
+                success: StepActivityResultSchema,
+                execute: Effect.gen(function* () {
+                  stepRun.status = "running";
+                  stepRun.startedAt = yield* nowIso;
+
+                  const log = (
+                    message: string,
+                    stream: LogStream = "stdout",
+                  ): Effect.Effect<void> =>
+                    Effect.flatMap(nowIso, (timestamp) =>
+                      appendLog(payload.runId, {
+                        timestamp,
+                        jobId: jobDef.id,
+                        stepIndex,
+                        stepName: stepRun.name,
+                        stream,
+                        message,
+                      }),
+                    );
+
+                  const ctx: StepExecutionContext = {
+                    runId: payload.runId,
+                    owner: payload.owner,
+                    repo: payload.repo,
+                    workflowName: payload.workflowName,
+                    jobId: jobDef.id,
+                    jobRunId: jobRun.id,
+                    workspaceId,
+                    runsOn: jobDef.runsOn,
+                    stepIndex,
+                    step: resolvedStep,
+                    ref: payload.ref,
+                    ...(run.sha !== undefined ? { sha: run.sha } : {}),
+                    ...(meta.files !== undefined ? { files: meta.files } : {}),
+                    env: mergedEnv,
+                    log,
+                  };
+
+                  const stepExec =
+                    effectiveTimeoutMs !== undefined
+                      ? stepRunner.runStep(ctx).pipe(
+                          Effect.timeoutOption(Duration.millis(effectiveTimeoutMs)),
+                          Effect.flatMap((maybeRes) =>
+                            Option.isSome(maybeRes)
+                              ? Effect.succeed(maybeRes.value)
+                              : Effect.fail(
+                                  new StepExecutionError({
+                                    message: `Step "${stepRun.name}" timed out after ${effectiveTimeoutMs}ms`,
+                                    exitCode: 124,
+                                  }),
+                                ),
+                          ),
+                        )
+                      : stepRunner.runStep(ctx);
+
+                  const outcome = yield* stepExec.pipe(
+                    Effect.map((res) => ({
+                      exitCode: res.exitCode,
+                      failed: res.exitCode !== 0,
+                      errorMessage: res.exitCode !== 0 ? `Exited with code ${res.exitCode}` : null,
+                    })),
+                    Effect.catch((err: StepExecutionError) =>
+                      Effect.gen(function* () {
+                        yield* log(err.message, "stderr");
+                        return {
+                          exitCode: err.exitCode ?? 1,
+                          failed: true,
+                          errorMessage: err.message,
+                        };
+                      }),
+                    ),
+                  );
+
+                  stepRun.exitCode = outcome.exitCode;
+                  stepRun.status = cancelledRunIds.has(payload.runId)
+                    ? "cancelled"
+                    : outcome.failed
+                      ? "failure"
+                      : "success";
+                  stepRun.completedAt = yield* nowIso;
+                  return outcome;
+                }),
+              });
+
+              const activityResult = yield* stepActivity;
+              if (cancelledRunIds.has(payload.runId)) {
+                workflowCancelled = true;
+              } else if (activityResult.failed && !stepDef.continueOnError) {
+                jobFailed = true;
               }
             }
-            const mergedEnv: Record<string, string> = {};
-            for (const [k, v] of Object.entries(rawMergedEnv)) {
-              mergedEnv[k] = interpolateSecrets(v, meta.secrets);
+
+            jobRun.status = workflowCancelled ? "cancelled" : jobFailed ? "failure" : "success";
+            jobRun.completedAt = yield* nowIso;
+            jobStatusMap.set(jobDef.id, jobRun.status);
+            if (jobFailed) {
+              workflowFailed = true;
             }
+            yield* persistRun(run);
+          }).pipe(
+            Effect.ensuring(
+              stepRunner.onJobComplete
+                ? stepRunner
+                    .onJobComplete({
+                      runId: payload.runId,
+                      jobId: jobDef.id,
+                      jobRunId: jobRun.id,
+                      workspaceId,
+                    })
+                    .pipe(Effect.ignore)
+                : Effect.void,
+            ),
+          );
 
-            const resolvedStep: WorkflowStep = {
-              ...stepDef,
-              ...(stepDef.run !== undefined
-                ? { run: interpolateSecrets(stepDef.run, meta.secrets) }
-                : {}),
-              ...(stepDef.with !== undefined
-                ? {
-                    with: Object.fromEntries(
-                      Object.entries(stepDef.with).map(([k, v]) => [
-                        k,
-                        interpolateSecrets(v, meta.secrets),
-                      ]),
-                    ),
-                  }
-                : {}),
-            };
-
-            const effectiveTimeoutMs =
-              meta.timeoutMs ??
-              (stepDef.timeoutMinutes !== undefined
-                ? stepDef.timeoutMinutes * 60_000
-                : jobDef.timeoutMinutes !== undefined
-                  ? jobDef.timeoutMinutes * 60_000
-                  : undefined);
-
-            const stepActivity = Activity.make({
-              name: `${payload.runId}:${jobDef.id}:step-${stepIndex}`,
-              success: StepActivityResultSchema,
-              execute: Effect.gen(function* () {
-                stepRun.status = "running";
-                stepRun.startedAt = new Date().toISOString();
-
-                const log = (message: string, stream: LogStream = "stdout"): Effect.Effect<void> =>
-                  appendLog(payload.runId, {
-                    timestamp: new Date().toISOString(),
-                    jobId: jobDef.id,
-                    stepIndex,
-                    stepName: stepRun.name,
-                    stream,
-                    message,
-                  });
-
-                const ctx: StepExecutionContext = {
-                  runId: payload.runId,
-                  owner: payload.owner,
-                  repo: payload.repo,
-                  workflowName: payload.workflowName,
-                  jobId: jobDef.id,
-                  runsOn: jobDef.runsOn,
-                  stepIndex,
-                  step: resolvedStep,
-                  ref: payload.ref,
-                  ...(run.sha !== undefined ? { sha: run.sha } : {}),
-                  ...(meta.files !== undefined ? { files: meta.files } : {}),
-                  env: mergedEnv,
-                  log,
-                };
-
-                const stepExec =
-                  effectiveTimeoutMs !== undefined
-                    ? stepRunner.runStep(ctx).pipe(
-                        Effect.timeoutOption(Duration.millis(effectiveTimeoutMs)),
-                        Effect.flatMap((maybeRes) =>
-                          Option.isSome(maybeRes)
-                            ? Effect.succeed(maybeRes.value)
-                            : Effect.fail(
-                                new StepExecutionError({
-                                  message: `Step "${stepRun.name}" timed out after ${effectiveTimeoutMs}ms`,
-                                  exitCode: 124,
-                                }),
-                              ),
-                        ),
-                      )
-                    : stepRunner.runStep(ctx);
-
-                const outcome = yield* stepExec.pipe(
-                  Effect.map((res) => ({
-                    exitCode: res.exitCode,
-                    failed: res.exitCode !== 0,
-                    errorMessage: res.exitCode !== 0 ? `Exited with code ${res.exitCode}` : null,
-                  })),
-                  Effect.catch((err: StepExecutionError) =>
-                    Effect.gen(function* () {
-                      yield* log(err.message, "stderr");
-                      return {
-                        exitCode: err.exitCode ?? 1,
-                        failed: true,
-                        errorMessage: err.message,
-                      };
-                    }),
-                  ),
-                );
-
-                stepRun.exitCode = outcome.exitCode;
-                stepRun.status = cancelledRunIds.has(payload.runId)
-                  ? "cancelled"
-                  : outcome.failed
-                    ? "failure"
-                    : "success";
-                stepRun.completedAt = new Date().toISOString();
-                return outcome;
-              }),
-            });
-
-            const activityResult = yield* stepActivity;
-            if (cancelledRunIds.has(payload.runId)) {
-              workflowCancelled = true;
-            } else if (activityResult.failed && !stepDef.continueOnError) {
-              jobFailed = true;
-            }
-          }
-
-          jobRun.status = workflowCancelled ? "cancelled" : jobFailed ? "failure" : "success";
-          jobRun.completedAt = new Date().toISOString();
-          jobStatusMap.set(jobDef.id, jobRun.status);
-          if (jobFailed) {
-            workflowFailed = true;
-          }
-          yield* persistRun(run);
+          yield* jobSemaphore.withPermits(1)(executeJob);
         }
 
         const finalStatus = workflowCancelled
@@ -742,13 +904,27 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           : workflowFailed
             ? ("failure" as const)
             : ("success" as const);
+        const runEndMs = yield* nowMillis;
         run.status = finalStatus;
-        run.completedAt = new Date().toISOString();
+        run.durationNs = Math.max(0, runEndMs - runStartMs) * 1_000_000;
+        run.completedAt = yield* nowIso;
         yield* persistRun(run);
         closeLogSubscribers(payload.runId);
+        const finalSnapshot = snapshotRun(run);
         if (meta.onComplete) {
-          yield* meta.onComplete(snapshotRun(run)).pipe(Effect.ignore);
+          yield* meta.onComplete(finalSnapshot).pipe(Effect.ignore);
         }
+        if (Option.isSome(maybeFactoryEventStore) && finalSnapshot.sha !== undefined) {
+          yield* maybeFactoryEventStore.value
+            .append({
+              type: "checks.updated",
+              repo: `${finalSnapshot.owner}/${finalSnapshot.repo}`,
+              sha: finalSnapshot.sha,
+              conclusion: finalStatus,
+            })
+            .pipe(Effect.ignore);
+        }
+        yield* emitRunWebhook(finalSnapshot);
         return { runId: payload.runId, status: finalStatus };
       }),
     );
@@ -771,7 +947,8 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
       readonly onComplete?: ((run: WorkflowRun) => Effect.Effect<void>) | undefined;
     }): Effect.Effect<WorkflowRun, ActionsStorageError> =>
       Effect.gen(function* () {
-        const runId = `run-${globalThis.crypto.randomUUID().slice(0, 12)}`;
+        const rawId = yield* nextId;
+        const runId = `run-${rawId.slice(0, 12)}`;
         const orderedJobs = orderJobsTopologically(params.definition.jobs);
 
         const targetEnvironment =
@@ -814,20 +991,18 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
         };
         const executionId = yield* ActionsRunWorkflow.executionId(payload);
 
-        const mutableRun: MutableWorkflowRun = {
-          id: runId,
-          executionId,
-          owner: params.owner,
-          repo: params.repo,
-          workflowName: params.definition.name,
-          ...(params.workflowPath !== undefined ? { workflowPath: params.workflowPath } : {}),
-          event: params.event,
-          ref: params.ref,
-          ...(params.sha !== undefined ? { sha: params.sha } : {}),
-          ...(targetEnvironment !== undefined ? { environment: targetEnvironment } : {}),
-          status: needsApproval ? "waiting_for_approval" : "queued",
-          createdAt: new Date().toISOString(),
-          jobs: orderedJobs.map((job) => ({
+        const workflowId =
+          params.workflowPath !== undefined
+            ? (params.workflowPath.split("/").pop() ?? params.workflowPath)
+            : `${params.definition.name}.yml`;
+
+        const mutableJobs: Array<MutableJobRun> = [];
+        for (const job of orderedJobs) {
+          const rawJobId = yield* nextId;
+          const jobRunId = `job-${rawJobId.slice(0, 12)}`;
+          jobIndexById.set(jobRunId, { runId, jobId: job.id });
+          mutableJobs.push({
+            id: jobRunId,
             jobId: job.id,
             name: job.name ?? job.id,
             runsOn: job.runsOn,
@@ -839,7 +1014,24 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
               ...(step.uses !== undefined ? { uses: step.uses } : {}),
               status: needsApproval ? "waiting_for_approval" : "queued",
             })),
-          })),
+          });
+        }
+
+        const mutableRun: MutableWorkflowRun = {
+          id: runId,
+          executionId,
+          owner: params.owner,
+          repo: params.repo,
+          workflowName: params.definition.name,
+          workflowId,
+          ...(params.workflowPath !== undefined ? { workflowPath: params.workflowPath } : {}),
+          event: params.event,
+          ref: params.ref,
+          ...(params.sha !== undefined ? { sha: params.sha } : {}),
+          ...(targetEnvironment !== undefined ? { environment: targetEnvironment } : {}),
+          status: needsApproval ? "waiting_for_approval" : "queued",
+          createdAt: yield* nowIso,
+          jobs: mutableJobs,
         };
 
         runsById.set(runId, mutableRun);
@@ -857,7 +1049,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
 
         if (needsApproval) {
           yield* appendLog(runId, {
-            timestamp: new Date().toISOString(),
+            timestamp: yield* nowIso,
             jobId: orderedJobs[0]?.id ?? "workflow",
             stepIndex: -1,
             stepName: "approval-gate",
@@ -1062,7 +1254,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           }
 
           run.approvedBy = approver;
-          run.approvedAt = new Date().toISOString();
+          run.approvedAt = yield* nowIso;
           run.status = "queued";
           for (const job of run.jobs) {
             job.status = "queued";
@@ -1072,7 +1264,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           }
           yield* store.saveRun(snapshotRun(run));
           yield* appendLog(runId, {
-            timestamp: new Date().toISOString(),
+            timestamp: yield* nowIso,
             jobId: run.jobs[0]?.jobId ?? "workflow",
             stepIndex: -1,
             stepName: "approval-gate",
@@ -1121,7 +1313,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
             const cancelled: WorkflowRun = {
               ...stored,
               status: "cancelled",
-              completedAt: new Date().toISOString(),
+              completedAt: yield* nowIso,
             };
             yield* store.saveRun(cancelled);
             return cancelled;
@@ -1134,7 +1326,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           cancelledRunIds.add(runId);
           const wasRunning = run.status === "running";
           run.status = "cancelled";
-          run.completedAt = new Date().toISOString();
+          run.completedAt = yield* nowIso;
           for (const job of run.jobs) {
             if (job.status !== "success" && job.status !== "failure") {
               job.status = "cancelled";
@@ -1148,7 +1340,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           }
           yield* store.saveRun(snapshotRun(run));
           yield* appendLog(runId, {
-            timestamp: new Date().toISOString(),
+            timestamp: yield* nowIso,
             jobId: run.jobs[0]?.jobId ?? "workflow",
             stepIndex: -1,
             stepName: "workflow",
@@ -1169,10 +1361,33 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
 
       listRuns: (owner, repo) => store.listRuns(repoKey(owner, repo)),
 
+      listRunsByHeadSha: (owner, repo, headSha) =>
+        store
+          .listRuns(repoKey(owner, repo))
+          .pipe(Effect.map((runs) => runs.filter((r) => r.sha === headSha))),
+
       getRun: (owner, repo, runId) => getOwnedRun(owner, repo, runId),
 
       getRunLogs: (owner, repo, runId) =>
         getOwnedRun(owner, repo, runId).pipe(Effect.flatMap(() => store.getLogs(runId))),
+
+      getJobLogs: (jobId) =>
+        Effect.gen(function* () {
+          const indexed = jobIndexById.get(jobId);
+          if (indexed) {
+            const allLogs = yield* store.getLogs(indexed.runId);
+            return allLogs.filter((l) => l.jobId === indexed.jobId);
+          }
+          // Fallback scan across in-memory runs if jobId matches a jobKey directly
+          for (const run of runsById.values()) {
+            const matched = run.jobs.find((j) => j.id === jobId || j.jobId === jobId);
+            if (matched) {
+              const allLogs = yield* store.getLogs(run.id);
+              return allLogs.filter((l) => l.jobId === matched.jobId);
+            }
+          }
+          return yield* Effect.fail(new ActionsNotFoundError({ entity: "JobRun", key: jobId }));
+        }),
 
       streamRunLogs: (owner, repo, runId) =>
         Stream.callback<StepLog, ActionsNotFoundError | ActionsStorageError>((queue) =>

@@ -1,10 +1,11 @@
-import { Context, type Effect } from "effect";
+import { Context, type Effect, type Scope } from "effect";
 import type {
   ForgeConflictError,
   ForgeNotFoundError,
   ForgeStorageError,
   ForgeUnauthorizedError,
 } from "./Errors.js";
+import type { Actor } from "./FactoryDomain.js";
 import type {
   AccessTokenRecord,
   AuditActorType,
@@ -38,6 +39,15 @@ export interface CreateUserInput {
   readonly email: string;
   readonly displayName?: string | undefined;
   readonly isAdmin?: boolean | undefined;
+  readonly passwordHash?: string | null | undefined;
+  readonly visibility?: string | undefined;
+}
+
+export interface UpdateUserInput {
+  readonly displayName?: string | undefined;
+  readonly email?: string | undefined;
+  readonly passwordHash?: string | null | undefined;
+  readonly visibility?: string | undefined;
 }
 
 export interface CreateRepoMetadataInput {
@@ -77,6 +87,20 @@ export interface UpdatePullRequestInput {
   readonly body?: string | undefined;
   readonly state?: PullRequestState | undefined;
   readonly mergeCommitOid?: string | null | undefined;
+  readonly mergedBy?: string | null | undefined;
+}
+
+export interface CreateWebhookOptions {
+  readonly secret?: string | null | undefined;
+  readonly isSystem?: boolean | undefined;
+  readonly active?: boolean | undefined;
+}
+
+export interface UpdateWebhookInput {
+  readonly url?: string | undefined;
+  readonly events?: ReadonlyArray<string> | undefined;
+  readonly active?: boolean | undefined;
+  readonly secret?: string | null | undefined;
 }
 
 export interface CreateCommentInput {
@@ -96,6 +120,10 @@ export interface MetadataStoreShape {
   ) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
   readonly getUserById: (id: string) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
   readonly listUsers: () => Effect.Effect<ReadonlyArray<User>, ForgeStorageError>;
+  readonly updateUser: (
+    username: string,
+    patch: UpdateUserInput,
+  ) => Effect.Effect<User, ForgeNotFoundError | ForgeStorageError>;
 
   readonly createRepo: (
     input: CreateRepoMetadataInput,
@@ -107,6 +135,7 @@ export interface MetadataStoreShape {
   readonly listReposByOwner: (
     owner: string,
   ) => Effect.Effect<ReadonlyArray<Repository>, ForgeStorageError>;
+  readonly listAllRepos: () => Effect.Effect<ReadonlyArray<Repository>, ForgeStorageError>;
 
   readonly createIssue: (input: CreateIssueInput) => Effect.Effect<Issue, ForgeStorageError>;
   readonly listIssues: (
@@ -151,6 +180,13 @@ export interface MetadataStoreShape {
   readonly findAccessTokenByHash: (
     tokenHash: string,
   ) => Effect.Effect<AccessTokenRecord | undefined, ForgeStorageError>;
+  readonly listAccessTokens: (
+    userId: string,
+  ) => Effect.Effect<ReadonlyArray<AccessTokenRecord>, ForgeStorageError>;
+  readonly deleteAccessToken: (
+    userId: string,
+    tokenId: string,
+  ) => Effect.Effect<void, ForgeStorageError>;
 
   readonly listWebhooks: (
     repoId: string,
@@ -159,7 +195,13 @@ export interface MetadataStoreShape {
     repoId: string,
     url: string,
     events: ReadonlyArray<string>,
+    options?: CreateWebhookOptions,
   ) => Effect.Effect<Webhook, ForgeStorageError>;
+  readonly listSystemWebhooks: () => Effect.Effect<ReadonlyArray<Webhook>, ForgeStorageError>;
+  readonly updateWebhook: (
+    id: string,
+    patch: UpdateWebhookInput,
+  ) => Effect.Effect<Webhook, ForgeNotFoundError | ForgeStorageError>;
 }
 
 export class MetadataStore extends Context.Service<MetadataStore, MetadataStoreShape>()(
@@ -190,12 +232,28 @@ export interface AuthServiceShape {
     userId: string,
     name: string,
     scopes?: ReadonlyArray<string>,
+    options?: { readonly isService?: boolean | undefined },
+  ) => Effect.Effect<
+    { readonly token: string; readonly record: AccessTokenRecord },
+    ForgeStorageError
+  >;
+  readonly createServiceToken: (
+    userId: string,
+    name: string,
+    scopes?: ReadonlyArray<string>,
   ) => Effect.Effect<
     { readonly token: string; readonly record: AccessTokenRecord },
     ForgeStorageError
   >;
   readonly authenticate: (
     authorizationHeader: string | undefined,
+  ) => Effect.Effect<User, ForgeUnauthorizedError | ForgeNotFoundError | ForgeStorageError>;
+  readonly authenticateActor: (
+    authorizationHeader: string | undefined,
+  ) => Effect.Effect<Actor, ForgeUnauthorizedError | ForgeNotFoundError | ForgeStorageError>;
+  readonly authenticateBasic: (
+    username: string,
+    password: string,
   ) => Effect.Effect<User, ForgeUnauthorizedError | ForgeNotFoundError | ForgeStorageError>;
 }
 
@@ -223,6 +281,9 @@ export interface CreatePullRequestReviewInput {
   readonly authorUsername: string;
   readonly state: PullRequestReviewState;
   readonly body?: string | undefined;
+  readonly commitOid?: string | null | undefined;
+  readonly official?: boolean | undefined;
+  readonly dismissed?: boolean | undefined;
 }
 
 export interface UpsertBranchProtectionInput {
@@ -230,6 +291,13 @@ export interface UpsertBranchProtectionInput {
   readonly branchPattern: string;
   readonly requireApprovals?: number | undefined;
   readonly allowForcePush?: boolean | undefined;
+  readonly enablePush?: boolean | undefined;
+  readonly enableStatusCheck?: boolean | undefined;
+  readonly statusCheckContexts?: ReadonlyArray<string> | undefined;
+  readonly blockOnRejectedReviews?: boolean | undefined;
+  readonly dismissStaleApprovals?: boolean | undefined;
+  readonly enableMergeWhitelist?: boolean | undefined;
+  readonly mergeWhitelistUsernames?: ReadonlyArray<string> | undefined;
 }
 
 export interface CollaborationStoreShape {
@@ -240,6 +308,10 @@ export interface CollaborationStoreShape {
     repoId: string,
     pullNumber: number,
   ) => Effect.Effect<ReadonlyArray<PullRequestReview>, ForgeStorageError>;
+  readonly dismissStaleReviews: (
+    repoId: string,
+    pullNumber: number,
+  ) => Effect.Effect<void, ForgeStorageError>;
   readonly upsertBranchProtection: (
     input: UpsertBranchProtectionInput,
   ) => Effect.Effect<BranchProtectionRule, ForgeStorageError>;
@@ -387,6 +459,17 @@ export class GitEventDispatcher extends Context.Service<
   GitEventDispatcher,
   GitEventDispatcherShape
 >()("@effect-forge/core/GitEventDispatcher") {}
+
+export type GitEventHandler = (event: ForgeGitEvent) => Effect.Effect<void>;
+
+export interface GitEventBusShape {
+  readonly publish: (event: ForgeGitEvent) => Effect.Effect<void>;
+  readonly subscribe: (handler: GitEventHandler) => Effect.Effect<void, never, Scope.Scope>;
+}
+
+export class GitEventBus extends Context.Service<GitEventBus, GitEventBusShape>()(
+  "@effect-forge/core/GitEventBus",
+) {}
 
 export interface UpsertEnvironmentInput {
   readonly repoId: string;

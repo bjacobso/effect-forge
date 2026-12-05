@@ -88,6 +88,7 @@ describe("@effect-forge/core collaboration, webhooks, LFS, archives, and auth", 
           yield* forge.createUser({ username: "ben", email: "ben@example.com" });
           yield* forge.createUser({ username: "alice", email: "alice@example.com" });
           yield* forge.createRepo({ owner: "ben", name: "collab", autoInit: true });
+          yield* forge.addCollaborator("ben", "collab", "alice", "write");
 
           // Protect main branch requiring 1 approval
           const rule = yield* forge.setBranchProtection("ben", "collab", {
