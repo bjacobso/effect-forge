@@ -31,17 +31,23 @@ import {
   ForgeValidationError,
 } from "./Errors.js";
 import {
+  makeInMemoryAuditStore,
   makeInMemoryBlobStore,
   makeInMemoryCollaborationStore,
   makeInMemoryCommitStatusStore,
+  makeInMemoryEnvironmentStore,
   makeInMemoryMultiTenantStore,
 } from "./InMemory.js";
 import type {
   AccessTokenRecord,
+  AuditActorType,
+  AuditLogEntry,
   BranchProtectionRule,
   Comment,
   CommitStatus,
   CommitStatusState,
+  Deployment,
+  Environment,
   Issue,
   IssueState,
   MergeStrategy,
@@ -55,17 +61,21 @@ import type {
   ReleaseAsset,
   RepoCollaborator,
   Repository,
+  SecretMetadata,
   Team,
   User,
   Webhook,
 } from "./Schema.js";
+import { makeInMemorySecretsStore, SecretsKey, SecretsStore } from "./Secrets.js";
 import {
+  AuditStore,
   AuthService,
   BlobStore,
   CollaborationStore,
   CommitStatusStore,
   type CreateOrganizationInput,
   type CreateUserInput,
+  EnvironmentStore,
   type ForgeGitEvent,
   GitEventDispatcher,
   MetadataStore,
@@ -370,6 +380,96 @@ export interface ForgeServiceShape {
     assetName: string,
   ) => Effect.Effect<{ readonly asset: ReleaseAsset; readonly data: Uint8Array }, ForgeError>;
 
+  readonly setSecret: (
+    owner: string,
+    name: string,
+    secretName: string,
+    value: string,
+    options?: {
+      readonly environment?: string | null | undefined;
+      readonly actor?: string | undefined;
+      readonly actorType?: AuditActorType | undefined;
+    },
+  ) => Effect.Effect<SecretMetadata, ForgeError>;
+  readonly listSecretNames: (
+    owner: string,
+    name: string,
+    environment?: string | null,
+  ) => Effect.Effect<ReadonlyArray<SecretMetadata>, ForgeError>;
+  readonly deleteSecret: (
+    owner: string,
+    name: string,
+    secretName: string,
+    environment?: string | null,
+  ) => Effect.Effect<void, ForgeError>;
+  readonly resolveSecrets: (
+    owner: string,
+    name: string,
+    environment?: string | null,
+  ) => Effect.Effect<Readonly<Record<string, string>>, ForgeError>;
+
+  readonly upsertEnvironment: (
+    owner: string,
+    name: string,
+    input: {
+      readonly name: string;
+      readonly requireApproval?: boolean | undefined;
+      readonly reviewers?: ReadonlyArray<string> | undefined;
+    },
+  ) => Effect.Effect<Environment, ForgeError>;
+  readonly listEnvironments: (
+    owner: string,
+    name: string,
+  ) => Effect.Effect<ReadonlyArray<Environment>, ForgeError>;
+  readonly createDeployment: (
+    owner: string,
+    name: string,
+    input: {
+      readonly environment: string;
+      readonly ref?: string | undefined;
+      readonly commitOid?: string | undefined;
+      readonly requestedBy: string;
+      readonly actorType?: AuditActorType | undefined;
+      readonly summary?: string | undefined;
+    },
+  ) => Effect.Effect<Deployment, ForgeError>;
+  readonly approveDeployment: (
+    owner: string,
+    name: string,
+    deploymentId: string,
+    approver: string,
+    options?: { readonly summary?: string | undefined },
+  ) => Effect.Effect<Deployment, ForgeError>;
+  readonly rollbackDeployment: (
+    owner: string,
+    name: string,
+    deploymentId: string,
+    actor: string,
+    options?: { readonly summary?: string | undefined },
+  ) => Effect.Effect<Deployment, ForgeError>;
+  readonly listDeployments: (
+    owner: string,
+    name: string,
+    environment?: string,
+  ) => Effect.Effect<ReadonlyArray<Deployment>, ForgeError>;
+
+  readonly recordAudit: (
+    owner: string,
+    name: string,
+    input: {
+      readonly actor: string;
+      readonly actorType?: AuditActorType | undefined;
+      readonly action: string;
+      readonly target: string;
+      readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+    },
+  ) => Effect.Effect<AuditLogEntry, ForgeError>;
+  readonly listAuditLogs: (
+    owner: string,
+    name: string,
+    limit?: number,
+  ) => Effect.Effect<ReadonlyArray<AuditLogEntry>, ForgeError>;
+
   readonly gitInfoRefs: (
     owner: string,
     name: string,
@@ -559,6 +659,21 @@ export const ForgeServiceLive: Layer.Layer<
     const commitStatuses = Option.isSome(commitStatusOpt)
       ? commitStatusOpt.value
       : makeInMemoryCommitStatusStore();
+    const secretsKeyOpt = yield* Effect.serviceOption(SecretsKey);
+    const secretsStoreOpt = yield* Effect.serviceOption(SecretsStore);
+    const secretsStore = Option.isSome(secretsStoreOpt)
+      ? secretsStoreOpt.value
+      : makeInMemorySecretsStore(
+          Option.isSome(secretsKeyOpt) ? secretsKeyOpt.value.key : undefined,
+        );
+    const environmentStoreOpt = yield* Effect.serviceOption(EnvironmentStore);
+    const environmentStore = Option.isSome(environmentStoreOpt)
+      ? environmentStoreOpt.value
+      : makeInMemoryEnvironmentStore();
+    const auditStoreOpt = yield* Effect.serviceOption(AuditStore);
+    const auditStore = Option.isSome(auditStoreOpt)
+      ? auditStoreOpt.value
+      : makeInMemoryAuditStore();
     const gitEventOpt = yield* Effect.serviceOption(GitEventDispatcher);
     const emitGitEvent = (event: ForgeGitEvent): Effect.Effect<void> =>
       Option.isSome(gitEventOpt) ? gitEventOpt.value.emit(event) : Effect.void;
@@ -759,6 +874,14 @@ export const ForgeServiceLive: Layer.Layer<
             name: repo.name,
             ref,
             commitOid,
+          });
+          yield* auditStore.record({
+            repoId: repo.id,
+            actor: input.author?.name ?? input.owner,
+            actorType: "system",
+            action: "repo.provisioned",
+            target: `${repo.owner}/${repo.name}`,
+            metadata: { defaultBranch, commitOid, fileCount: Object.keys(input.files).length },
           });
           return { repo, commitOid };
         }),
@@ -1016,6 +1139,14 @@ export const ForgeServiceLive: Layer.Layer<
               strategy,
             },
           });
+          yield* auditStore.record({
+            repoId: repo.id,
+            actor: author.name,
+            actorType: "human",
+            action: "pull_request.merged",
+            target: `#${updated.number}`,
+            metadata: { commitOid: merge.commitOid, strategy },
+          });
           return { pullRequest: updated, merge };
         }),
 
@@ -1212,6 +1343,159 @@ export const ForgeServiceLive: Layer.Layer<
             });
           }
           return { asset, data: stored.data };
+        }),
+
+      setSecret: (owner, name, secretName, value, options) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const meta = yield* secretsStore.setSecret({
+            repoId: repo.id,
+            name: secretName,
+            value,
+            environment: options?.environment,
+          });
+          yield* auditStore.record({
+            repoId: repo.id,
+            actor: options?.actor ?? owner,
+            actorType: options?.actorType ?? "human",
+            action: "secret.set",
+            target: secretName,
+            metadata: { environment: meta.environment },
+          });
+          return meta;
+        }),
+
+      listSecretNames: (owner, name, environment) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* secretsStore.listSecretNames(repo.id, environment);
+        }),
+
+      deleteSecret: (owner, name, secretName, environment) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          yield* secretsStore.deleteSecret(repo.id, secretName, environment);
+        }),
+
+      resolveSecrets: (owner, name, environment) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* secretsStore.getDecryptedSecrets(repo.id, environment);
+        }),
+
+      upsertEnvironment: (owner, name, input) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* environmentStore.upsertEnvironment({
+            repoId: repo.id,
+            name: input.name,
+            requireApproval: input.requireApproval,
+            reviewers: input.reviewers,
+          });
+        }),
+
+      listEnvironments: (owner, name) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* environmentStore.listEnvironments(repo.id);
+        }),
+
+      createDeployment: (owner, name, input) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const ref = input.ref ?? repo.defaultBranch;
+          const commitOid =
+            input.commitOid ?? (yield* git.resolveRef(repo.id, normalizeBranchRef(ref)));
+          const envRecord = yield* Effect.catch(
+            environmentStore.getEnvironment(repo.id, input.environment),
+            () => Effect.succeed(undefined),
+          );
+          const needsApproval = envRecord?.requireApproval ?? false;
+          const deployment = yield* environmentStore.createDeployment({
+            repoId: repo.id,
+            environment: input.environment,
+            commitOid,
+            ref,
+            status: needsApproval ? "pending_approval" : "success",
+            requestedBy: input.requestedBy,
+            approvedBy: needsApproval ? null : input.requestedBy,
+            summary: input.summary,
+          });
+          yield* auditStore.record({
+            repoId: repo.id,
+            actor: input.requestedBy,
+            actorType: input.actorType ?? "human",
+            action: "deployment.created",
+            target: `${deployment.environment}@${deployment.commitOid.slice(0, 7)}`,
+            metadata: {
+              deploymentId: deployment.id,
+              environment: deployment.environment,
+              status: deployment.status,
+            },
+          });
+          return deployment;
+        }),
+
+      approveDeployment: (owner, name, deploymentId, approver, options) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const updated = yield* environmentStore.updateDeployment(repo.id, deploymentId, {
+            status: "success",
+            approvedBy: approver,
+            summary: options?.summary,
+          });
+          yield* auditStore.record({
+            repoId: repo.id,
+            actor: approver,
+            actorType: "human",
+            action: "deployment.approved",
+            target: updated.id,
+            metadata: { environment: updated.environment, commitOid: updated.commitOid },
+          });
+          return updated;
+        }),
+
+      rollbackDeployment: (owner, name, deploymentId, actor, options) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          const updated = yield* environmentStore.updateDeployment(repo.id, deploymentId, {
+            status: "rolled_back",
+            summary: options?.summary,
+          });
+          yield* auditStore.record({
+            repoId: repo.id,
+            actor,
+            actorType: "human",
+            action: "deployment.rolled_back",
+            target: updated.id,
+            metadata: { environment: updated.environment, commitOid: updated.commitOid },
+          });
+          return updated;
+        }),
+
+      listDeployments: (owner, name, environment) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* environmentStore.listDeployments(repo.id, environment);
+        }),
+
+      recordAudit: (owner, name, input) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* auditStore.record({
+            repoId: repo.id,
+            actor: input.actor,
+            actorType: input.actorType,
+            action: input.action,
+            target: input.target,
+            metadata: input.metadata,
+          });
+        }),
+
+      listAuditLogs: (owner, name, limit) =>
+        Effect.gen(function* () {
+          const repo = yield* resolveRepo(owner, name);
+          return yield* auditStore.listByRepo(repo.id, limit);
         }),
 
       gitInfoRefs: (owner, name, service, options) =>

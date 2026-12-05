@@ -8,15 +8,18 @@ import {
   type WorkflowRun,
 } from "@effect-forge/actions";
 import {
+  AuditStore,
   BlobStore,
   CollaborationStore,
   CommitStatusStore,
+  EnvironmentStore,
   type ForgeGitEvent,
   ForgeService,
   ForgeServiceLive,
   MetadataStore,
   MultiTenantStore,
   NoopWebhookDispatcherLive,
+  SecretsStore,
 } from "@effect-forge/core";
 import { FederationStore } from "@effect-forge/federation";
 import {
@@ -46,12 +49,15 @@ import {
   handleRepoDurableObjectRequest,
   makeActionRunnerDoGitEventDispatcherLayer,
   makeD1ActionsStoreLayer,
+  makeD1AuditStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
+  makeD1EnvironmentStoreLayer,
   makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
   makeD1MultiTenantStoreLayer,
   makeD1PackageIndexStoreLayer,
+  makeD1SecretsStoreLayer,
   makeDurableObjectGitBackendLayer,
   makeQueueGitEventDispatcherLayer,
   makeR2BlobStoreLayer,
@@ -872,6 +878,131 @@ describe("D1MultiTenantStore, D1PackageIndexStore & D1FederationStore", () => {
       );
       expect(statuses).toHaveLength(1);
       expect(statuses[0]?.state).toBe("success");
+
+      // 6. D1SecretsStore (encrypted at rest, env override, delete)
+      const secretsLayer = makeD1SecretsStoreLayer(db, "test-master-key-2026");
+      const runSecrets = <A, E>(eff: Effect.Effect<A, E, SecretsStore>) =>
+        Effect.runPromise(Effect.provide(eff, secretsLayer));
+
+      await runSecrets(
+        Effect.flatMap(SecretsStore, (s) =>
+          s.setSecret({ repoId: "repo-1", name: "API_TOKEN", value: "repo-secret-123" }),
+        ),
+      );
+      await runSecrets(
+        Effect.flatMap(SecretsStore, (s) =>
+          s.setSecret({
+            repoId: "repo-1",
+            name: "API_TOKEN",
+            value: "prod-secret-456",
+            environment: "production",
+          }),
+        ),
+      );
+      const secretNames = await runSecrets(
+        Effect.flatMap(SecretsStore, (s) => s.listSecretNames("repo-1")),
+      );
+      expect(secretNames).toHaveLength(2);
+      // Confirm raw DB row does NOT contain plaintext
+      const rawSecretRow = await db
+        .prepare("SELECT ciphertext, iv FROM repo_secrets WHERE repo_id = ? AND env_scope = ''")
+        .bind("repo-1")
+        .first<{ ciphertext: string; iv: string }>();
+      expect(rawSecretRow?.ciphertext).toBeTruthy();
+      expect(rawSecretRow?.ciphertext).not.toContain("repo-secret-123");
+
+      const repoDecrypted = await runSecrets(
+        Effect.flatMap(SecretsStore, (s) => s.getDecryptedSecrets("repo-1")),
+      );
+      expect(repoDecrypted).toEqual({ API_TOKEN: "repo-secret-123" });
+
+      const prodDecrypted = await runSecrets(
+        Effect.flatMap(SecretsStore, (s) => s.getDecryptedSecrets("repo-1", "production")),
+      );
+      expect(prodDecrypted).toEqual({ API_TOKEN: "prod-secret-456" });
+
+      await runSecrets(
+        Effect.flatMap(SecretsStore, (s) => s.deleteSecret("repo-1", "API_TOKEN", "production")),
+      );
+      expect(
+        await runSecrets(Effect.flatMap(SecretsStore, (s) => s.listSecretNames("repo-1"))),
+      ).toHaveLength(1);
+
+      // 7. D1EnvironmentStore (environments + deployments + updates)
+      const envLayer = makeD1EnvironmentStoreLayer(db);
+      const runEnv = <A, E>(eff: Effect.Effect<A, E, EnvironmentStore>) =>
+        Effect.runPromise(Effect.provide(eff, envLayer));
+
+      const prodEnv = await runEnv(
+        Effect.flatMap(EnvironmentStore, (e) =>
+          e.upsertEnvironment({
+            repoId: "repo-1",
+            name: "production",
+            requireApproval: true,
+            reviewers: ["alice"],
+          }),
+        ),
+      );
+      expect(prodEnv.requireApproval).toBe(true);
+      expect(prodEnv.reviewers).toEqual(["alice"]);
+
+      const fetchedEnv = await runEnv(
+        Effect.flatMap(EnvironmentStore, (e) => e.getEnvironment("repo-1", "PRODUCTION")),
+      );
+      expect(fetchedEnv.id).toBe(prodEnv.id);
+
+      const dep = await runEnv(
+        Effect.flatMap(EnvironmentStore, (e) =>
+          e.createDeployment({
+            repoId: "repo-1",
+            environment: "production",
+            commitOid: "c".repeat(40),
+            ref: "refs/heads/main",
+            status: "pending_approval",
+            requestedBy: "agent-1",
+          }),
+        ),
+      );
+      expect(dep.status).toBe("pending_approval");
+
+      const approvedDep = await runEnv(
+        Effect.flatMap(EnvironmentStore, (e) =>
+          e.updateDeployment("repo-1", dep.id, {
+            status: "success",
+            approvedBy: "alice",
+            summary: "Approved & deployed",
+          }),
+        ),
+      );
+      expect(approvedDep.status).toBe("success");
+      expect(approvedDep.approvedBy).toBe("alice");
+
+      const deps = await runEnv(
+        Effect.flatMap(EnvironmentStore, (e) => e.listDeployments("repo-1", "production")),
+      );
+      expect(deps).toHaveLength(1);
+
+      // 8. D1AuditStore
+      const auditLayer = makeD1AuditStoreLayer(db);
+      const runAudit = <A, E>(eff: Effect.Effect<A, E, AuditStore>) =>
+        Effect.runPromise(Effect.provide(eff, auditLayer));
+
+      await runAudit(
+        Effect.flatMap(AuditStore, (a) =>
+          a.record({
+            repoId: "repo-1",
+            actor: "agent-1",
+            actorType: "agent",
+            action: "deployment.create",
+            target: dep.id,
+            metadata: { environment: "production" },
+          }),
+        ),
+      );
+      const logs = await runAudit(Effect.flatMap(AuditStore, (a) => a.listByRepo("repo-1", 10)));
+      expect(logs).toHaveLength(1);
+      expect(logs[0]?.actorType).toBe("agent");
+      expect(logs[0]?.action).toBe("deployment.create");
     } finally {
       close();
     }

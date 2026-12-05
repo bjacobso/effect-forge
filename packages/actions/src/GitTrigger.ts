@@ -119,13 +119,56 @@ const discoverAndRunWorkflowsImpl = (
       }
 
       const statusContext = `actions/${definition.name}`;
+      const targetEnvironment = Object.values(definition.jobs).find(
+        (j) => j.environment !== undefined,
+      )?.environment;
+
+      let requireApproval = false;
+      if (targetEnvironment !== undefined) {
+        const envs = yield* forge
+          .listEnvironments(owner, name)
+          .pipe(Effect.catch(() => Effect.succeed([] as const)));
+        const matchedEnv = envs.find((e) => e.name === targetEnvironment);
+        if (matchedEnv?.requireApproval) {
+          requireApproval = true;
+        }
+      }
+
+      const secrets = yield* forge
+        .resolveSecrets(owner, name, targetEnvironment ?? null)
+        .pipe(Effect.catch(() => Effect.succeed({} as Readonly<Record<string, string>>)));
+
       yield* forge
         .setCommitStatus(owner, name, commitOid, {
           context: statusContext,
           state: "pending",
-          description: `Running ${definition.name} (${event})`,
+          description: requireApproval
+            ? `Waiting for approval (${targetEnvironment ?? definition.name})`
+            : `Running ${definition.name} (${event})`,
         })
         .pipe(Effect.ignore);
+
+      const updateFinalStatus = (completedRun: WorkflowRun): Effect.Effect<void> => {
+        const finalState =
+          completedRun.status === "success"
+            ? "success"
+            : completedRun.status === "cancelled"
+              ? "error"
+              : "failure";
+        return forge
+          .setCommitStatus(owner, name, commitOid, {
+            context: statusContext,
+            state: finalState,
+            description:
+              finalState === "success"
+                ? `${definition.name} passed`
+                : completedRun.status === "cancelled"
+                  ? `${definition.name} cancelled`
+                  : `${definition.name} failed`,
+            targetUrl: `/${owner}/${name}/actions/runs/${completedRun.id}`,
+          })
+          .pipe(Effect.ignore);
+      };
 
       const runResult = yield* actions
         .dispatch({
@@ -137,6 +180,10 @@ const discoverAndRunWorkflowsImpl = (
           ref,
           sha: commitOid,
           files,
+          secrets,
+          ...(targetEnvironment !== undefined ? { environment: targetEnvironment } : {}),
+          requireApproval,
+          onComplete: updateFinalStatus,
         })
         .pipe(
           Effect.map((run) => ({ ok: true as const, run })),
@@ -155,16 +202,18 @@ const discoverAndRunWorkflowsImpl = (
       }
 
       const { run } = runResult;
-      const finalState = run.status === "success" ? "success" : "failure";
-      yield* forge
-        .setCommitStatus(owner, name, commitOid, {
-          context: statusContext,
-          state: finalState,
-          description:
-            finalState === "success" ? `${definition.name} passed` : `${definition.name} failed`,
-          targetUrl: `/${owner}/${name}/actions/runs/${run.id}`,
-        })
-        .pipe(Effect.ignore);
+      if (run.status === "waiting_for_approval") {
+        yield* forge
+          .setCommitStatus(owner, name, commitOid, {
+            context: statusContext,
+            state: "pending",
+            description: `Waiting for approval (${targetEnvironment ?? definition.name})`,
+            targetUrl: `/${owner}/${name}/actions/runs/${run.id}`,
+          })
+          .pipe(Effect.ignore);
+      } else {
+        yield* updateFinalStatus(run);
+      }
 
       runs.push(run);
     }

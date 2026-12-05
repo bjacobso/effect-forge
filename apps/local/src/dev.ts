@@ -7,12 +7,15 @@ import {
 } from "@effect-forge/actions";
 import {
   makeD1ActionsStoreLayer,
+  makeD1AuditStoreLayer,
   makeD1CollaborationStoreLayer,
   makeD1CommitStatusStoreLayer,
+  makeD1EnvironmentStoreLayer,
   makeD1FederationStoreLayer,
   makeD1MetadataStoreLayer,
   makeD1MultiTenantStoreLayer,
   makeD1PackageIndexStoreLayer,
+  makeD1SecretsStoreLayer,
   makeSqlGitRefStoreLayer,
   migrateAllD1Schemas,
 } from "@effect-forge/cloudflare";
@@ -182,6 +185,17 @@ const seedDemoData = Effect.gen(function* () {
     headRef: "feat/greeting-helper",
     baseRef: "main",
   });
+
+  yield* forge.upsertEnvironment("ben", "effect-forge-demo", {
+    name: "sandbox",
+    requireApproval: false,
+  });
+
+  yield* forge.upsertEnvironment("ben", "effect-forge-demo", {
+    name: "production",
+    requireApproval: true,
+    reviewers: ["ben"],
+  });
 });
 
 const start = async () => {
@@ -197,6 +211,9 @@ const start = async () => {
   const actionsStoreLayer = makeD1ActionsStoreLayer(d1Handle.db);
   const packageIndexLayer = makeD1PackageIndexStoreLayer(d1Handle.db);
   const federationStoreLayer = makeD1FederationStoreLayer(d1Handle.db);
+  const secretsStoreLayer = makeD1SecretsStoreLayer(d1Handle.db, process.env.FORGE_SECRETS_KEY);
+  const environmentStoreLayer = makeD1EnvironmentStoreLayer(d1Handle.db);
+  const auditStoreLayer = makeD1AuditStoreLayer(d1Handle.db);
 
   const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
   const gitBackendLayer = PureTsGitBackendLive.pipe(
@@ -222,6 +239,9 @@ const start = async () => {
         collabLayer,
         multiTenantLayer,
         commitStatusLayer,
+        secretsStoreLayer,
+        environmentStoreLayer,
+        auditStoreLayer,
         mutableDispatcher.layer,
         gitBackendLayer,
         NoopWebhookDispatcherLive,

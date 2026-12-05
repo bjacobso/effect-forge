@@ -3,6 +3,7 @@ dist/
 .turbo/
 .alchemy/
 .wrangler/
+.effect-forge/
 *.tsbuildinfo
 .DS_Store
 playwright-report/

@@ -1,4 +1,5 @@
-import { Context, Data, Effect, Layer, Option, Queue, Schema, Stream } from "effect";
+import { ForgeService, redactSecrets } from "@effect-forge/core";
+import { Context, Data, Duration, Effect, Layer, Option, Queue, Schema, Stream } from "effect";
 import { Activity, Workflow, WorkflowEngine } from "effect/workflow";
 import {
   matchesWorkflowTrigger,
@@ -10,7 +11,14 @@ import {
 } from "./Parser.js";
 import { ActionsStore, type ActionsStorageError, makeInMemoryActionsStore } from "./Store.js";
 
-export type RunStatus = "queued" | "running" | "success" | "failure";
+export type RunStatus =
+  | "queued"
+  | "waiting_for_approval"
+  | "running"
+  | "success"
+  | "failure"
+  | "cancelled";
+export type WorkflowRunStatus = RunStatus;
 export type StepStatus = RunStatus | "skipped";
 export type LogStream = "stdout" | "stderr" | "system";
 
@@ -75,6 +83,9 @@ export interface WorkflowRun {
   readonly event: string;
   readonly ref: string;
   readonly sha?: string | undefined;
+  readonly environment?: string | undefined;
+  readonly approvedBy?: string | undefined;
+  readonly approvedAt?: string | undefined;
   readonly status: RunStatus;
   readonly jobs: ReadonlyArray<JobRun>;
   readonly createdAt: string;
@@ -120,6 +131,20 @@ export class StepRunner extends Context.Service<StepRunner, StepRunnerShape>()(
   "@effect-forge/actions/StepRunner",
 ) {}
 
+const expandEnvVars = (text: string, env: Readonly<Record<string, string>>): string =>
+  text.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (_m, braced, bare) => {
+    const key = (braced ?? bare) as string;
+    return env[key] ?? "";
+  });
+
+export const interpolateSecrets = (
+  text: string,
+  secrets: Readonly<Record<string, string>>,
+): string =>
+  text.replace(/\$\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (_m, key: string) => {
+    return secrets[key] ?? "";
+  });
+
 export const inMemoryStepRunner: StepRunnerShape = {
   runStep: (ctx) =>
     Effect.gen(function* () {
@@ -138,11 +163,12 @@ export const inMemoryStepRunner: StepRunnerShape = {
       for (const line of lines) {
         if (line.startsWith("echo ")) {
           const rawMsg = line.slice(5).trim();
-          const msg =
+          const unquoted =
             (rawMsg.startsWith('"') && rawMsg.endsWith('"')) ||
             (rawMsg.startsWith("'") && rawMsg.endsWith("'"))
               ? rawMsg.slice(1, -1)
               : rawMsg;
+          const msg = rawMsg.startsWith("'") ? unquoted : expandEnvVars(unquoted, ctx.env);
           yield* ctx.log(msg, "stdout");
           outputs.push(msg);
           continue;
@@ -194,7 +220,7 @@ export const ActionsRunWorkflowPayloadSchema = Schema.Struct({
 
 export const ActionsRunWorkflowResultSchema = Schema.Struct({
   runId: Schema.String,
-  status: Schema.Literals(["success", "failure"]),
+  status: Schema.Literals(["success", "failure", "cancelled"]),
 });
 
 /**
@@ -226,6 +252,9 @@ export interface TriggerEventInput {
   readonly ref?: string | undefined;
   readonly sha?: string | undefined;
   readonly files?: Readonly<Record<string, string>> | undefined;
+  readonly secrets?: Readonly<Record<string, string>> | undefined;
+  readonly requireApproval?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
   readonly async?: boolean | undefined;
 }
 
@@ -239,7 +268,12 @@ export interface DispatchWorkflowInput {
   readonly sha?: string | undefined;
   readonly files?: Readonly<Record<string, string>> | undefined;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
+  readonly secrets?: Readonly<Record<string, string>> | undefined;
+  readonly environment?: string | undefined;
+  readonly requireApproval?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
   readonly async?: boolean | undefined;
+  readonly onComplete?: ((run: WorkflowRun) => Effect.Effect<void>) | undefined;
 }
 
 export interface ActionsServiceShape {
@@ -259,6 +293,16 @@ export interface ActionsServiceShape {
     WorkflowRun,
     ActionsNotFoundError | ActionsValidationError | ActionsStorageError | WorkflowParseError
   >;
+  readonly approveRun: (
+    runId: string,
+    approver: string,
+  ) => Effect.Effect<
+    WorkflowRun,
+    ActionsNotFoundError | ActionsValidationError | ActionsStorageError
+  >;
+  readonly cancelRun: (
+    runId: string,
+  ) => Effect.Effect<WorkflowRun, ActionsNotFoundError | ActionsStorageError>;
   readonly listRuns: (
     owner: string,
     repo: string,
@@ -315,6 +359,9 @@ interface MutableWorkflowRun {
   readonly event: string;
   readonly ref: string;
   readonly sha?: string | undefined;
+  readonly environment?: string | undefined;
+  approvedBy?: string | undefined;
+  approvedAt?: string | undefined;
   status: RunStatus;
   readonly jobs: Array<MutableJobRun>;
   readonly createdAt: string;
@@ -324,8 +371,20 @@ interface MutableWorkflowRun {
 
 interface RunExecutionMeta {
   readonly definition: WorkflowDefinition;
+  readonly payload: {
+    readonly runId: string;
+    readonly owner: string;
+    readonly repo: string;
+    readonly workflowName: string;
+    readonly event: string;
+    readonly ref: string;
+  };
   readonly files?: Readonly<Record<string, string>> | undefined;
   readonly inputs?: Readonly<Record<string, string>> | undefined;
+  readonly secrets: Readonly<Record<string, string>>;
+  readonly secretValues: ReadonlyArray<string>;
+  readonly timeoutMs?: number | undefined;
+  readonly onComplete?: ((run: WorkflowRun) => Effect.Effect<void>) | undefined;
 }
 
 const repoKey = (owner: string, repo: string): string => `${owner}/${repo}`;
@@ -340,6 +399,9 @@ const snapshotRun = (run: MutableWorkflowRun): WorkflowRun => ({
   event: run.event,
   ref: run.ref,
   ...(run.sha !== undefined ? { sha: run.sha } : {}),
+  ...(run.environment !== undefined ? { environment: run.environment } : {}),
+  ...(run.approvedBy !== undefined ? { approvedBy: run.approvedBy } : {}),
+  ...(run.approvedAt !== undefined ? { approvedAt: run.approvedAt } : {}),
   status: run.status,
   createdAt: run.createdAt,
   ...(run.startedAt !== undefined ? { startedAt: run.startedAt } : {}),
@@ -409,10 +471,12 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
     const stepRunner = yield* StepRunner;
     const maybeStore = yield* Effect.serviceOption(ActionsStore);
     const store = Option.isSome(maybeStore) ? maybeStore.value : makeInMemoryActionsStore();
+    const maybeForge = yield* Effect.serviceOption(ForgeService);
 
     const workflowsByRepo = new Map<string, Array<RegisteredWorkflow>>();
     const runsById = new Map<string, MutableWorkflowRun>();
     const runMetaById = new Map<string, RunExecutionMeta>();
+    const cancelledRunIds = new Set<string>();
     const logSubscribers = new Map<string, Set<(entry: StepLog | null) => void>>();
 
     const persistRun = (run: MutableWorkflowRun): Effect.Effect<void> =>
@@ -420,11 +484,17 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
 
     const appendLog = (runId: string, entry: StepLog): Effect.Effect<void> =>
       Effect.gen(function* () {
-        yield* store.appendLogs(runId, [entry]).pipe(Effect.ignore);
+        const meta = runMetaById.get(runId);
+        const secretValues = meta?.secretValues ?? [];
+        const sanitizedEntry: StepLog =
+          secretValues.length > 0
+            ? { ...entry, message: redactSecrets(entry.message, secretValues) }
+            : entry;
+        yield* store.appendLogs(runId, [sanitizedEntry]).pipe(Effect.ignore);
         const subs = logSubscribers.get(runId);
         if (subs) {
           for (const sub of subs) {
-            sub(entry);
+            sub(sanitizedEntry);
           }
         }
       });
@@ -447,6 +517,14 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           return { runId: payload.runId, status: "failure" as const };
         }
 
+        if (cancelledRunIds.has(payload.runId)) {
+          run.status = "cancelled";
+          run.completedAt = new Date().toISOString();
+          yield* persistRun(run);
+          closeLogSubscribers(payload.runId);
+          return { runId: payload.runId, status: "cancelled" as const };
+        }
+
         run.executionId = executionId;
         run.status = "running";
         run.startedAt = new Date().toISOString();
@@ -455,10 +533,24 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
         const orderedJobs = orderJobsTopologically(meta.definition.jobs);
         const jobStatusMap = new Map<string, RunStatus>();
         let workflowFailed = false;
+        let workflowCancelled = false;
 
         for (const jobDef of orderedJobs) {
           const jobRun = run.jobs.find((j) => j.jobId === jobDef.id);
           if (!jobRun) {
+            continue;
+          }
+
+          if (cancelledRunIds.has(payload.runId)) {
+            workflowCancelled = true;
+            jobRun.status = "cancelled";
+            jobRun.completedAt = new Date().toISOString();
+            for (const stepRun of jobRun.steps) {
+              if (stepRun.status === "queued" || stepRun.status === "running") {
+                stepRun.status = "skipped";
+              }
+            }
+            yield* persistRun(run);
             continue;
           }
 
@@ -502,16 +594,52 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
               continue;
             }
 
-            const mergedEnv: Record<string, string> = {
+            if (cancelledRunIds.has(payload.runId)) {
+              workflowCancelled = true;
+              stepRun.status = "skipped";
+              continue;
+            }
+
+            const rawMergedEnv: Record<string, string> = {
+              ...meta.secrets,
               ...meta.definition.env,
               ...jobDef.env,
               ...stepDef.env,
             };
             if (meta.inputs) {
               for (const [k, v] of Object.entries(meta.inputs)) {
-                mergedEnv[`INPUT_${k.toUpperCase()}`] = v;
+                rawMergedEnv[`INPUT_${k.toUpperCase()}`] = v;
               }
             }
+            const mergedEnv: Record<string, string> = {};
+            for (const [k, v] of Object.entries(rawMergedEnv)) {
+              mergedEnv[k] = interpolateSecrets(v, meta.secrets);
+            }
+
+            const resolvedStep: WorkflowStep = {
+              ...stepDef,
+              ...(stepDef.run !== undefined
+                ? { run: interpolateSecrets(stepDef.run, meta.secrets) }
+                : {}),
+              ...(stepDef.with !== undefined
+                ? {
+                    with: Object.fromEntries(
+                      Object.entries(stepDef.with).map(([k, v]) => [
+                        k,
+                        interpolateSecrets(v, meta.secrets),
+                      ]),
+                    ),
+                  }
+                : {}),
+            };
+
+            const effectiveTimeoutMs =
+              meta.timeoutMs ??
+              (stepDef.timeoutMinutes !== undefined
+                ? stepDef.timeoutMinutes * 60_000
+                : jobDef.timeoutMinutes !== undefined
+                  ? jobDef.timeoutMinutes * 60_000
+                  : undefined);
 
             const stepActivity = Activity.make({
               name: `${payload.runId}:${jobDef.id}:step-${stepIndex}`,
@@ -538,7 +666,7 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
                   jobId: jobDef.id,
                   runsOn: jobDef.runsOn,
                   stepIndex,
-                  step: stepDef,
+                  step: resolvedStep,
                   ref: payload.ref,
                   ...(run.sha !== undefined ? { sha: run.sha } : {}),
                   ...(meta.files !== undefined ? { files: meta.files } : {}),
@@ -546,7 +674,24 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
                   log,
                 };
 
-                const outcome = yield* stepRunner.runStep(ctx).pipe(
+                const stepExec =
+                  effectiveTimeoutMs !== undefined
+                    ? stepRunner.runStep(ctx).pipe(
+                        Effect.timeoutOption(Duration.millis(effectiveTimeoutMs)),
+                        Effect.flatMap((maybeRes) =>
+                          Option.isSome(maybeRes)
+                            ? Effect.succeed(maybeRes.value)
+                            : Effect.fail(
+                                new StepExecutionError({
+                                  message: `Step "${stepRun.name}" timed out after ${effectiveTimeoutMs}ms`,
+                                  exitCode: 124,
+                                }),
+                              ),
+                        ),
+                      )
+                    : stepRunner.runStep(ctx);
+
+                const outcome = yield* stepExec.pipe(
                   Effect.map((res) => ({
                     exitCode: res.exitCode,
                     failed: res.exitCode !== 0,
@@ -565,19 +710,25 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
                 );
 
                 stepRun.exitCode = outcome.exitCode;
-                stepRun.status = outcome.failed ? "failure" : "success";
+                stepRun.status = cancelledRunIds.has(payload.runId)
+                  ? "cancelled"
+                  : outcome.failed
+                    ? "failure"
+                    : "success";
                 stepRun.completedAt = new Date().toISOString();
                 return outcome;
               }),
             });
 
             const activityResult = yield* stepActivity;
-            if (activityResult.failed && !stepDef.continueOnError) {
+            if (cancelledRunIds.has(payload.runId)) {
+              workflowCancelled = true;
+            } else if (activityResult.failed && !stepDef.continueOnError) {
               jobFailed = true;
             }
           }
 
-          jobRun.status = jobFailed ? "failure" : "success";
+          jobRun.status = workflowCancelled ? "cancelled" : jobFailed ? "failure" : "success";
           jobRun.completedAt = new Date().toISOString();
           jobStatusMap.set(jobDef.id, jobRun.status);
           if (jobFailed) {
@@ -586,11 +737,18 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           yield* persistRun(run);
         }
 
-        const finalStatus = workflowFailed ? ("failure" as const) : ("success" as const);
+        const finalStatus = workflowCancelled
+          ? ("cancelled" as const)
+          : workflowFailed
+            ? ("failure" as const)
+            : ("success" as const);
         run.status = finalStatus;
         run.completedAt = new Date().toISOString();
         yield* persistRun(run);
         closeLogSubscribers(payload.runId);
+        if (meta.onComplete) {
+          yield* meta.onComplete(snapshotRun(run)).pipe(Effect.ignore);
+        }
         return { runId: payload.runId, status: finalStatus };
       }),
     );
@@ -605,11 +763,46 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
       readonly sha?: string | undefined;
       readonly files?: Readonly<Record<string, string>> | undefined;
       readonly inputs?: Readonly<Record<string, string>> | undefined;
+      readonly secrets?: Readonly<Record<string, string>> | undefined;
+      readonly environment?: string | undefined;
+      readonly requireApproval?: boolean | undefined;
+      readonly timeoutMs?: number | undefined;
       readonly async?: boolean | undefined;
+      readonly onComplete?: ((run: WorkflowRun) => Effect.Effect<void>) | undefined;
     }): Effect.Effect<WorkflowRun, ActionsStorageError> =>
       Effect.gen(function* () {
         const runId = `run-${globalThis.crypto.randomUUID().slice(0, 12)}`;
         const orderedJobs = orderJobsTopologically(params.definition.jobs);
+
+        const targetEnvironment =
+          params.environment ?? orderedJobs.find((j) => j.environment !== undefined)?.environment;
+
+        let resolvedSecrets: Record<string, string> = {};
+        let envRequiresApproval = false;
+
+        if (Option.isSome(maybeForge)) {
+          const forge = maybeForge.value;
+          const forgeSecrets = yield* forge
+            .resolveSecrets(params.owner, params.repo, targetEnvironment ?? null)
+            .pipe(Effect.catch(() => Effect.succeed({} as Readonly<Record<string, string>>)));
+          resolvedSecrets = { ...forgeSecrets };
+
+          if (targetEnvironment !== undefined && params.requireApproval === undefined) {
+            const envs = yield* forge
+              .listEnvironments(params.owner, params.repo)
+              .pipe(Effect.catch(() => Effect.succeed([] as const)));
+            const matchedEnv = envs.find((e) => e.name === targetEnvironment);
+            if (matchedEnv?.requireApproval) {
+              envRequiresApproval = true;
+            }
+          }
+        }
+
+        if (params.secrets) {
+          resolvedSecrets = { ...resolvedSecrets, ...params.secrets };
+        }
+        const secretValues = Object.values(resolvedSecrets).filter((v) => v.length > 0);
+        const needsApproval = params.requireApproval === true || envRequiresApproval;
 
         const payload = {
           runId,
@@ -631,19 +824,20 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
           event: params.event,
           ref: params.ref,
           ...(params.sha !== undefined ? { sha: params.sha } : {}),
-          status: "queued",
+          ...(targetEnvironment !== undefined ? { environment: targetEnvironment } : {}),
+          status: needsApproval ? "waiting_for_approval" : "queued",
           createdAt: new Date().toISOString(),
           jobs: orderedJobs.map((job) => ({
             jobId: job.id,
             name: job.name ?? job.id,
             runsOn: job.runsOn,
-            status: "queued",
+            status: needsApproval ? "waiting_for_approval" : "queued",
             steps: job.steps.map((step, index) => ({
               index,
               name: step.name ?? step.uses ?? step.run ?? `Step ${index + 1}`,
               ...(step.run !== undefined ? { command: step.run } : {}),
               ...(step.uses !== undefined ? { uses: step.uses } : {}),
-              status: "queued",
+              status: needsApproval ? "waiting_for_approval" : "queued",
             })),
           })),
         };
@@ -651,10 +845,29 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
         runsById.set(runId, mutableRun);
         runMetaById.set(runId, {
           definition: params.definition,
+          payload,
           ...(params.files !== undefined ? { files: params.files } : {}),
           ...(params.inputs !== undefined ? { inputs: params.inputs } : {}),
+          secrets: resolvedSecrets,
+          secretValues,
+          ...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
+          ...(params.onComplete !== undefined ? { onComplete: params.onComplete } : {}),
         });
         yield* store.saveRun(snapshotRun(mutableRun));
+
+        if (needsApproval) {
+          yield* appendLog(runId, {
+            timestamp: new Date().toISOString(),
+            jobId: orderedJobs[0]?.id ?? "workflow",
+            stepIndex: -1,
+            stepName: "approval-gate",
+            stream: "system",
+            message: targetEnvironment
+              ? `Waiting for approval before deploying to environment "${targetEnvironment}"`
+              : "Waiting for approval before executing workflow",
+          });
+          return snapshotRun(mutableRun);
+        }
 
         if (params.async) {
           yield* ActionsRunWorkflow.execute(payload, { discard: true }).pipe(
@@ -731,6 +944,11 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
               ref: input.ref ?? "refs/heads/main",
               ...(input.sha !== undefined ? { sha: input.sha } : {}),
               ...(input.files !== undefined ? { files: input.files } : {}),
+              ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+              ...(input.requireApproval !== undefined
+                ? { requireApproval: input.requireApproval }
+                : {}),
+              ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
               ...(input.async !== undefined ? { async: input.async } : {}),
             });
             runs.push(run);
@@ -758,7 +976,14 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
               ...(input.sha !== undefined ? { sha: input.sha } : {}),
               ...(input.files !== undefined ? { files: input.files } : {}),
               ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
+              ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+              ...(input.environment !== undefined ? { environment: input.environment } : {}),
+              ...(input.requireApproval !== undefined
+                ? { requireApproval: input.requireApproval }
+                : {}),
+              ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
               ...(input.async !== undefined ? { async: input.async } : {}),
+              ...(input.onComplete !== undefined ? { onComplete: input.onComplete } : {}),
             });
           }
 
@@ -799,8 +1024,147 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
             ...(input.sha !== undefined ? { sha: input.sha } : {}),
             ...(input.files !== undefined ? { files: input.files } : {}),
             ...(input.inputs !== undefined ? { inputs: input.inputs } : {}),
+            ...(input.secrets !== undefined ? { secrets: input.secrets } : {}),
+            ...(input.environment !== undefined ? { environment: input.environment } : {}),
+            ...(input.requireApproval !== undefined
+              ? { requireApproval: input.requireApproval }
+              : {}),
+            ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
             ...(input.async !== undefined ? { async: input.async } : {}),
+            ...(input.onComplete !== undefined ? { onComplete: input.onComplete } : {}),
           });
+        }),
+
+      approveRun: (runId, approver) =>
+        Effect.gen(function* () {
+          const run = runsById.get(runId);
+          const meta = runMetaById.get(runId);
+          if (!run || !meta) {
+            const stored = yield* store.getRun(runId);
+            if (!stored) {
+              return yield* Effect.fail(
+                new ActionsNotFoundError({ entity: "WorkflowRun", key: runId }),
+              );
+            }
+            return yield* Effect.fail(
+              new ActionsValidationError({
+                message: `WorkflowRun "${runId}" is in status "${stored.status}" and cannot be resumed`,
+              }),
+            );
+          }
+
+          if (run.status !== "waiting_for_approval") {
+            return yield* Effect.fail(
+              new ActionsValidationError({
+                message: `WorkflowRun "${runId}" is "${run.status}", not "waiting_for_approval"`,
+              }),
+            );
+          }
+
+          run.approvedBy = approver;
+          run.approvedAt = new Date().toISOString();
+          run.status = "queued";
+          for (const job of run.jobs) {
+            job.status = "queued";
+            for (const step of job.steps) {
+              step.status = "queued";
+            }
+          }
+          yield* store.saveRun(snapshotRun(run));
+          yield* appendLog(runId, {
+            timestamp: new Date().toISOString(),
+            jobId: run.jobs[0]?.jobId ?? "workflow",
+            stepIndex: -1,
+            stepName: "approval-gate",
+            stream: "system",
+            message: `Approved by ${approver}`,
+          });
+
+          yield* ActionsRunWorkflow.execute(meta.payload).pipe(
+            Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
+          );
+
+          const finished = snapshotRun(run);
+          if (Option.isSome(maybeForge) && finished.sha !== undefined && !meta.onComplete) {
+            yield* maybeForge.value
+              .setCommitStatus(finished.owner, finished.repo, finished.sha, {
+                context: `actions/${finished.workflowName}`,
+                state: finished.status === "success" ? "success" : "failure",
+                description:
+                  finished.status === "success"
+                    ? `${finished.workflowName} passed`
+                    : `${finished.workflowName} failed`,
+                targetUrl: `/${finished.owner}/${finished.repo}/actions/runs/${finished.id}`,
+              })
+              .pipe(Effect.ignore);
+          }
+          return finished;
+        }),
+
+      cancelRun: (runId) =>
+        Effect.gen(function* () {
+          const run = runsById.get(runId);
+          if (!run) {
+            const stored = yield* store.getRun(runId);
+            if (!stored) {
+              return yield* Effect.fail(
+                new ActionsNotFoundError({ entity: "WorkflowRun", key: runId }),
+              );
+            }
+            if (
+              stored.status === "success" ||
+              stored.status === "failure" ||
+              stored.status === "cancelled"
+            ) {
+              return stored;
+            }
+            const cancelled: WorkflowRun = {
+              ...stored,
+              status: "cancelled",
+              completedAt: new Date().toISOString(),
+            };
+            yield* store.saveRun(cancelled);
+            return cancelled;
+          }
+
+          if (run.status === "success" || run.status === "failure" || run.status === "cancelled") {
+            return snapshotRun(run);
+          }
+
+          cancelledRunIds.add(runId);
+          const wasRunning = run.status === "running";
+          run.status = "cancelled";
+          run.completedAt = new Date().toISOString();
+          for (const job of run.jobs) {
+            if (job.status !== "success" && job.status !== "failure") {
+              job.status = "cancelled";
+              job.completedAt = run.completedAt;
+            }
+            for (const step of job.steps) {
+              if (step.status !== "success" && step.status !== "failure") {
+                step.status = "skipped";
+              }
+            }
+          }
+          yield* store.saveRun(snapshotRun(run));
+          yield* appendLog(runId, {
+            timestamp: new Date().toISOString(),
+            jobId: run.jobs[0]?.jobId ?? "workflow",
+            stepIndex: -1,
+            stepName: "workflow",
+            stream: "system",
+            message: "Workflow run cancelled",
+          });
+          closeLogSubscribers(runId);
+
+          if (wasRunning) {
+            yield* ActionsRunWorkflow.interrupt(run.executionId).pipe(
+              Effect.provideService(WorkflowEngine.WorkflowEngine, engine),
+              Effect.ignore,
+            );
+          }
+
+          return snapshotRun(run);
         }),
 
       listRuns: (owner, repo) => store.listRuns(repoKey(owner, repo)),
@@ -819,7 +1183,11 @@ export const ActionsServiceWithEngineLive: Layer.Layer<
               Queue.offerUnsafe(queue, entry);
             }
 
-            if (run.status === "success" || run.status === "failure") {
+            if (
+              run.status === "success" ||
+              run.status === "failure" ||
+              run.status === "cancelled"
+            ) {
               Queue.endUnsafe(queue);
               return;
             }
