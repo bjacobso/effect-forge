@@ -1,17 +1,21 @@
 import { ActionsService, type ActionsStorageError, type WorkflowRun } from "@effect-forge/actions";
+import { type AgentError, AgentService } from "@effect-forge/agents";
 import {
+  evaluateGate,
   type ForgeError,
   ForgeService,
   type ForgeServiceShape,
+  formatGateBlocker,
   type PullRequestReviewState,
 } from "@effect-forge/core";
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
 import {
   ActionRunDetailPageComponent,
   ActionsListPageComponent,
   type WorkflowRunView,
 } from "./ActionsPage.js";
+import { AgentSessionPageComponent, AgentsListPageComponent } from "./AgentsPage.js";
 import {
   CommitsPageComponent,
   type CommitView,
@@ -83,13 +87,14 @@ const isBinaryBytes = (bytes: Uint8Array): boolean => {
 const shortBranchName = (refName: string): string =>
   refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : refName;
 
-type UiRouteError = ForgeError | ActionsStorageError;
+type UiRouteError = ForgeError | ActionsStorageError | AgentError;
 
 const errorStatus = (err: UiRouteError): { readonly status: number; readonly title: string } => {
   switch (err._tag) {
     case "ForgeNotFoundError":
     case "GitObjectNotFoundError":
     case "GitRefNotFoundError":
+    case "AgentNotFoundError":
       return { status: 404, title: "Not Found" };
     case "ForgeConflictError":
     case "GitRefConflictError":
@@ -100,6 +105,7 @@ const errorStatus = (err: UiRouteError): { readonly status: number; readonly tit
       return { status: 403, title: "Forbidden" };
     case "ForgeValidationError":
     case "GitProtocolError":
+    case "AgentValidationError":
       return { status: 400, title: "Bad Request" };
     default:
       return { status: 500, title: "Internal Server Error" };
@@ -309,6 +315,7 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
   Effect.gen(function* () {
     const forge = yield* ForgeService;
     const actionsOpt = yield* Effect.serviceOption(ActionsService);
+    const agentsOpt = yield* Effect.serviceOption(AgentService);
     const sessionSecret = yield* resolveSessionSecret;
 
     // Design System Zoo
@@ -573,13 +580,14 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
           }
 
           const authorName = currentUser ?? owner;
+          const nowMs = yield* Clock.currentTimeMillis;
           yield* forge.commitFiles(owner, repoName, {
             branch: ref,
             files: { [filePath]: content },
             author: {
               name: authorName,
               email: `${authorName}@effect-forge.local`,
-              timestamp: Math.floor(Date.now() / 1000),
+              timestamp: Math.floor(nowMs / 1000),
               timezone: "+0000",
             },
             message: message.endsWith("\n") ? message : `${message}\n`,
@@ -966,10 +974,11 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
           }
 
           const authorName = currentUser ?? "effect-forge";
+          const nowMs = yield* Clock.currentTimeMillis;
           yield* forge.mergePullRequest(owner, repoName, num, {
             name: authorName,
             email: `${authorName}@effect-forge.local`,
-            timestamp: Math.floor(Date.now() / 1000),
+            timestamp: Math.floor(nowMs / 1000),
             timezone: "+0000",
           });
 
@@ -1302,6 +1311,290 @@ export const ForgeUiRoutesLive = HttpRouter.use((router) =>
           const environment = (form.environment ?? "").trim() || null;
           yield* forge.deleteSecret(owner, repoName, secretName, environment);
           return redirectResponse(`/${owner}/${repoName}/deployments`);
+        }),
+      ),
+    );
+
+    // Coding Agents: Sessions List
+    yield* router.add("GET", "/:owner/:repo/agents", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+
+          if (agentsOpt._tag === "None") {
+            const html = yield* renderPage(AgentsListPageComponent, {
+              repo,
+              sessions: [],
+              agentsEnabled: false,
+              currentUser,
+              error: null,
+            });
+            return htmlResponse(html);
+          }
+
+          const sessions = yield* agentsOpt.value.listSessions(owner, repoName);
+          const html = yield* renderPage(AgentsListPageComponent, {
+            repo,
+            sessions: [...sessions],
+            agentsEnabled: true,
+            currentUser,
+            error: null,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Coding Agents: Start New Session
+    yield* router.add("POST", "/:owner/:repo/agents", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+
+          if (agentsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Agents Unavailable",
+              message: "AgentService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const form = yield* readFormBody(req);
+          const prompt = (form.prompt ?? "").trim();
+          const branch = (form.branch ?? "").trim() || undefined;
+          const baseBranch = (form.baseBranch ?? repo.defaultBranch).trim() || repo.defaultBranch;
+          const autoOpenChange = form.autoOpenChange === "on" || form.autoOpenChange === "true";
+
+          if (!prompt) {
+            const sessions = yield* agentsOpt.value.listSessions(owner, repoName);
+            const html = yield* renderPage(AgentsListPageComponent, {
+              repo,
+              sessions: [...sessions],
+              agentsEnabled: true,
+              currentUser,
+              error: "Prompt is required.",
+            });
+            return htmlResponse(html, 400);
+          }
+
+          const { session } = yield* agentsOpt.value.startSession({
+            owner,
+            repo: repoName,
+            prompt,
+            branch,
+            baseBranch,
+            autoOpenChange,
+            actor: currentUser ?? owner,
+          });
+          return redirectResponse(`/${owner}/${repoName}/agents/${encodeURIComponent(session.id)}`);
+        }),
+      ),
+    );
+
+    // Coding Agents: Split-Pane Session Workspace
+    yield* router.add("GET", "/:owner/:repo/agents/:id", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const sessionId = params.id ?? "";
+          const repo = yield* forge.getRepo(owner, repoName);
+
+          if (agentsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Agents Unavailable",
+              message: "AgentService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const agents = agentsOpt.value;
+          const session = yield* agents.getSession(sessionId);
+          const events = yield* agents.getEvents(sessionId);
+
+          const headSha =
+            session.headSha ??
+            (yield* forge.listCommits(owner, repoName, session.branch, 1).pipe(
+              Effect.map((cs) => cs[0]?.oid ?? null),
+              Effect.catch(() => Effect.succeed(null)),
+            ));
+
+          const rawStatuses = headSha
+            ? yield* forge
+                .listCommitStatuses(owner, repoName, headSha)
+                .pipe(Effect.catch(() => Effect.succeed([])))
+            : [];
+          const checks = rawStatuses.map((s) => ({
+            context: s.context,
+            state: s.state,
+            description: s.description,
+            targetUrl: s.targetUrl,
+          }));
+
+          const diffFiles = yield* diffRefs(
+            forge,
+            owner,
+            repoName,
+            session.baseBranch,
+            session.branch,
+          );
+
+          const rawReviews =
+            session.changeNumber !== null
+              ? yield* forge
+                  .listPullRequestReviews(owner, repoName, session.changeNumber)
+                  .pipe(Effect.catch(() => Effect.succeed([])))
+              : [];
+
+          const gateResult = evaluateGate({
+            policy: undefined,
+            change: {
+              author: session.createdBy,
+              headSha: headSha ?? "",
+              mergeable: true,
+            },
+            checks: rawStatuses.map((s) => ({
+              name: s.context,
+              status: s.state === "pending" ? ("running" as const) : ("completed" as const),
+              conclusion:
+                s.state === "success"
+                  ? ("success" as const)
+                  : s.state === "failure" || s.state === "error"
+                    ? ("failure" as const)
+                    : null,
+              startedAt: s.createdAt,
+              durationMs: null,
+              runId: null,
+              jobId: null,
+            })),
+            reviews: rawReviews.map((r) => ({
+              id: r.id,
+              author: r.authorUsername,
+              verdict:
+                r.state === "approved"
+                  ? ("approve" as const)
+                  : r.state === "changes_requested"
+                    ? ("request_changes" as const)
+                    : ("comment" as const),
+              body: r.body,
+              onCommit: headSha ?? null,
+              at: r.createdAt,
+            })),
+            viewer: currentUser ?? owner,
+            roles: { [owner]: "admin" },
+          });
+
+          const html = yield* renderPage(AgentSessionPageComponent, {
+            repo,
+            session,
+            events: [...events],
+            checks,
+            diffFiles,
+            gate: {
+              canMerge: gateResult.canMerge,
+              blockers: gateResult.blockers.map(formatGateBlocker),
+            },
+            currentUser,
+            error: null,
+          });
+          return htmlResponse(html);
+        }),
+      ),
+    );
+
+    // Coding Agents: Multi-Turn Follow-Up Message
+    yield* router.add("POST", "/:owner/:repo/agents/:id/messages", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const sessionId = params.id ?? "";
+
+          if (agentsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Agents Unavailable",
+              message: "AgentService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const form = yield* readFormBody(req);
+          const prompt = (form.prompt ?? "").trim();
+          if (prompt.length > 0) {
+            yield* agentsOpt.value.sendMessage(sessionId, prompt, currentUser ?? owner);
+          }
+          return redirectResponse(`/${owner}/${repoName}/agents/${encodeURIComponent(sessionId)}`);
+        }),
+      ),
+    );
+
+    // Coding Agents: Cancel Session
+    yield* router.add("POST", "/:owner/:repo/agents/:id/cancel", () =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const sessionId = params.id ?? "";
+
+          if (agentsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Agents Unavailable",
+              message: "AgentService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          yield* agentsOpt.value.cancelSession(sessionId);
+          return redirectResponse(`/${owner}/${repoName}/agents/${encodeURIComponent(sessionId)}`);
+        }),
+      ),
+    );
+
+    // Coding Agents: Open Change from Session Branch
+    yield* router.add("POST", "/:owner/:repo/agents/:id/open-change", (req) =>
+      handleUi(
+        Effect.gen(function* () {
+          const params = yield* HttpRouter.params;
+          const currentUser = yield* readSessionUsername(req, sessionSecret);
+          const owner = params.owner ?? "";
+          const repoName = params.repo ?? "";
+          const sessionId = params.id ?? "";
+
+          if (agentsOpt._tag === "None") {
+            const html = yield* renderPage(ErrorPageComponent, {
+              status: 501,
+              title: "Agents Unavailable",
+              message: "AgentService is not enabled on this server.",
+            });
+            return htmlResponse(html, 501);
+          }
+
+          const session = yield* agentsOpt.value.getSession(sessionId);
+          const pr = yield* forge.createPullRequest(owner, repoName, {
+            title: session.title || `Agent changes on ${session.branch}`,
+            body: `Opened from coding agent session \`${session.id}\`.`,
+            authorUsername: currentUser ?? session.createdBy,
+            headRef: session.branch,
+            baseRef: session.baseBranch,
+          });
+          return redirectResponse(`/${owner}/${repoName}/pulls/${pr.number}`);
         }),
       ),
     );

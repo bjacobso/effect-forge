@@ -1,3 +1,4 @@
+import { nowUtcString } from "@effect-forge/core";
 import { Data, Effect } from "effect";
 
 export class HttpSignatureError extends Data.TaggedError("HttpSignatureError")<{
@@ -301,7 +302,7 @@ export const signHttpRequest = (
       headers[k.toLowerCase()] = v;
     }
 
-    const dateHeader = headers["date"] ?? new Date().toUTCString();
+    const dateHeader = headers["date"] ?? (yield* nowUtcString);
     headers["date"] = dateHeader;
 
     let digestHeader: string | undefined;

@@ -1,4 +1,5 @@
 export * from "./ActionsPage.js";
+export * from "./AgentsPage.js";
 export * from "./CommitsPage.js";
 export * from "./DeploymentsPage.js";
 export * from "./DiffRenderer.js";

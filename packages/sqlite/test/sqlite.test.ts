@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { ActionsStore } from "@effect-forge/actions";
+import { type AgentEvent, AgentStore } from "@effect-forge/agents";
 import {
   AuditStore,
   CollaborationStore,
@@ -20,6 +21,7 @@ import { describe, expect, it } from "vitest";
 import {
   makeSqlGitRefStoreLayer,
   makeSqliteActionsStoreLayer,
+  makeSqliteAgentStoreLayer,
   makeSqliteAuditStoreLayer,
   makeSqliteCollaborationStoreLayer,
   makeSqliteCommitStatusStoreLayer,
@@ -123,6 +125,7 @@ describe("@effect-forge/sqlite", () => {
         makeSqliteEnvironmentStoreLayer(db),
         makeSqliteAuditStoreLayer(db),
         makeSqliteFactoryEventStoreLayer(db),
+        makeSqliteAgentStoreLayer(db),
       );
 
       await Effect.runPromise(
@@ -138,6 +141,7 @@ describe("@effect-forge/sqlite", () => {
           const envs = yield* EnvironmentStore;
           const audit = yield* AuditStore;
           const factoryEvents = yield* FactoryEventStore;
+          const agentStore = yield* AgentStore;
 
           const user = yield* meta.createUser({ username: "alice", email: "alice@example.com" });
           expect(user.id).toBe("sq-1");
@@ -318,6 +322,52 @@ describe("@effect-forge/sqlite", () => {
           const resumed = yield* factoryEvents.listSince(1);
           expect(resumed).toHaveLength(1);
           expect(resumed[0]?.event.type).toBe("branch.updated");
+
+          // SqliteAgentStore: create/update/list sessions + append/list/subscribe events
+          const session = yield* agentStore.createSession({
+            repoId: repo.id,
+            owner: "alice",
+            repo: "demo",
+            branch: "agent/fix-1",
+            baseBranch: "main",
+            title: "Fix config",
+            status: "running",
+            runner: "scripted",
+            createdBy: "alice",
+          });
+          const updatedSession = yield* agentStore.updateSession(session.id, {
+            status: "completed",
+            headSha: "d".repeat(40),
+            changeNumber: 1,
+          });
+          expect(updatedSession?.status).toBe("completed");
+          expect(updatedSession?.changeNumber).toBe(1);
+          expect(yield* agentStore.listSessions(repo.id)).toHaveLength(1);
+
+          const streamedAgentEvents: Array<AgentEvent> = [];
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* agentStore.subscribe(session.id, (ev) =>
+                Effect.sync(() => {
+                  streamedAgentEvents.push(ev);
+                }),
+              );
+              const ev1 = yield* agentStore.appendEvent(session.id, "user_message", {
+                prompt: "Add feature",
+              });
+              const ev2 = yield* agentStore.appendEvent(session.id, "assistant_message", {
+                text: "Done!",
+              });
+              expect(ev2.seq).toBeGreaterThan(ev1.seq);
+            }),
+          );
+          expect(streamedAgentEvents).toHaveLength(2);
+          const replayedAgentEvents = yield* agentStore.listEvents(
+            session.id,
+            streamedAgentEvents[0]?.seq,
+          );
+          expect(replayedAgentEvents).toHaveLength(1);
+          expect(replayedAgentEvents[0]?.type).toBe("assistant_message");
         }).pipe(Effect.provide(allStores)),
       );
     } finally {

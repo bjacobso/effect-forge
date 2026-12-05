@@ -4,6 +4,7 @@ import {
   ActionsRoutesLive,
   ActionsServiceLive,
 } from "@effect-forge/actions";
+import { AgentService, AgentServiceLive, makeScriptedAgentRunnerLayer } from "@effect-forge/agents";
 import {
   ForgeService,
   ForgeServiceLive,
@@ -18,6 +19,7 @@ import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { FederationRoutesLive } from "@effect-forge/federation";
 import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
 import {
+  makeNodeCliAgentRunnerLayer,
   makeNodeForgeServerScoped,
   makeNodeFsBlobStoreLayer,
   makeNodeFsGitObjectStoreLayer,
@@ -29,6 +31,7 @@ import { RegistryRoutesLive } from "@effect-forge/registry";
 import {
   makeSqlGitRefStoreLayer,
   makeSqliteActionsStoreLayer,
+  makeSqliteAgentStoreLayer,
   makeSqliteAuditStoreLayer,
   makeSqliteCollaborationStoreLayer,
   makeSqliteCommitStatusStoreLayer,
@@ -252,6 +255,17 @@ const seedDemoData = Effect.gen(function* () {
     requireApproval: true,
     reviewers: ["ben"],
   });
+
+  const agents = yield* AgentService;
+  yield* agents.startSession({
+    owner: "ben",
+    repo: "effect-forge-demo",
+    title: "Add healthcheck helper module",
+    prompt: "Add a typed healthcheck helper and config snippet for local demos",
+    baseBranch: "main",
+    autoOpenChange: true,
+    actor: "ben",
+  });
 });
 
 const waitForShutdownSignal = Effect.callback<void>((resume) => {
@@ -287,6 +301,7 @@ const main = Effect.scoped(
     const environmentStoreLayer = makeSqliteEnvironmentStoreLayer(dbHandle.db);
     const auditStoreLayer = makeSqliteAuditStoreLayer(dbHandle.db);
     const factoryEventStoreLayer = makeSqliteFactoryEventStoreLayer(dbHandle.db);
+    const agentStoreLayer = makeSqliteAgentStoreLayer(dbHandle.db);
 
     const blobLayer = makeNodeFsBlobStoreLayer(path.join(dataDir, "blobs"));
     const gitBackendLayer = PureTsGitBackendLive.pipe(
@@ -332,9 +347,26 @@ const main = Effect.scoped(
       ),
     );
 
+    const agentRunnerLayer = process.env.FORGE_AGENT_CLI
+      ? makeNodeCliAgentRunnerLayer({ command: process.env.FORGE_AGENT_CLI })
+      : makeScriptedAgentRunnerLayer();
+
+    const agentServiceLayer = AgentServiceLive.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          forgeServiceLayer,
+          actionsLayer,
+          agentStoreLayer,
+          agentRunnerLayer,
+          factoryEventStoreLayer,
+        ),
+      ),
+    );
+
     const baseAppLayer = Layer.mergeAll(
       forgeServiceLayer,
       actionsLayer,
+      agentServiceLayer,
       eventBusLayer,
       gitBackendLayer,
       lfsLayer,

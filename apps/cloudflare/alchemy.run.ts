@@ -35,6 +35,10 @@ const actionRunnerDo = DurableObjectNamespace("action-runner-do", {
   className: "ActionRunnerDurableObject",
 });
 
+const agentSessionDo = DurableObjectNamespace("agent-session-do", {
+  className: "AgentSessionDurableObject",
+});
+
 const forgeObjects = await R2Bucket("forge-objects", {
   name: `effect-forge-objects-${stage}`,
 });
@@ -51,6 +55,7 @@ export const worker = await Worker("forge-worker", {
   bindings: {
     REPO_DO: repoDo,
     ACTION_RUNNER_DO: actionRunnerDo,
+    AGENT_SESSION_DO: agentSessionDo,
     FORGE_OBJECTS: forgeObjects,
     FORGE_DB: forgeDb,
   },

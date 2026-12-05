@@ -1,6 +1,6 @@
-import { bytesToHex } from "@effect-forge/git";
 import { Context, Effect, Layer } from "effect";
 import { ForgeNotFoundError, type ForgeStorageError, ForgeValidationError } from "./Errors.js";
+import { sha256Hex } from "./Runtime.js";
 import { BlobStore } from "./Services.js";
 
 export type LfsOperation = "download" | "upload";
@@ -70,14 +70,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const isValidOid = (oid: string): boolean => SHA256_HEX_RE.test(oid);
 
 const lfsBlobKey = (repoId: string, oid: string): string => `lfs/${repoId}/${oid}`;
-
-const sha256BytesHex = (bytes: Uint8Array): Effect.Effect<string> =>
-  Effect.promise(async () => {
-    const owned = new Uint8Array(bytes.byteLength);
-    owned.set(bytes);
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", owned);
-    return bytesToHex(new Uint8Array(digest));
-  });
 
 export const LfsServiceLive: Layer.Layer<LfsService, never, BlobStore> = Layer.effect(
   LfsService,
@@ -160,7 +152,7 @@ export const LfsServiceLive: Layer.Layer<LfsService, never, BlobStore> = Layer.e
               message: `Invalid LFS OID "${oid}": expected 64-char lowercase hex SHA-256`,
             });
           }
-          const actualHash = yield* sha256BytesHex(bytes);
+          const actualHash = yield* sha256Hex(bytes);
           if (actualHash !== oid) {
             return yield* new ForgeValidationError({
               message: `LFS object digest mismatch: expected ${oid}, got ${actualHash}`,

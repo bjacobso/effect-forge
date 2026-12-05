@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@effect-forge/actions": "workspace:*",
+    "@effect-forge/agents": "workspace:*",
     "@effect-forge/core": "workspace:*",
     "@effect-forge/factory-api": "workspace:*",
     "@effect-forge/federation": "workspace:*",

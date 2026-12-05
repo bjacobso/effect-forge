@@ -1,43 +1,16 @@
-import { bytesToHex } from "@effect-forge/git";
 import { Duration, Effect, Layer, Option, Schedule } from "effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { ForgeStorageError } from "./Errors.js";
+import { hmacSha256Hex } from "./Runtime.js";
 import type { Webhook } from "./Schema.js";
 import { MetadataStore, WebhookDispatcher, type WebhookEvent } from "./Services.js";
 
 const textEncoder = new TextEncoder();
 
-const toOwnedBytes = (input: string | Uint8Array): Uint8Array<ArrayBuffer> => {
-  if (typeof input === "string") {
-    const encoded = textEncoder.encode(input);
-    const out = new Uint8Array(encoded.byteLength);
-    out.set(encoded);
-    return out;
-  }
-  const out = new Uint8Array(input.byteLength);
-  out.set(input);
-  return out;
-};
-
-const signWebhookHex = (secret: string, payload: string | Uint8Array): Effect.Effect<string> =>
-  Effect.promise(async () => {
-    const keyBytes = toOwnedBytes(secret);
-    const payloadBytes = toOwnedBytes(payload);
-    const key = await globalThis.crypto.subtle.importKey(
-      "raw",
-      keyBytes,
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign"],
-    );
-    const sig = await globalThis.crypto.subtle.sign("HMAC", key, payloadBytes);
-    return bytesToHex(new Uint8Array(sig));
-  });
-
 export const signWebhookPayload = (
   secret: string,
   payload: string | Uint8Array,
-): Effect.Effect<string> => Effect.map(signWebhookHex(secret, payload), (hex) => `sha256=${hex}`);
+): Effect.Effect<string> => Effect.map(hmacSha256Hex(secret, payload), (hex) => `sha256=${hex}`);
 
 export const verifyWebhookSignature = (
   secret: string,
@@ -148,7 +121,7 @@ export const makeHttpWebhookDispatcherLive = (
       const deliverToHook = (hook: Webhook, event: WebhookEvent, body: string) =>
         Effect.gen(function* () {
           const secret = hook.secret ?? options.getSecret?.(hook) ?? options.secret ?? hook.id;
-          const hexSignature = yield* signWebhookHex(secret, body);
+          const hexSignature = yield* hmacSha256Hex(secret, body);
 
           const attempt = deliverOnce(hook, event, hexSignature, body);
 

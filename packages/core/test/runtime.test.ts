@@ -3,23 +3,28 @@ import {
   InMemoryGitRefStoreLive,
   PureTsGitBackendLive,
 } from "@effect-forge/git";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Schema } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import { TestClock } from "effect/testing";
 import { describe, expect, it } from "vitest";
 import {
+  FactoryEventSchema,
   type ForgeGitEvent,
   ForgeService,
   ForgeServiceLive,
   GitEventBus,
+  hmacSha256Hex,
   InMemoryGitEventBusLive,
   InMemoryMetadataStoreLive,
   makeHttpWebhookDispatcherLive,
   makeSequenceIdGeneratorLayer,
+  matchesGlob,
   nextId,
   NoopWebhookDispatcherLive,
   nowIso,
   nowUnixSeconds,
+  nowUtcString,
+  sha256Hex,
   verifyWebhookSignature,
 } from "../src/index.js";
 
@@ -189,5 +194,38 @@ describe("@effect-forge/core Phase 9 Runtime, GitEventBus, and HttpClient Webhoo
       verifyWebhookSignature(secret, captured[0]?.body ?? "", captured[0]?.sig ?? ""),
     );
     expect(ok).toBe(true);
+  });
+
+  it("exports shared matchesGlob, sha256Hex, hmacSha256Hex, nowUtcString, and agent.updated FactoryEvent", async () => {
+    expect(matchesGlob("ci/*", "ci/validate")).toBe(true);
+    expect(matchesGlob("ci/*", "lint/check")).toBe(false);
+    expect(matchesGlob("main", "main")).toBe(true);
+    expect(matchesGlob("*", "anything")).toBe(true);
+
+    const hash = await Effect.runPromise(sha256Hex("hello"));
+    expect(hash).toBe("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+
+    const hmac = await Effect.runPromise(hmacSha256Hex("secret", "payload"));
+    expect(hmac).toMatch(/^[0-9a-f]{64}$/);
+
+    const utc = await Effect.runPromise(
+      Effect.provide(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse("2026-01-02T03:04:05.000Z"));
+          return yield* nowUtcString;
+        }),
+        TestClock.layer(),
+      ),
+    );
+    expect(utc).toBe("Fri, 02 Jan 2026 03:04:05 GMT");
+
+    const decoded = Schema.decodeUnknownSync(FactoryEventSchema)({
+      type: "agent.updated",
+      repo: "acme/sf-config",
+      sessionId: "sess-1",
+      branch: "agent/fix-1",
+      status: "running",
+    });
+    expect(decoded.type).toBe("agent.updated");
   });
 });

@@ -26,6 +26,10 @@ The web UI is server-rendered with **`effect/ui`** and compiled **StyleX** atomi
 
 ![Actions Run & Logs](./docs/screenshots/actions-run.png)
 
+### Coding Agent Workspace (Multi-Turn Thread, Live Checks & Split Diff)
+
+![Coding Agent Workspace](./docs/screenshots/agent-workspace.png)
+
 ### Light Theme
 
 ![Pull Request in light theme](./docs/screenshots/pr-light.png)
@@ -35,6 +39,9 @@ The web UI is server-rendered with **`effect/ui`** and compiled **StyleX** atomi
 - **`@effect-forge/git`** — Pure-TS Effect-native Git engine: SHA-1 objects (`blob`, `tree`, `commit`, `tag`), packfile v2 reader/writer (with `OFS_DELTA` & `REF_DELTA`), pkt-line framing, Smart HTTP v1 & **Protocol v2** (`ls-refs`, `fetch`), tree/commit diffing, pluggable `GitPackCache`, and `GitObjectStore` / `GitRefStore` / `GitBackend` layers.
 - **`@effect-forge/core`** — Forge domain schemas, typed errors, pluggable stores (`MetadataStore`, `CollaborationStore`, `MultiTenantStore`, `CommitStatusStore`, `BlobStore`, `AuthService`, `WebhookDispatcher`, `GitEventDispatcher`), `LfsService`, `tar.gz`/`zip` archive builders, RBAC (`checkRepoAccess`), and `ForgeService` workflows (including 1-call `provisionRepo`).
 - **`@effect-forge/actions`** — Pure-TS `.forge/workflows/*.yml` parser, durable workflow engine on `effect/workflow`, pluggable `ActionsStore`, in-isolate `makeEffectStepRunnerLayer` (with built-in `effect/validate-json`), remote `makeHttpSandboxStepRunnerLayer`, Git -> Workflow -> Commit Status auto-trigger loop, and live SSE log streaming (`/logs/stream`).
+- **`@effect-forge/agents`** — Pluggable Coding Agent workspace runtime: `AgentService`, `AgentStore`, `makeEffectAiAgentRunnerLayer` (Effect 4.2 `effect/ai` `LanguageModel` + `Toolkit`), `makeHttpAgentRunnerLayer`, and `makeScriptedAgentRunnerLayer` for multi-turn branch-isolated agent sessions.
+- **`@effect-forge/factory-api`** — Typed Effect `HttpApi` (`/api/factory/v1`) for coding factories & agents: atomic repo creation, roles, `MergePolicy` / `evaluateGate`, single-call change workspace, Coding Agent session routes, `X-Forge-On-Behalf-Of` service delegation, and resumable `Last-Event-ID` SSE streams.
+- **`@effect-forge/sqlite`** — Runtime-agnostic SQLite/D1 persistence layers (metadata, collaboration, multi-tenant, package index, federation, actions, secrets/environments/audit, factory events, agent sessions, and Git refs) shared by Node `node:sqlite` and Cloudflare D1.
 - **`@effect-forge/ui`** — Server-rendered **`effect/ui` + StyleX** web UI (`ForgeUiRoutesLive`): Explore, Split-Pane Repo & Blob Viewer, In-Browser File Editor, Commits & Commit Statuses, Issues, Split-Diff Pull Requests, Actions & DAG/SSE Log Viewer, HMAC cookie sessions, and `/ui` Design System Zoo.
 - **`@effect-forge/http`** — Effect `HttpRouter` serving Git Smart HTTP (v1 & v2), Git LFS Batch API, and `/api/v1` REST endpoints (repos, `provision`, diffs, archives, issues, PRs, reviews, branch protections, orgs, teams, collaborators, releases, commit statuses, tokens) with pluggable `AuthPolicy`.
 - **`@effect-forge/registry`** — npm package registry (`/api/packages/:owner/npm/...`) and OCI Distribution v2 container registry (`/v2/...`) backed by `BlobStore` + pluggable `PackageIndexStore`.

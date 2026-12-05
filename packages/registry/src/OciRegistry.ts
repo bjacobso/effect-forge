@@ -1,25 +1,12 @@
-import type { BlobStoreShape, ForgeStorageError } from "@effect-forge/core";
+import { type BlobStoreShape, type ForgeStorageError, nextId, sha256Hex } from "@effect-forge/core";
 import { Effect } from "effect";
 import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
 
 const OCI_VERSION_HEADER = { "docker-distribution-api-version": "registry/2.0" } as const;
 const DEFAULT_MANIFEST_MEDIA_TYPE = "application/vnd.oci.image.manifest.v1+json";
 
-const toHex = (bytes: Uint8Array): string => {
-  let out = "";
-  for (let i = 0; i < bytes.byteLength; i++) {
-    out += (bytes[i] ?? 0).toString(16).padStart(2, "0");
-  }
-  return out;
-};
-
 export const computeOciDigest = (bytes: Uint8Array): Effect.Effect<string> =>
-  Effect.promise(async () => {
-    const owned = new Uint8Array(bytes.byteLength);
-    owned.set(bytes);
-    const hash = await globalThis.crypto.subtle.digest("SHA-256", owned);
-    return `sha256:${toHex(new Uint8Array(hash))}`;
-  });
+  Effect.map(sha256Hex(bytes), (hex) => `sha256:${hex}`);
 
 const concatBytes = (a: Uint8Array, b: Uint8Array): Uint8Array => {
   if (a.byteLength === 0) return b;
@@ -99,7 +86,7 @@ export const registerOciRoutes = (
           });
         }
 
-        const uuid = globalThis.crypto.randomUUID();
+        const uuid = yield* nextId;
         yield* blobs.put(uploadBlobKey(name, uuid), new Uint8Array(0), "application/octet-stream");
         return HttpServerResponse.empty({
           status: 202,

@@ -1,3 +1,4 @@
+export * from "./NodeCliAgentRunner.js";
 export * from "./NodeFsBlobStore.js";
 export * from "./NodeFsGitObjectStore.js";
 export * from "./NodeGitCliBackend.js";

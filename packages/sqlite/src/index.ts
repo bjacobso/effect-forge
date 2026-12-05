@@ -2,6 +2,7 @@ import type { ForgeStorageError } from "@effect-forge/core";
 import { Effect } from "effect";
 import type { SqlDatabaseLike } from "./SqlDatabase.js";
 import { migrateSqliteActionsSchema } from "./SqliteActionsStore.js";
+import { migrateSqliteAgentSchema } from "./SqliteAgentStore.js";
 import { migrateSqliteCollabSchema } from "./SqliteCollaborationStore.js";
 import { migrateSqliteFactoryEventsSchema } from "./SqliteFactoryEventStore.js";
 import { migrateSqliteFactorySchema } from "./SqliteFactoryStore.js";
@@ -12,6 +13,7 @@ import { migrateSqlitePackageIndexSchema } from "./SqlitePackageIndexStore.js";
 
 export * from "./SqlDatabase.js";
 export * from "./SqliteActionsStore.js";
+export * from "./SqliteAgentStore.js";
 export * from "./SqliteCollaborationStore.js";
 export * from "./SqliteFactoryEventStore.js";
 export * from "./SqliteFactoryStore.js";
@@ -34,6 +36,7 @@ export const migrateAllSqliteSchemas = (
       migrateSqliteActionsSchema(db),
       migrateSqliteFactorySchema(db),
       migrateSqliteFactoryEventsSchema(db),
+      migrateSqliteAgentSchema(db),
     ]),
   );
 

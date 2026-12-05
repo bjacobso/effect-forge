@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@effect-forge/actions": "workspace:*",
+    "@effect-forge/agents": "workspace:*",
     "@effect-forge/core": "workspace:*",
     "@effect-forge/git": "workspace:*",
     "@stylexjs/stylex": "^0.19.2"

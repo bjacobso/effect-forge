@@ -39,7 +39,7 @@ const SAMPLE_TS_DIFF = `@@ -1,5 +1,6 @@
  export const finalizeRun = (id: string) => {
    // Persist final workflow state
 -  return { id, ok: true };
-+  return { id, ok: true, finishedAt: Date.now() };
++  return { id, ok: true, finishedAt: now };
  };`;
 
 const TOKEN_GROUPS: ReadonlyArray<{

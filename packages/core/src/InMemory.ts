@@ -2,7 +2,7 @@ import { bytesToHex } from "@effect-forge/git";
 import { Effect, Layer, Ref } from "effect";
 import { ForgeConflictError, ForgeNotFoundError, ForgeUnauthorizedError } from "./Errors.js";
 import type { Actor } from "./FactoryDomain.js";
-import { nextId, nowIso } from "./Runtime.js";
+import { nextId, nowIso, sha256Hex } from "./Runtime.js";
 import type {
   AccessTokenRecord,
   AuditLogEntry,
@@ -47,13 +47,6 @@ import {
   type StoredBlob,
   WebhookDispatcher,
 } from "./Services.js";
-
-const sha256Hex = (input: string): Effect.Effect<string> =>
-  Effect.promise(async () => {
-    const bytes = new TextEncoder().encode(input);
-    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-    return bytesToHex(new Uint8Array(digest));
-  });
 
 export const InMemoryMetadataStoreLive: Layer.Layer<MetadataStore> = Layer.sync(
   MetadataStore,

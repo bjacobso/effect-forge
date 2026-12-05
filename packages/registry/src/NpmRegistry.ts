@@ -1,4 +1,4 @@
-import type { BlobStoreShape, ForgeStorageError } from "@effect-forge/core";
+import { type BlobStoreShape, type ForgeStorageError, nowIso } from "@effect-forge/core";
 import { Context, Effect, Layer } from "effect";
 import { HttpRouter, type HttpServerRequest, HttpServerResponse } from "effect/http";
 
@@ -177,7 +177,7 @@ export const registerNpmRoutes = (
         }
 
         const existing = yield* indexStore.getPackument(owner, pkgName);
-        const now = new Date().toISOString();
+        const now = yield* nowIso;
         const origin = requestOrigin(req);
 
         // Reject duplicate version publish

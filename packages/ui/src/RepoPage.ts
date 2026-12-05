@@ -141,10 +141,17 @@ export const RepoPageComponent = Html.component({
       content: h.div.children(
         h.div.class(x("pageToolbar")).children(
           renderBranchSelector(h, repo.owner, repo.name, ref, branches, "tree", subpath),
-          Button(h, {
-            label: "Commit History",
-            href: `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(ref)}`,
-          }),
+          h.div.class(x("inlineRow")).children(
+            Button(h, {
+              label: "Start Agent",
+              href: `/${repo.owner}/${repo.name}/agents`,
+              variant: "primary",
+            }),
+            Button(h, {
+              label: "Commit History",
+              href: `/${repo.owner}/${repo.name}/commits/${encodeURIComponent(ref)}`,
+            }),
+          ),
         ),
         SplitPane(h, {
           sidebar: [
