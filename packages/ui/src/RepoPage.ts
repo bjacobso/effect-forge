@@ -167,7 +167,7 @@ export const RepoPageComponent = Html.component({
                       h.thead.children(
                         h.tr.children(
                           h.th.class(x("th")).children("Name"),
-                          h.th.class(x("th", "colMeta")).children("Mode"),
+                          h.th.class(x("th", "colMeta", "cellMobileHidden")).children("Mode"),
                           h.th.class(x("th", "colMeta")).children("OID"),
                         ),
                       ),
@@ -188,7 +188,7 @@ export const RepoPageComponent = Html.component({
                                       )
                                       .children(".."),
                                   ),
-                                h.td.class(x("td", "colMeta")).children(""),
+                                h.td.class(x("td", "colMeta", "cellMobileHidden")).children(""),
                                 h.td.class(x("td", "colMeta")).children(""),
                               )
                           : undefined,
@@ -210,7 +210,9 @@ export const RepoPageComponent = Html.component({
                                       entry.kind === "tree" ? `${entry.name}/` : entry.name,
                                     ),
                                 ),
-                              h.td.class(x("td", "colMeta", "mono", "muted")).children(entry.mode),
+                              h.td
+                                .class(x("td", "colMeta", "mono", "muted", "cellMobileHidden"))
+                                .children(entry.mode),
                               h.td
                                 .class(x("td", "colMeta", "mono", "muted"))
                                 .children(entry.oid.slice(0, 7)),

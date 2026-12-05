@@ -173,19 +173,14 @@ a:hover { color: ${v("accentHover")}; }
 input:focus-visible, textarea:focus-visible, select:focus-visible { outline: none; }
 ::placeholder { color: ${v("textFaint")}; }
 ::selection { background-color: ${v("accentSubtle")}; }
-.rune-split-pane {
-  display: grid;
-  grid-template-columns: 280px minmax(0, 1fr);
-  gap: 8px;
-  align-items: start;
-}
-@media (max-width: 860px) {
-  .rune-split-pane {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
+[id] { scroll-margin-top: 12px; }
 .rune-diff-view[data-diff-mode="split"] .rune-diff-unified { display: none; }
 .rune-diff-view[data-diff-mode="unified"] .rune-diff-split { display: none; }
+/* Side-by-side diffs are unreadable on phones: always show unified there. */
+@media (max-width: 760px) {
+  .rune-diff-view[data-diff-mode] .rune-diff-split { display: none; }
+  .rune-diff-view[data-diff-mode] .rune-diff-unified { display: block; }
+}
 .prose > :first-child { margin-top: 0; }
 .prose > :last-child { margin-bottom: 0; }
 .prose h1, .prose h2, .prose h3 { margin: 1em 0 0.45em; line-height: 1.25; font-weight: 600; }

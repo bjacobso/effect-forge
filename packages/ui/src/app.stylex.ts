@@ -22,8 +22,14 @@ export const appStyles = stylex.create({
     marginRight: "auto",
     paddingTop: tokens.space4,
     paddingBottom: tokens.space4,
-    paddingLeft: tokens.space5,
-    paddingRight: tokens.space5,
+    paddingLeft: {
+      default: tokens.space5,
+      "@media (max-width: 640px)": tokens.space4,
+    },
+    paddingRight: {
+      default: tokens.space5,
+      "@media (max-width: 640px)": tokens.space4,
+    },
     flex: 1,
   },
   repoHeader: {
@@ -37,8 +43,14 @@ export const appStyles = stylex.create({
     maxWidth: "1360px",
     marginLeft: "auto",
     marginRight: "auto",
-    paddingLeft: tokens.space5,
-    paddingRight: tokens.space5,
+    paddingLeft: {
+      default: tokens.space5,
+      "@media (max-width: 640px)": tokens.space4,
+    },
+    paddingRight: {
+      default: tokens.space5,
+      "@media (max-width: 640px)": tokens.space4,
+    },
   },
   repoTitleRow: {
     display: "flex",
@@ -67,6 +79,7 @@ export const appStyles = stylex.create({
     marginTop: tokens.space1,
     marginLeft: "-12px",
     overflowX: "auto",
+    scrollbarWidth: "none",
   },
   repoTab: {
     display: "inline-flex",
@@ -113,7 +126,10 @@ export const appStyles = stylex.create({
   },
   footer: {
     maxWidth: "1320px",
-    width: "calc(100% - 40px)",
+    width: {
+      default: "calc(100% - 40px)",
+      "@media (max-width: 640px)": "calc(100% - 32px)",
+    },
     marginTop: tokens.space6,
     marginBottom: tokens.space5,
     marginLeft: "auto",
@@ -182,7 +198,10 @@ export const appStyles = stylex.create({
   },
   pageTitle: {
     margin: 0,
-    fontSize: tokens.textXl,
+    fontSize: {
+      default: tokens.textXl,
+      "@media (max-width: 640px)": "16px",
+    },
     fontWeight: 600,
     letterSpacing: "-0.01em",
     lineHeight: 1.3,
@@ -346,6 +365,7 @@ export const appStyles = stylex.create({
     display: "flex",
     alignItems: "center",
     justifyContent: "space-between",
+    flexWrap: "wrap",
     gap: tokens.space3,
     paddingTop: "10px",
     paddingBottom: "10px",
@@ -362,11 +382,13 @@ export const appStyles = stylex.create({
       ":hover": tokens.hover,
     },
   },
+  // Grows to fill the row; trailing actions wrap underneath once it drops below 240px.
   listItemMain: {
     display: "flex",
     flexDirection: "column",
     gap: "3px",
     minWidth: 0,
+    flex: "1 1 240px",
   },
   listItemMeta: {
     color: tokens.textMuted,
@@ -614,12 +636,32 @@ export const appStyles = stylex.create({
   logScope: {
     color: tokens.textMuted,
     flexShrink: 0,
+    display: {
+      default: "inline",
+      "@media (max-width: 640px)": "none",
+    },
   },
   logStderr: {
     color: tokens.rose,
   },
   logSystem: {
     color: tokens.accent,
+  },
+
+  // ── Responsive visibility ──────────────────────────────────────
+  /** For inline-flex controls (nav links, tabs, toggles) that drop off on phones. */
+  mobileHidden: {
+    display: {
+      default: "inline-flex",
+      "@media (max-width: 640px)": "none",
+    },
+  },
+  /** For table cells that drop off on phones. */
+  cellMobileHidden: {
+    display: {
+      default: "table-cell",
+      "@media (max-width: 640px)": "none",
+    },
   },
 
   // ── Design-system zoo ──────────────────────────────────────────
@@ -630,8 +672,14 @@ export const appStyles = stylex.create({
     marginRight: "auto",
     paddingTop: tokens.space4,
     paddingBottom: "48px",
-    paddingLeft: tokens.space5,
-    paddingRight: tokens.space5,
+    paddingLeft: {
+      default: tokens.space5,
+      "@media (max-width: 640px)": tokens.space4,
+    },
+    paddingRight: {
+      default: tokens.space5,
+      "@media (max-width: 640px)": tokens.space4,
+    },
     display: "flex",
     flexDirection: "column",
     gap: tokens.space5,

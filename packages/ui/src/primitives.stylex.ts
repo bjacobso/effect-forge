@@ -10,8 +10,14 @@ export const primitiveStyles = stylex.create({
     gap: tokens.space3,
     paddingTop: tokens.space2,
     paddingBottom: tokens.space2,
-    paddingLeft: tokens.space3,
-    paddingRight: tokens.space3,
+    paddingLeft: {
+      default: tokens.space3,
+      "@media (max-width: 640px)": tokens.space2,
+    },
+    paddingRight: {
+      default: tokens.space3,
+      "@media (max-width: 640px)": tokens.space2,
+    },
     backgroundColor: tokens.panel,
     borderBottomWidth: "1px",
     borderBottomStyle: "solid",
@@ -20,17 +26,27 @@ export const primitiveStyles = stylex.create({
     fontSize: tokens.textBase,
     minHeight: "44px",
   },
+  // Tabs stay on one line and scroll sideways on narrow screens instead of wrapping.
   workspaceLeft: {
     display: "flex",
     alignItems: "center",
-    gap: tokens.space2,
+    gap: {
+      default: tokens.space2,
+      "@media (max-width: 640px)": tokens.space1,
+    },
     minWidth: 0,
-    flexWrap: "wrap",
+    flex: "1 1 auto",
+    flexWrap: "nowrap",
+    overflowX: "auto",
+    scrollbarWidth: "none",
   },
   workspaceRight: {
     display: "flex",
     alignItems: "center",
-    gap: tokens.space2,
+    gap: {
+      default: tokens.space2,
+      "@media (max-width: 640px)": tokens.space1,
+    },
     flexShrink: 0,
   },
   workspaceTab: {
@@ -47,6 +63,8 @@ export const primitiveStyles = stylex.create({
       ":hover": tokens.text,
     },
     textDecoration: "none",
+    whiteSpace: "nowrap",
+    flexShrink: 0,
     fontSize: tokens.textSm,
     fontWeight: 500,
     borderWidth: "1px",
@@ -61,7 +79,17 @@ export const primitiveStyles = stylex.create({
     color: tokens.text,
     fontWeight: 600,
     paddingLeft: "4px",
-    marginRight: tokens.space2,
+    marginRight: {
+      default: tokens.space2,
+      "@media (max-width: 640px)": 0,
+    },
+  },
+  // Brand wordmark collapses to its letter mark on phones.
+  workspaceBrandText: {
+    display: {
+      default: "inline",
+      "@media (max-width: 640px)": "none",
+    },
   },
   workspaceTabActive: {
     color: tokens.text,
@@ -117,16 +145,35 @@ export const primitiveStyles = stylex.create({
   // Floating Split Pane
   splitPane: {
     display: "grid",
-    gridTemplateColumns: "280px minmax(0, 1fr)",
+    gridTemplateColumns: {
+      default: "280px minmax(0, 1fr)",
+      "@media (max-width: 860px)": "minmax(0, 1fr)",
+    },
     gap: tokens.gutter,
     alignItems: "start",
     width: "100%",
   },
+  // On desktop the sidebar (checks, file tree, jobs) stays in view while the
+  // main column scrolls; it scrolls itself if taller than the viewport.
   splitSidebar: {
     display: "flex",
     flexDirection: "column",
     gap: tokens.gutter,
     minWidth: 0,
+    position: {
+      default: "sticky",
+      "@media (max-width: 860px)": "static",
+    },
+    top: tokens.space3,
+    maxHeight: {
+      default: "calc(100vh - 24px)",
+      "@media (max-width: 860px)": "none",
+    },
+    overflowY: {
+      default: "auto",
+      "@media (max-width: 860px)": "visible",
+    },
+    scrollbarWidth: "thin",
   },
   splitMain: {
     display: "flex",
@@ -617,6 +664,9 @@ export const primitiveStyles = stylex.create({
   // columns evenly; auto layout lets the gutters hug their 44px width.
   diffTableUnified: {
     tableLayout: "auto",
+  },
+  diffGutterCol: {
+    width: "44px",
   },
   diffCodeCellUnified: {
     width: "100%",
