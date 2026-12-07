@@ -5,11 +5,13 @@ import {
   ActionsServiceLive,
 } from "@effect-forge/actions";
 import {
+  AgentRunnerError,
   type AgentRunnerShape,
   AgentService,
   AgentServiceLive,
   defaultScriptedAgentRunner,
   makeAgentRunnerRegistryLayer,
+  makeCloudflareAiGatewayAgentRunner,
   makeOpenRouterAgentRunner,
 } from "@effect-forge/agents";
 import {
@@ -359,6 +361,33 @@ const main = Effect.scoped(
       scripted: defaultScriptedAgentRunner,
     };
     let defaultRunnerId = "scripted";
+
+    const cfAiModel = process.env.CLOUDFLARE_AI_MODEL || "anthropic/claude-sonnet-4-5";
+    if (process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_AI_API_TOKEN) {
+      runners["cloudflare-ai"] = yield* makeCloudflareAiGatewayAgentRunner({
+        name: "Cloudflare AI Gateway",
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+        apiToken: process.env.CLOUDFLARE_AI_API_TOKEN,
+        model: cfAiModel,
+        ...(process.env.CLOUDFLARE_AI_GATEWAY_ID
+          ? { gatewayId: process.env.CLOUDFLARE_AI_GATEWAY_ID }
+          : {}),
+        metadata: { app: "effect-forge", runtime: "node" },
+      });
+      defaultRunnerId = "cloudflare-ai";
+    } else {
+      runners["cloudflare-ai"] = {
+        name: "Cloudflare AI Gateway (set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_AI_API_TOKEN)",
+        model: cfAiModel,
+        runTurn: () =>
+          Effect.fail(
+            new AgentRunnerError({
+              message:
+                "Cloudflare AI Gateway runner is unavailable: set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_AI_API_TOKEN.",
+            }),
+          ),
+      };
+    }
 
     if (process.env.OPENROUTER_API_KEY) {
       const openRouterModel = process.env.OPENROUTER_MODEL ?? "anthropic/claude-sonnet-4";

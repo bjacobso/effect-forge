@@ -70,6 +70,16 @@ export const worker = await Worker("forge-worker", {
     AGENT_SESSION_DO: agentSessionDo,
     FORGE_OBJECTS: forgeObjects,
     FORGE_DB: forgeDb,
+    CLOUDFLARE_AI_MODEL: process.env.CLOUDFLARE_AI_MODEL ?? "anthropic/claude-sonnet-4-5",
+    ...(process.env.CLOUDFLARE_ACCOUNT_ID
+      ? { CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID }
+      : {}),
+    ...(process.env.CLOUDFLARE_AI_GATEWAY_ID
+      ? { CLOUDFLARE_AI_GATEWAY_ID: process.env.CLOUDFLARE_AI_GATEWAY_ID }
+      : {}),
+    ...(process.env.CLOUDFLARE_AI_API_TOKEN
+      ? { CLOUDFLARE_AI_API_TOKEN: alchemy.secret(process.env.CLOUDFLARE_AI_API_TOKEN) }
+      : {}),
   },
   assets: {
     not_found_handling: "none",

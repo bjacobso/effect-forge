@@ -1,5 +1,7 @@
 export * from "./Acp.js";
 export * from "./AgentService.js";
+export * from "./CloudflareAiGateway.js";
+export * from "./OpenAiCompat.js";
 export * from "./OpenRouter.js";
 export * from "./Registry.js";
 export * from "./Runners.js";
