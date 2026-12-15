@@ -3,7 +3,7 @@ import { Schema } from "effect";
 import { Head } from "effect/ui";
 import { Html, HtmlHead } from "effect/ui/html";
 import { pageShell } from "./Layout.js";
-import { Button, FormError, inputClass, textareaClass, x } from "./primitives.js";
+import { Button, FormError, inputClass, selectClass, textareaClass, x } from "./primitives.js";
 
 export const LoginPagePropsSchema = Schema.Struct({
   users: Schema.Array(UserSchema),
@@ -139,6 +139,23 @@ export const NewRepoPageComponent = Html.component({
                     .attr("name", "defaultBranch")
                     .attr("type", "text")
                     .value("main"),
+                ),
+              h.div
+                .class(x("formGroup"))
+                .children(
+                  h.label
+                    .class(x("formLabel"))
+                    .attr("for", "template")
+                    .children("Starter Template"),
+                  h.select
+                    .class(selectClass())
+                    .attr("id", "template")
+                    .attr("name", "template")
+                    .children(
+                      h.option.attr("value", "").children("Blank"),
+                      h.option.attr("value", "forma-starter").children("Forma Starter"),
+                      h.option.attr("value", "forma-forms").children("Forma Forms"),
+                    ),
                 ),
               h.div
                 .class(x("formGroup"))

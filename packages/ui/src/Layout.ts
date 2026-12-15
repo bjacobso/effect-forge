@@ -27,6 +27,7 @@ export interface RepoNavContext {
   readonly defaultBranch: string;
   readonly isPrivate: boolean;
   readonly description?: string | undefined;
+  readonly isFormaRepo?: boolean | undefined;
   readonly activeTab:
     | "code"
     | "commits"
@@ -34,7 +35,9 @@ export interface RepoNavContext {
     | "pulls"
     | "actions"
     | "deployments"
-    | "agents";
+    | "agents"
+    | "forma-ide"
+    | "forma-preview";
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -175,6 +178,20 @@ export const pageShell = <Msg>(
                 repoTab("actions", "Actions", `/${repo.owner}/${repo.repo}/actions`),
                 repoTab("deployments", "Deployments", `/${repo.owner}/${repo.repo}/deployments`),
                 repoTab("agents", "Agents", `/${repo.owner}/${repo.repo}/agents`),
+                repo.isFormaRepo ||
+                  repo.activeTab === "forma-ide" ||
+                  repo.activeTab === "forma-preview"
+                  ? repoTab("forma-ide", "Forma IDE", `/${repo.owner}/${repo.repo}/forma/ide`)
+                  : undefined,
+                repo.isFormaRepo ||
+                  repo.activeTab === "forma-ide" ||
+                  repo.activeTab === "forma-preview"
+                  ? repoTab(
+                      "forma-preview",
+                      "Forma Preview",
+                      `/${repo.owner}/${repo.repo}/forma/preview`,
+                    )
+                  : undefined,
               ),
           ),
         )

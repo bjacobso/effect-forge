@@ -5,13 +5,24 @@ import {
   ActionsServiceLive,
 } from "@effect-forge/actions";
 import {
+  AgentRunnerError,
   type AgentRunnerShape,
   AgentService,
   AgentServiceLive,
+  DEFAULT_OPENROUTER_MODEL,
   defaultScriptedAgentRunner,
   makeAgentRunnerRegistryLayer,
+  makeCloudflareAiGatewayAgentRunner,
+  makeCloudflareAiGatewayLanguageModelLayer,
   makeOpenRouterAgentRunner,
+  makeOpenRouterLanguageModelLayer,
 } from "@effect-forge/agents";
+import {
+  makeArchilAgentRunner,
+  makeArchilClientLayer,
+  makeArchilStepRunnerLayer,
+  makeMockArchilClientLayer,
+} from "@effect-forge/archil";
 import {
   ForgeService,
   ForgeServiceLive,
@@ -24,6 +35,12 @@ import {
 } from "@effect-forge/core";
 import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { FederationRoutesLive } from "@effect-forge/federation";
+import {
+  FORMA_TEMPLATES,
+  FormaUiRoutesLive,
+  makeFormaStepRunnerLayerFromLayer,
+  provisionFormaTemplate,
+} from "@effect-forge/forma";
 import { GitBackend, PureTsGitBackendLive } from "@effect-forge/git";
 import {
   makeNodeAcpAgentRunner,
@@ -271,8 +288,102 @@ const seedDemoData = Effect.gen(function* () {
     title: "Add healthcheck helper module",
     prompt: "Add a typed healthcheck helper and config snippet for local demos",
     baseBranch: "main",
+    runner: "scripted",
     autoOpenChange: true,
     actor: "ben",
+  });
+});
+
+const seedFormaDemoData = Effect.gen(function* () {
+  const forge = yield* ForgeService;
+  const git = yield* GitBackend;
+
+  // Skip seeding if ben/forma-demo already exists on disk from a previous run
+  const existing = yield* forge.getRepo("ben", "forma-demo").pipe(Effect.result);
+  if (existing._tag === "Success") {
+    return;
+  }
+
+  const nowSec = yield* nowUnixSeconds;
+  const author = {
+    name: "Ben Jacobson",
+    email: "ben@effect-forge.local",
+    timestamp: nowSec,
+    timezone: "+0000",
+  };
+
+  yield* forge
+    .createUser({
+      username: "ben",
+      email: "ben@effect-forge.local",
+      displayName: "Ben Jacobson",
+      isAdmin: true,
+    })
+    .pipe(Effect.ignore);
+
+  const { repo, commitOid: mainOid } = yield* provisionFormaTemplate(forge, {
+    owner: "ben",
+    name: "forma-demo",
+    templateId: "forma-forms",
+    description:
+      "Forma Forms demo — typed interactive forms, Effect contracts, live preview & forma/check CI",
+    defaultBranch: "main",
+    author,
+    commitMessage: "Initial commit: Forma Forms template with forma/check CI",
+  });
+
+  const baseFiles = FORMA_TEMPLATES["forma-forms"].files;
+  const baseFormsSource = baseFiles["src/forms.lisp"] ?? "";
+  const updatedFormsSource = baseFormsSource
+    .replace(
+      '     (field "security_ack" "I agree to the Acme Security & Acceptable Use Policy" "checkbox" true "" [] "" 0 "Required before provisioning workspace access.")',
+      [
+        '     (field "emergency_contact" "Emergency Contact" "text" true "Grace Hopper (+1 555-0199)" [] "" 3 "Name and phone number for urgent HR contact.")',
+        '     (field "security_ack" "I agree to the Acme Security & Acceptable Use Policy" "checkbox" true "" [] "" 0 "Required before provisioning workspace access.")',
+      ].join("\n"),
+    )
+    .replace(
+      '     (field "shipping_notes" "Shipping Instructions" "textarea" false "Gate code or delivery window" [] "" 0 "Optional courier instructions.")',
+      [
+        '     (field "cost_center" "Cost Center" "select" true "" ["ENG-100" "DES-200" "PRD-300" "OPS-400"] "" 0 "Department billing code for hardware approval.")',
+        '     (field "shipping_notes" "Shipping Instructions" "textarea" false "Gate code or delivery window" [] "" 0 "Optional courier instructions.")',
+      ].join("\n"),
+    );
+
+  const formaManifest = (() => {
+    try {
+      const parsed = JSON.parse(baseFiles["forma.json"] ?? "{}") as Record<string, unknown>;
+      parsed.name = "forma-demo";
+      return `${JSON.stringify(parsed, null, 2)}\n`;
+    } catch {
+      return baseFiles["forma.json"] ?? "";
+    }
+  })();
+
+  yield* git.createCommit(repo.id, {
+    ref: "refs/heads/feat/emergency-contact-field",
+    parents: [mainOid],
+    author: { ...author, timestamp: nowSec + 10 },
+    message: "Add emergency contact and cost center fields to Forma forms",
+    files: {
+      ...baseFiles,
+      "forma.json": formaManifest,
+      "src/forms.lisp": updatedFormsSource,
+    },
+  });
+
+  yield* forge.createPullRequest("ben", "forma-demo", {
+    title: "Add emergency contact & cost center fields",
+    body: [
+      "Adds two typed form fields to `src/forms.lisp`:",
+      "- `emergency_contact` on `Employee Onboarding`",
+      "- `cost_center` on `Workstation & Equipment Request`",
+      "",
+      "Open the **Forma Preview** panel below to inspect the live interactive form preview and semantic diff, or check the `forma/check` CI run.",
+    ].join("\n"),
+    authorUsername: "ben",
+    headRef: "feat/emergency-contact-field",
+    baseRef: "main",
   });
 });
 
@@ -324,14 +435,32 @@ const main = Effect.scoped(
     const lfsLayer = LfsServiceLive.pipe(Layer.provide(blobLayer));
     const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(metadataLayer));
     const eventBusLayer = InMemoryGitEventBusLive;
+    const archilClientLayer = process.env.ARCHIL_API_KEY
+      ? makeArchilClientLayer({
+          apiKey: process.env.ARCHIL_API_KEY,
+          ...(process.env.ARCHIL_REGION ? { region: process.env.ARCHIL_REGION } : {}),
+          ...(process.env.ARCHIL_BASE_URL ? { baseUrl: process.env.ARCHIL_BASE_URL } : {}),
+        }).pipe(Layer.orDie)
+      : process.env.ARCHIL_MOCK === "1"
+        ? makeMockArchilClientLayer(
+            process.env.ARCHIL_REGION ? { region: process.env.ARCHIL_REGION } : undefined,
+          )
+        : undefined;
+
+    const baseStepRunnerLayer =
+      process.env.FORGE_ACTIONS_RUNNER === "archil"
+        ? makeArchilStepRunnerLayer({
+            ...(process.env.ARCHIL_BASE_DISK_ID
+              ? { baseDiskId: process.env.ARCHIL_BASE_DISK_ID }
+              : {}),
+            ...(process.env.ARCHIL_REGION ? { region: process.env.ARCHIL_REGION } : {}),
+          }).pipe(Layer.provide(archilClientLayer ?? makeMockArchilClientLayer()))
+        : makeNodeShellStepRunnerLayer();
+    const stepRunnerLayer = makeFormaStepRunnerLayerFromLayer(baseStepRunnerLayer);
+
     const actionsLayer = ActionsServiceLive.pipe(
       Layer.provide(
-        Layer.mergeAll(
-          makeNodeShellStepRunnerLayer(),
-          actionsStoreLayer,
-          webhookLayer,
-          factoryEventStoreLayer,
-        ),
+        Layer.mergeAll(stepRunnerLayer, actionsStoreLayer, webhookLayer, factoryEventStoreLayer),
       ),
     );
 
@@ -360,8 +489,35 @@ const main = Effect.scoped(
     };
     let defaultRunnerId = "scripted";
 
+    const cfAiModel = process.env.CLOUDFLARE_AI_MODEL || "anthropic/claude-sonnet-4-5";
+    if (process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_AI_API_TOKEN) {
+      runners["cloudflare-ai"] = yield* makeCloudflareAiGatewayAgentRunner({
+        name: "Cloudflare AI Gateway",
+        accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+        apiToken: process.env.CLOUDFLARE_AI_API_TOKEN,
+        model: cfAiModel,
+        ...(process.env.CLOUDFLARE_AI_GATEWAY_ID
+          ? { gatewayId: process.env.CLOUDFLARE_AI_GATEWAY_ID }
+          : {}),
+        metadata: { app: "effect-forge", runtime: "node" },
+      });
+      defaultRunnerId = "cloudflare-ai";
+    } else {
+      runners["cloudflare-ai"] = {
+        name: "Cloudflare AI Gateway (set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_AI_API_TOKEN)",
+        model: cfAiModel,
+        runTurn: () =>
+          Effect.fail(
+            new AgentRunnerError({
+              message:
+                "Cloudflare AI Gateway runner is unavailable: set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_AI_API_TOKEN.",
+            }),
+          ),
+      };
+    }
+
+    const openRouterModel = process.env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL;
     if (process.env.OPENROUTER_API_KEY) {
-      const openRouterModel = process.env.OPENROUTER_MODEL ?? "anthropic/claude-sonnet-4";
       runners.openrouter = yield* makeOpenRouterAgentRunner({
         apiKey: process.env.OPENROUTER_API_KEY,
         model: openRouterModel,
@@ -381,6 +537,69 @@ const main = Effect.scoped(
         model: process.env.FORGE_ACP_MODEL,
       });
       defaultRunnerId = "acp";
+    }
+
+    const archilLlmLayer =
+      process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_AI_API_TOKEN
+        ? makeCloudflareAiGatewayLanguageModelLayer({
+            accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
+            apiToken: process.env.CLOUDFLARE_AI_API_TOKEN,
+            model: cfAiModel,
+            ...(process.env.CLOUDFLARE_AI_GATEWAY_ID
+              ? { gatewayId: process.env.CLOUDFLARE_AI_GATEWAY_ID }
+              : {}),
+            metadata: { app: "effect-forge", runtime: "node", workspace: "archil" },
+          })
+        : process.env.OPENROUTER_API_KEY
+          ? makeOpenRouterLanguageModelLayer({
+              apiKey: process.env.OPENROUTER_API_KEY,
+              model: openRouterModel,
+              appName: "effect-forge",
+            })
+          : undefined;
+    const archilLlmModel =
+      process.env.CLOUDFLARE_ACCOUNT_ID && process.env.CLOUDFLARE_AI_API_TOKEN
+        ? cfAiModel
+        : process.env.OPENROUTER_API_KEY
+          ? openRouterModel
+          : "archil-language-model";
+
+    if (archilClientLayer !== undefined && archilLlmLayer !== undefined) {
+      runners.archil = yield* makeArchilAgentRunner({
+        name: process.env.ARCHIL_API_KEY
+          ? "Archil Workspace Agent"
+          : "Archil Workspace Agent (Mock CoW)",
+        modelName: archilLlmModel,
+        ...(process.env.ARCHIL_BASE_DISK_ID ? { baseDiskId: process.env.ARCHIL_BASE_DISK_ID } : {}),
+        ...(process.env.ARCHIL_REGION ? { region: process.env.ARCHIL_REGION } : {}),
+      }).pipe(Effect.provide(Layer.merge(archilClientLayer, archilLlmLayer)));
+      defaultRunnerId = "archil";
+    } else if (archilClientLayer !== undefined) {
+      runners.archil = {
+        name: process.env.ARCHIL_API_KEY
+          ? "Archil Workspace Agent (set CLOUDFLARE_AI_* or OPENROUTER_API_KEY)"
+          : "Archil Workspace Agent (Mock CoW — set CLOUDFLARE_AI_* or OPENROUTER_API_KEY)",
+        model: archilLlmModel,
+        runTurn: () =>
+          Effect.fail(
+            new AgentRunnerError({
+              message:
+                "Archil agent runner requires an LLM provider: set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_AI_API_TOKEN or OPENROUTER_API_KEY.",
+            }),
+          ),
+      };
+    } else {
+      runners.archil = {
+        name: "Archil Workspace Agent (set ARCHIL_API_KEY or ARCHIL_MOCK=1)",
+        model: archilLlmModel,
+        runTurn: () =>
+          Effect.fail(
+            new AgentRunnerError({
+              message:
+                "Archil agent runner is unavailable: set ARCHIL_API_KEY (or ARCHIL_MOCK=1 for local CoW mock) along with an LLM provider.",
+            }),
+          ),
+      };
     }
 
     const runnerRegistryLayer = makeAgentRunnerRegistryLayer(runners, defaultRunnerId);
@@ -422,6 +641,7 @@ const main = Effect.scoped(
         Effect.gen(function* () {
           yield* bootstrapEnvUsers;
           yield* seedDemoData;
+          yield* seedFormaDemoData;
         }).pipe(
           Effect.provide(ctx),
           Effect.catch((err) => Console.error("Failed to bootstrap/seed local app:", err)),
@@ -431,6 +651,7 @@ const main = Effect.scoped(
 
     const extraRoutes = Layer.mergeAll(
       ForgeUiRoutesLive,
+      FormaUiRoutesLive,
       FactoryApiRoutesLive,
       ActionsRoutesLive.pipe(Layer.provide(actionsLayer)),
       RegistryRoutesLive.pipe(Layer.provide(Layer.merge(blobLayer, packageIndexLayer))),
@@ -448,6 +669,8 @@ const main = Effect.scoped(
     yield* Console.log(`  Data dir:   ${dataDir}`);
     yield* Console.log(`  Web UI:     ${server.url}`);
     yield* Console.log(`  Demo repo:  ${server.url}/ben/effect-forge-demo`);
+    yield* Console.log(`  Forma demo: ${server.url}/ben/forma-demo`);
+    yield* Console.log(`  Forma IDE:  ${server.url}/ben/forma-demo/forma/ide`);
     yield* Console.log(`  Actions UI: ${server.url}/ben/effect-forge-demo/actions`);
     yield* Console.log(`  REST API:   ${server.url}/api/v1/version`);
     yield* Console.log(`  Git clone:  git clone ${server.url}/ben/effect-forge-demo.git`);

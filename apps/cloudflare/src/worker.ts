@@ -6,16 +6,27 @@ import {
   makeEffectStepRunnerLayer,
 } from "@effect-forge/actions";
 import {
+  AgentRunnerError,
   type AgentRunnerRegistry,
   type AgentRunnerShape,
   AgentService,
   AgentServiceLive,
+  DEFAULT_OPENROUTER_MODEL,
   defaultScriptedAgentRunner,
   makeAcpAgentRunner,
   makeAgentRunnerRegistryLayer,
+  makeCloudflareAiGatewayAgentRunner,
+  makeCloudflareAiGatewayLanguageModelLayer,
   makeHttpAcpTransportFactory,
   makeOpenRouterAgentRunner,
+  makeOpenRouterLanguageModelLayer,
 } from "@effect-forge/agents";
+import {
+  makeArchilAgentRunner,
+  makeArchilClientLayer,
+  makeArchilStepRunnerLayer,
+  makeMockArchilClientLayer,
+} from "@effect-forge/archil";
 import {
   type CloudflareQueueBatchLike,
   type CloudflareQueueLike,
@@ -57,6 +68,7 @@ import {
 } from "@effect-forge/core";
 import { FactoryApiRoutesLive } from "@effect-forge/factory-api";
 import { FederationRoutesLive } from "@effect-forge/federation";
+import { FormaUiRoutesLive, makeFormaStepRunnerLayerFromLayer } from "@effect-forge/forma";
 import { ForgeRoutesLive } from "@effect-forge/http";
 import { RegistryRoutesLive } from "@effect-forge/registry";
 import { makeForgeUiRoutes, renderPage, ZooPageComponent } from "@effect-forge/ui";
@@ -78,9 +90,18 @@ export interface ForgeWorkerEnv {
   readonly AGENT_SESSION_DO?: DurableObjectNamespaceLike | undefined;
   readonly ACTIONS_QUEUE?: CloudflareQueueLike | undefined;
   readonly FORGE_SECRETS_KEY?: string | undefined;
+  readonly CLOUDFLARE_ACCOUNT_ID?: string | undefined;
+  readonly CLOUDFLARE_AI_API_TOKEN?: string | undefined;
+  readonly CLOUDFLARE_AI_GATEWAY_ID?: string | undefined;
+  readonly CLOUDFLARE_AI_MODEL?: string | undefined;
   readonly OPENROUTER_API_KEY?: string | undefined;
   readonly OPENROUTER_MODEL?: string | undefined;
   readonly FORGE_ACP_URL?: string | undefined;
+  readonly ARCHIL_API_KEY?: string | undefined;
+  readonly ARCHIL_REGION?: string | undefined;
+  readonly ARCHIL_BASE_URL?: string | undefined;
+  readonly ARCHIL_BASE_DISK_ID?: string | undefined;
+  readonly ARCHIL_MOCK?: string | undefined;
 }
 
 interface DurableObjectStateLike {
@@ -137,16 +158,54 @@ const SiteFastRoutesLive = HttpRouter.use((router) =>
 
 const siteFastWeb = HttpRouter.toWebHandler(SiteFastRoutesLive, { disableLogger: true });
 
+const buildArchilClientLayer = (env: ForgeWorkerEnv) =>
+  env.ARCHIL_API_KEY
+    ? makeArchilClientLayer({
+        apiKey: env.ARCHIL_API_KEY,
+        ...(env.ARCHIL_REGION ? { region: env.ARCHIL_REGION } : {}),
+        ...(env.ARCHIL_BASE_URL ? { baseUrl: env.ARCHIL_BASE_URL } : {}),
+      }).pipe(Layer.orDie)
+    : env.ARCHIL_MOCK === "1"
+      ? makeMockArchilClientLayer(env.ARCHIL_REGION ? { region: env.ARCHIL_REGION } : undefined)
+      : undefined;
+
 const buildAgentRunnerRegistryLayer = (env: ForgeWorkerEnv): Layer.Layer<AgentRunnerRegistry> =>
   Layer.unwrap(
     Effect.gen(function* () {
       const runners: Record<string, AgentRunnerShape> = {
         scripted: defaultScriptedAgentRunner,
       };
+      const cfAiModel = env.CLOUDFLARE_AI_MODEL || "anthropic/claude-sonnet-4-5";
+      const hasCloudflareAi = Boolean(env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_AI_API_TOKEN);
+
+      if (env.CLOUDFLARE_ACCOUNT_ID && env.CLOUDFLARE_AI_API_TOKEN) {
+        runners["cloudflare-ai"] = yield* makeCloudflareAiGatewayAgentRunner({
+          name: "Cloudflare AI Gateway",
+          accountId: env.CLOUDFLARE_ACCOUNT_ID,
+          apiToken: env.CLOUDFLARE_AI_API_TOKEN,
+          model: cfAiModel,
+          ...(env.CLOUDFLARE_AI_GATEWAY_ID ? { gatewayId: env.CLOUDFLARE_AI_GATEWAY_ID } : {}),
+          metadata: { app: "effect-forge", runtime: "cloudflare-workers" },
+        });
+      } else {
+        runners["cloudflare-ai"] = {
+          name: "Cloudflare AI Gateway (set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_AI_API_TOKEN)",
+          model: cfAiModel,
+          runTurn: () =>
+            Effect.fail(
+              new AgentRunnerError({
+                message:
+                  "Cloudflare AI Gateway runner is unavailable: set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_AI_API_TOKEN.",
+              }),
+            ),
+        };
+      }
+
+      const openRouterModel = env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL;
       if (env.OPENROUTER_API_KEY) {
         runners["openrouter"] = yield* makeOpenRouterAgentRunner({
           apiKey: env.OPENROUTER_API_KEY,
-          model: env.OPENROUTER_MODEL ?? "anthropic/claude-sonnet-4",
+          model: openRouterModel,
         });
       }
       if (env.FORGE_ACP_URL) {
@@ -157,11 +216,74 @@ const buildAgentRunnerRegistryLayer = (env: ForgeWorkerEnv): Layer.Layer<AgentRu
           }),
         });
       }
-      const defaultRunnerId = env.OPENROUTER_API_KEY
-        ? "openrouter"
-        : env.FORGE_ACP_URL
-          ? "acp-remote"
-          : "scripted";
+
+      const archilClientLayer = buildArchilClientLayer(env);
+      const archilLlmLayer = hasCloudflareAi
+        ? makeCloudflareAiGatewayLanguageModelLayer({
+            accountId: env.CLOUDFLARE_ACCOUNT_ID!,
+            apiToken: env.CLOUDFLARE_AI_API_TOKEN!,
+            model: cfAiModel,
+            ...(env.CLOUDFLARE_AI_GATEWAY_ID ? { gatewayId: env.CLOUDFLARE_AI_GATEWAY_ID } : {}),
+            metadata: { app: "effect-forge", runtime: "cloudflare-workers", workspace: "archil" },
+          })
+        : env.OPENROUTER_API_KEY
+          ? makeOpenRouterLanguageModelLayer({
+              apiKey: env.OPENROUTER_API_KEY,
+              model: openRouterModel,
+            })
+          : undefined;
+      const archilLlmModel = hasCloudflareAi
+        ? cfAiModel
+        : env.OPENROUTER_API_KEY
+          ? openRouterModel
+          : "archil-language-model";
+
+      if (archilClientLayer !== undefined && archilLlmLayer !== undefined) {
+        runners["archil"] = yield* makeArchilAgentRunner({
+          name: env.ARCHIL_API_KEY ? "Archil Workspace Agent" : "Archil Workspace Agent (Mock CoW)",
+          modelName: archilLlmModel,
+          ...(env.ARCHIL_BASE_DISK_ID ? { baseDiskId: env.ARCHIL_BASE_DISK_ID } : {}),
+          ...(env.ARCHIL_REGION ? { region: env.ARCHIL_REGION } : {}),
+        }).pipe(Effect.provide(Layer.merge(archilClientLayer, archilLlmLayer)));
+      } else if (archilClientLayer !== undefined) {
+        runners["archil"] = {
+          name: env.ARCHIL_API_KEY
+            ? "Archil Workspace Agent (set CLOUDFLARE_AI_* or OPENROUTER_API_KEY)"
+            : "Archil Workspace Agent (Mock CoW — set CLOUDFLARE_AI_* or OPENROUTER_API_KEY)",
+          model: archilLlmModel,
+          runTurn: () =>
+            Effect.fail(
+              new AgentRunnerError({
+                message:
+                  "Archil agent runner requires an LLM provider: set CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_AI_API_TOKEN or OPENROUTER_API_KEY.",
+              }),
+            ),
+        };
+      } else {
+        runners["archil"] = {
+          name: "Archil Workspace Agent (set ARCHIL_API_KEY or ARCHIL_MOCK=1)",
+          model: archilLlmModel,
+          runTurn: () =>
+            Effect.fail(
+              new AgentRunnerError({
+                message:
+                  "Archil agent runner is unavailable: set ARCHIL_API_KEY (or ARCHIL_MOCK=1 for mock CoW) along with an LLM provider.",
+              }),
+            ),
+        };
+      }
+
+      const hasArchilReady = archilClientLayer !== undefined && archilLlmLayer !== undefined;
+      const defaultRunnerId =
+        hasArchilReady && env.ARCHIL_API_KEY
+          ? "archil"
+          : hasCloudflareAi
+            ? "cloudflare-ai"
+            : env.OPENROUTER_API_KEY
+              ? "openrouter"
+              : env.FORGE_ACP_URL
+                ? "acp-remote"
+                : "scripted";
       return makeAgentRunnerRegistryLayer(runners, defaultRunnerId);
     }),
   );
@@ -186,8 +308,18 @@ const buildWorkerRuntimeServices = (env: ForgeWorkerEnv) => {
   const lfsLayer = LfsServiceLive.pipe(Layer.provide(r2BlobLayer));
   const webhookLayer = HttpWebhookDispatcherLive.pipe(Layer.provide(d1MetadataLayer));
 
+  const archilClientLayer = buildArchilClientLayer(env);
+  const baseStepRunnerLayer =
+    env.ARCHIL_API_KEY && archilClientLayer !== undefined
+      ? makeArchilStepRunnerLayer({
+          ...(env.ARCHIL_BASE_DISK_ID ? { baseDiskId: env.ARCHIL_BASE_DISK_ID } : {}),
+          ...(env.ARCHIL_REGION ? { region: env.ARCHIL_REGION } : {}),
+        }).pipe(Layer.provide(archilClientLayer))
+      : makeEffectStepRunnerLayer();
+  const stepRunnerLayer = makeFormaStepRunnerLayerFromLayer(baseStepRunnerLayer);
+
   const actionsLayer = ActionsServiceLive.pipe(
-    Layer.provide(Layer.merge(makeEffectStepRunnerLayer(), d1ActionsStoreLayer)),
+    Layer.provide(Layer.merge(stepRunnerLayer, d1ActionsStoreLayer)),
   );
 
   const forgeBaseDeps = Layer.mergeAll(
@@ -412,6 +544,7 @@ export default {
     const allRoutes = Layer.mergeAll(
       ForgeRoutesLive,
       makeForgeUiRoutes({ homePath: "/explore" }),
+      FormaUiRoutesLive,
       ActionsRoutesLive,
       RegistryRoutesLive,
       FederationRoutesLive,

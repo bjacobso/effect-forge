@@ -265,10 +265,16 @@ const AGENTS_CHAT_CSS = `
 }
 .ef-agent-workspace[data-active-tab="chat"] [data-agent-panel="pr"],
 .ef-agent-workspace[data-active-tab="chat"] [data-agent-panel="code"],
+.ef-agent-workspace[data-active-tab="chat"] [data-agent-panel="forma"],
 .ef-agent-workspace[data-active-tab="pr"] [data-agent-panel="chat"],
 .ef-agent-workspace[data-active-tab="pr"] [data-agent-panel="code"],
+.ef-agent-workspace[data-active-tab="pr"] [data-agent-panel="forma"],
 .ef-agent-workspace[data-active-tab="code"] [data-agent-panel="chat"],
-.ef-agent-workspace[data-active-tab="code"] [data-agent-panel="pr"] {
+.ef-agent-workspace[data-active-tab="code"] [data-agent-panel="pr"],
+.ef-agent-workspace[data-active-tab="code"] [data-agent-panel="forma"],
+.ef-agent-workspace[data-active-tab="forma"] [data-agent-panel="chat"],
+.ef-agent-workspace[data-active-tab="forma"] [data-agent-panel="pr"],
+.ef-agent-workspace[data-active-tab="forma"] [data-agent-panel="code"] {
   display: none;
 }
 .ef-chat-column {
@@ -549,6 +555,7 @@ export const AgentsListPagePropsSchema = Schema.Struct({
   sessions: Schema.Array(AgentSessionSchema),
   runners: Schema.optional(Schema.Array(AgentRunnerDescriptorSchema)),
   agentsEnabled: Schema.optional(Schema.Boolean),
+  isFormaRepo: Schema.optional(Schema.Boolean),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
   error: Schema.optional(Schema.NullOr(Schema.String)),
 });
@@ -567,7 +574,7 @@ export const AgentsListPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, sessions, currentUser, error } = h.props;
+    const { repo, sessions, isFormaRepo, currentUser, error } = h.props;
     const runners = h.props.runners ?? [];
     const agentsEnabled = h.props.agentsEnabled ?? true;
     const baseHref = `/${repo.owner}/${repo.name}/agents`;
@@ -580,6 +587,7 @@ export const AgentsListPageComponent = Html.component({
         defaultBranch: repo.defaultBranch,
         isPrivate: repo.isPrivate,
         description: repo.description,
+        isFormaRepo: Boolean(isFormaRepo),
         activeTab: "agents",
       },
       breadcrumbs: [
@@ -707,7 +715,8 @@ export const AgentSessionPagePropsSchema = Schema.Struct({
   checks: Schema.Array(CommitStatusViewSchema),
   diffFiles: Schema.Array(DiffFileViewSchema),
   gate: Schema.optional(Schema.NullOr(AgentGateSummarySchema)),
-  initialTab: Schema.optional(Schema.Literals(["chat", "pr", "code"])),
+  initialTab: Schema.optional(Schema.Literals(["chat", "pr", "code", "forma"])),
+  isFormaRepo: Schema.optional(Schema.Boolean),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
   error: Schema.optional(Schema.NullOr(Schema.String)),
 });
@@ -884,7 +893,8 @@ export const AgentSessionPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, session, events, checks, diffFiles, gate, currentUser, error } = h.props;
+    const { repo, session, events, checks, diffFiles, gate, isFormaRepo, currentUser, error } =
+      h.props;
     const allSessions = h.props.sessions ?? [session];
     const activeTab = h.props.initialTab ?? "chat";
     const baseHref = `/${repo.owner}/${repo.name}`;
@@ -935,6 +945,7 @@ export const AgentSessionPageComponent = Html.component({
         defaultBranch: repo.defaultBranch,
         isPrivate: repo.isPrivate,
         description: repo.description,
+        isFormaRepo: Boolean(isFormaRepo),
         activeTab: "agents",
       },
       breadcrumbs: [
@@ -1063,6 +1074,15 @@ export const AgentSessionPageComponent = Html.component({
                             })
                           : undefined,
                       ),
+                    isFormaRepo
+                      ? h.button
+                          .class("ef-agent-tab")
+                          .attr("type", "button")
+                          .attr("role", "tab")
+                          .attr("data-agent-tab", "forma")
+                          .attr("data-active", activeTab === "forma" ? "true" : "false")
+                          .children("Forma Preview")
+                      : undefined,
                     h.span
                       .class("ef-agent-summary-line")
                       .children(
@@ -1279,6 +1299,39 @@ export const AgentSessionPageComponent = Html.component({
                         body: EmptyState(h, "No file changes on this branch yet."),
                       }),
                 ),
+
+              // Panel 4: Forma Preview & Semantic Diff
+              isFormaRepo
+                ? h.section
+                    .attr("data-agent-panel", "forma")
+                    .class(x("stack"))
+                    .children(
+                      PanelCard(h, {
+                        title: "Forma Preview & Semantic Diff",
+                        headerRight: h.div.class(x("inlineRow")).children(
+                          Button(h, {
+                            label: "Open in Forma IDE",
+                            href: `${baseHref}/forma/ide?ref=${encodeURIComponent(shortRef(session.branch))}`,
+                            size: "sm",
+                          }),
+                          Button(h, {
+                            label: "Full Preview",
+                            href: `${baseHref}/forma/preview?ref=${encodeURIComponent(shortRef(session.branch))}&base=${encodeURIComponent(shortRef(session.baseBranch))}`,
+                            size: "sm",
+                            variant: "primary",
+                          }),
+                        ),
+                        noPadding: true,
+                        body: h.iframe
+                          .attr(
+                            "src",
+                            `${baseHref}/forma/preview?ref=${encodeURIComponent(shortRef(session.branch))}&base=${encodeURIComponent(shortRef(session.baseBranch))}&embed=1`,
+                          )
+                          .attr("title", `Forma Preview for ${shortRef(session.branch)}`)
+                          .attr("style", "width:100%;min-height:480px;border:0;display:block;"),
+                      }),
+                    )
+                : undefined,
             ),
         ),
         h.el("script", WORKSPACE_INTERACTION_SCRIPT),

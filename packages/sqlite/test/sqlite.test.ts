@@ -401,4 +401,83 @@ describe("@effect-forge/sqlite", () => {
       close();
     }
   });
+
+  it("isolates refs and HEAD across multiple repos sharing one SqlStorageLike", async () => {
+    const { sql, close } = createInMemorySqlStorage();
+    try {
+      const layer = makeSqlGitRefStoreLayer(sql);
+      const oidA = "a".repeat(40);
+      const oidB = "b".repeat(40);
+      const oidBFeat = "c".repeat(40);
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const refs = yield* GitRefStore;
+
+          yield* refs.compareAndSwapRef("repo-a", "refs/heads/main", ZERO_OID, oidA);
+          yield* refs.compareAndSwapRef("repo-b", "refs/heads/main", ZERO_OID, oidB);
+          yield* refs.compareAndSwapRef("repo-b", "refs/heads/feat/forma", ZERO_OID, oidBFeat);
+
+          yield* refs.setHead("repo-a", "refs/heads/main");
+          yield* refs.setHead("repo-b", "refs/heads/develop");
+
+          expect(yield* refs.getRef("repo-a", "refs/heads/main")).toBe(oidA);
+          expect(yield* refs.getRef("repo-b", "refs/heads/main")).toBe(oidB);
+          expect(yield* refs.getRef("repo-a", "refs/heads/feat/forma")).toBeUndefined();
+
+          expect(yield* refs.listRefs("repo-a")).toEqual([{ name: "refs/heads/main", oid: oidA }]);
+          expect(yield* refs.listRefs("repo-b")).toEqual([
+            { name: "refs/heads/feat/forma", oid: oidBFeat },
+            { name: "refs/heads/main", oid: oidB },
+          ]);
+
+          expect(yield* refs.getHead("repo-a")).toBe("refs/heads/main");
+          expect(yield* refs.getHead("repo-b")).toBe("refs/heads/develop");
+
+          // Deleting a ref in repo-b must not affect repo-a
+          yield* refs.compareAndSwapRef("repo-b", "refs/heads/main", oidB, ZERO_OID);
+          expect(yield* refs.getRef("repo-b", "refs/heads/main")).toBeUndefined();
+          expect(yield* refs.getRef("repo-a", "refs/heads/main")).toBe(oidA);
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      close();
+    }
+  });
+
+  it("migrates legacy single-repo git_refs and git_meta tables without crashing", async () => {
+    const { sql, close } = createInMemorySqlStorage();
+    try {
+      const legacyOid = "9".repeat(40);
+      const newOid = "4".repeat(40);
+
+      sql.exec(`
+        CREATE TABLE git_refs (
+          name TEXT PRIMARY KEY,
+          oid TEXT NOT NULL
+        );
+        CREATE TABLE git_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+      `);
+      sql.exec("INSERT INTO git_refs (name, oid) VALUES (?, ?)", "refs/heads/main", legacyOid);
+      sql.exec("INSERT INTO git_meta (key, value) VALUES ('HEAD', ?)", "refs/heads/trunk");
+
+      const layer = makeSqlGitRefStoreLayer(sql);
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const refs = yield* GitRefStore;
+          expect(yield* refs.getRef("", "refs/heads/main")).toBe(legacyOid);
+          expect(yield* refs.getHead("")).toBe("refs/heads/trunk");
+
+          yield* refs.compareAndSwapRef("repo-new", "refs/heads/main", ZERO_OID, newOid);
+          expect(yield* refs.getRef("repo-new", "refs/heads/main")).toBe(newOid);
+          expect(yield* refs.getRef("", "refs/heads/main")).toBe(legacyOid);
+        }).pipe(Effect.provide(layer)),
+      );
+    } finally {
+      close();
+    }
+  });
 });
