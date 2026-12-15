@@ -31,6 +31,7 @@ export const RepoPagePropsSchema = Schema.Struct({
   branches: Schema.Array(Schema.String),
   entries: Schema.Array(TreeEntrySchema),
   readme: Schema.NullOr(Schema.String),
+  isFormaRepo: Schema.optional(Schema.Boolean),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type RepoPageProps = typeof RepoPagePropsSchema.Type;
@@ -105,7 +106,7 @@ export const RepoPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, ref, subpath, branches, entries, readme, currentUser } = h.props;
+    const { repo, ref, subpath, branches, entries, readme, isFormaRepo, currentUser } = h.props;
     const sortedEntries = [...entries].sort((a, b) => {
       if (a.kind === "tree" && b.kind !== "tree") return -1;
       if (a.kind !== "tree" && b.kind === "tree") return 1;
@@ -135,6 +136,7 @@ export const RepoPageComponent = Html.component({
         defaultBranch: repo.defaultBranch,
         isPrivate: repo.isPrivate,
         description: repo.description,
+        isFormaRepo: Boolean(isFormaRepo),
         activeTab: "code",
       },
       breadcrumbs: buildPathBreadcrumbs(repo.owner, repo.name, ref, subpath),
@@ -142,10 +144,23 @@ export const RepoPageComponent = Html.component({
         h.div.class(x("pageToolbar")).children(
           renderBranchSelector(h, repo.owner, repo.name, ref, branches, "tree", subpath),
           h.div.class(x("inlineRow")).children(
+            isFormaRepo
+              ? Button(h, {
+                  label: "Forma IDE",
+                  href: `/${repo.owner}/${repo.name}/forma/ide?ref=${encodeURIComponent(ref)}`,
+                  variant: "primary",
+                })
+              : undefined,
+            isFormaRepo
+              ? Button(h, {
+                  label: "Forma Preview",
+                  href: `/${repo.owner}/${repo.name}/forma/preview?ref=${encodeURIComponent(ref)}`,
+                })
+              : undefined,
             Button(h, {
               label: "Start Agent",
               href: `/${repo.owner}/${repo.name}/agents`,
-              variant: "primary",
+              variant: isFormaRepo ? "secondary" : "primary",
             }),
             Button(h, {
               label: "Commit History",
@@ -249,6 +264,7 @@ export const BlobPagePropsSchema = Schema.Struct({
   content: Schema.String,
   isBinary: Schema.Boolean,
   byteLength: Schema.Number,
+  isFormaRepo: Schema.optional(Schema.Boolean),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type BlobPageProps = typeof BlobPagePropsSchema.Type;
@@ -266,7 +282,17 @@ export const BlobPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, ref, filePath, branches, content, isBinary, byteLength, currentUser } = h.props;
+    const {
+      repo,
+      ref,
+      filePath,
+      branches,
+      content,
+      isBinary,
+      byteLength,
+      isFormaRepo,
+      currentUser,
+    } = h.props;
     const lines = content.length === 0 ? [] : content.replace(/\r\n/g, "\n").split("\n");
     if (lines.length > 0 && lines[lines.length - 1] === "") {
       lines.pop();
@@ -284,6 +310,7 @@ export const BlobPageComponent = Html.component({
         defaultBranch: repo.defaultBranch,
         isPrivate: repo.isPrivate,
         description: repo.description,
+        isFormaRepo: Boolean(isFormaRepo),
         activeTab: "code",
       },
       breadcrumbs: buildPathBreadcrumbs(repo.owner, repo.name, ref, filePath),
@@ -291,6 +318,13 @@ export const BlobPageComponent = Html.component({
         h.div.class(x("pageToolbar")).children(
           renderBranchSelector(h, repo.owner, repo.name, ref, branches, "blob", filePath),
           h.div.class(x("inlineRow")).children(
+            isFormaRepo && (filePath.endsWith(".lisp") || filePath === "forma.json")
+              ? Button(h, {
+                  label: "Open in Forma IDE",
+                  href: `/${repo.owner}/${repo.name}/forma/ide?ref=${encodeURIComponent(ref)}&file=${encodeURIComponent(filePath)}`,
+                  variant: "primary",
+                })
+              : undefined,
             !isBinary
               ? Button(h, {
                   label: "Edit File",

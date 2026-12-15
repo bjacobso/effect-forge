@@ -59,6 +59,7 @@ export const PullsListPagePropsSchema = Schema.Struct({
   repo: RepositorySchema,
   stateFilter: Schema.NullOr(Schema.Literals(["open", "closed", "merged"])),
   pulls: Schema.Array(PullRequestSchema),
+  isFormaRepo: Schema.optional(Schema.Boolean),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type PullsListPageProps = typeof PullsListPagePropsSchema.Type;
@@ -76,7 +77,7 @@ export const PullsListPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, stateFilter, pulls, currentUser } = h.props;
+    const { repo, stateFilter, pulls, isFormaRepo, currentUser } = h.props;
     const baseHref = `/${repo.owner}/${repo.name}/pulls`;
 
     return pageShell(h, {
@@ -87,6 +88,7 @@ export const PullsListPageComponent = Html.component({
         defaultBranch: repo.defaultBranch,
         isPrivate: repo.isPrivate,
         description: repo.description,
+        isFormaRepo: Boolean(isFormaRepo),
         activeTab: "pulls",
       },
       breadcrumbs: [
@@ -155,6 +157,7 @@ export const PullDetailPagePropsSchema = Schema.Struct({
   diffFiles: Schema.Array(DiffFileViewSchema),
   reviews: Schema.optional(Schema.Array(PullRequestReviewSchema)),
   commitStatuses: Schema.optional(Schema.Array(CommitStatusViewSchema)),
+  isFormaRepo: Schema.optional(Schema.Boolean),
   currentUser: Schema.optional(Schema.NullOr(Schema.String)),
 });
 export type PullDetailPageProps = typeof PullDetailPagePropsSchema.Type;
@@ -174,7 +177,7 @@ export const PullDetailPageComponent = Html.component({
     HtmlHead.lang("en"),
   ],
   view: (h) => {
-    const { repo, pull, comments, diffFiles, currentUser } = h.props;
+    const { repo, pull, comments, diffFiles, isFormaRepo, currentUser } = h.props;
     const reviews = h.props.reviews ?? [];
     const commitStatuses = h.props.commitStatuses ?? [];
     const pullHref = `/${repo.owner}/${repo.name}/pulls/${pull.number}`;
@@ -212,6 +215,7 @@ export const PullDetailPageComponent = Html.component({
         defaultBranch: repo.defaultBranch,
         isPrivate: repo.isPrivate,
         description: repo.description,
+        isFormaRepo: Boolean(isFormaRepo),
         activeTab: "pulls",
       },
       breadcrumbs: [
@@ -314,6 +318,32 @@ export const PullDetailPageComponent = Html.component({
                     { defaultMode: "split" },
                   ),
                 )
+              : undefined,
+            isFormaRepo
+              ? PanelCard(h, {
+                  title: "Forma Preview & Semantic Diff",
+                  headerRight: h.div.class(x("inlineRow")).children(
+                    Button(h, {
+                      label: "Open in Forma IDE",
+                      href: `/${repo.owner}/${repo.name}/forma/ide?ref=${encodeURIComponent(shortRef(pull.headRef))}`,
+                      size: "sm",
+                    }),
+                    Button(h, {
+                      label: "Full Preview",
+                      href: `/${repo.owner}/${repo.name}/forma/preview?ref=${encodeURIComponent(shortRef(pull.headRef))}&base=${encodeURIComponent(shortRef(pull.baseRef))}`,
+                      size: "sm",
+                      variant: "primary",
+                    }),
+                  ),
+                  noPadding: true,
+                  body: h.iframe
+                    .attr(
+                      "src",
+                      `/${repo.owner}/${repo.name}/forma/preview?ref=${encodeURIComponent(shortRef(pull.headRef))}&base=${encodeURIComponent(shortRef(pull.baseRef))}&embed=1`,
+                    )
+                    .attr("title", `Forma Preview for PR #${pull.number}`)
+                    .attr("style", "width:100%;min-height:420px;border:0;display:block;"),
+                })
               : undefined,
             h.section.children(
               SectionTitle(h, "Reviews", reviews.length),

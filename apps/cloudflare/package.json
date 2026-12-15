@@ -11,10 +11,12 @@
   "dependencies": {
     "@effect-forge/actions": "workspace:*",
     "@effect-forge/agents": "workspace:*",
+    "@effect-forge/archil": "workspace:*",
     "@effect-forge/cloudflare": "workspace:*",
     "@effect-forge/core": "workspace:*",
     "@effect-forge/factory-api": "workspace:*",
     "@effect-forge/federation": "workspace:*",
+    "@effect-forge/forma": "workspace:*",
     "@effect-forge/git": "workspace:*",
     "@effect-forge/http": "workspace:*",
     "@effect-forge/registry": "workspace:*",

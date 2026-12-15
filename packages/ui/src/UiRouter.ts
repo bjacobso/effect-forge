@@ -87,6 +87,62 @@ const isBinaryBytes = (bytes: Uint8Array): boolean => {
 const shortBranchName = (refName: string): string =>
   refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : refName;
 
+const hasFormaJson = (
+  forge: ForgeServiceShape,
+  owner: string,
+  repo: string,
+  ref: string,
+): Effect.Effect<boolean> =>
+  forge.readFile(owner, repo, ref, "forma.json").pipe(
+    Effect.map(() => true),
+    Effect.catch(() => Effect.succeed(false)),
+  );
+
+const defaultFormaTemplateFiles = (
+  repoName: string,
+  template: "forma-starter" | "forma-forms",
+): Record<string, string> => {
+  const workflow = `name: Forma Check
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  check:
+    runs-on: forma
+    steps:
+      - name: Check Forma project
+        uses: forma/check
+`;
+  if (template === "forma-forms") {
+    return {
+      "forma.json": JSON.stringify(
+        {
+          name: repoName,
+          version: "0.1.0",
+          entry: "src/forms.lisp",
+          template: "forma-forms",
+        },
+        null,
+        2,
+      ),
+      "src/forms.lisp": `; ${repoName} — Forma Forms starter\n(define greeting "Hello from Forma Forms")\ngreeting\n`,
+      ".forge/workflows/forma.yml": workflow,
+    };
+  }
+  return {
+    "forma.json": JSON.stringify(
+      {
+        name: repoName,
+        version: "0.1.0",
+        entry: "src/main.lisp",
+        template: "forma-starter",
+      },
+      null,
+      2,
+    ),
+    "src/main.lisp": `; ${repoName} — Forma Starter\n(define greeting "Hello from Forma")\ngreeting\n`,
+    ".forge/workflows/forma.yml": workflow,
+  };
+};
+
 type UiRouteError = ForgeError | ActionsStorageError | AgentError;
 
 const errorStatus = (err: UiRouteError): { readonly status: number; readonly title: string } => {
@@ -245,6 +301,11 @@ const renderRepoTree = (
       }
     }
 
+    const isFormaRepo =
+      (subpath === "" &&
+        entries.some((entry) => entry.kind === "blob" && entry.name === "forma.json")) ||
+      (subpath !== "" && (yield* hasFormaJson(forge, owner, repoName, ref)));
+
     const html = yield* renderPage(RepoPageComponent, {
       repo,
       ref,
@@ -252,6 +313,7 @@ const renderRepoTree = (
       branches,
       entries: [...entries],
       readme,
+      isFormaRepo,
       currentUser,
     });
     return htmlResponse(html);
@@ -313,6 +375,16 @@ const toWorkflowRunView = (run: WorkflowRun): WorkflowRunView => ({
 
 export interface ForgeUiRoutesOptions {
   readonly homePath?: "/" | "/explore" | undefined;
+  readonly provisionTemplate?:
+    | ((options: {
+        readonly forge: ForgeServiceShape;
+        readonly owner: string;
+        readonly repo: string;
+        readonly defaultBranch: string;
+        readonly template: string;
+        readonly authorName: string;
+      }) => Effect.Effect<void, ForgeError>)
+    | undefined;
 }
 
 export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
@@ -424,6 +496,7 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
             const defaultBranch = (form.defaultBranch ?? "main").trim() || "main";
             const autoInit = form.autoInit === "on" || form.autoInit === "true";
             const isPrivate = form.isPrivate === "on" || form.isPrivate === "true";
+            const template = (form.template ?? "").trim();
 
             if (!owner || !name) {
               const users = yield* forge.listUsers();
@@ -441,8 +514,37 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
               description,
               defaultBranch,
               isPrivate,
-              autoInit,
+              autoInit: autoInit || template.length > 0,
             });
+
+            if (template === "forma-starter" || template === "forma-forms") {
+              const authorName = currentUser ?? owner;
+              if (options?.provisionTemplate) {
+                yield* options.provisionTemplate({
+                  forge,
+                  owner: repo.owner,
+                  repo: repo.name,
+                  defaultBranch: repo.defaultBranch,
+                  template,
+                  authorName,
+                });
+              } else {
+                const nowMs = yield* Clock.currentTimeMillis;
+                yield* forge.commitFiles(repo.owner, repo.name, {
+                  branch: repo.defaultBranch,
+                  files: defaultFormaTemplateFiles(repo.name, template),
+                  author: {
+                    name: authorName,
+                    email: `${authorName}@effect-forge.local`,
+                    timestamp: Math.floor(nowMs / 1000),
+                    timezone: "+0000",
+                  },
+                  message: `Initialize ${template} template\n`,
+                });
+              }
+              return redirectResponse(`/${repo.owner}/${repo.name}/forma/ide`);
+            }
+
             return redirectResponse(`/${repo.owner}/${repo.name}`);
           }),
         ),
@@ -512,6 +614,9 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
             const binary = isBinaryBytes(bytes);
             const content = binary ? "" : textDecoder.decode(bytes);
 
+            const isFormaRepo =
+              filePath === "forma.json" || (yield* hasFormaJson(forge, owner, repoName, ref));
+
             const html = yield* renderPage(BlobPageComponent, {
               repo,
               ref,
@@ -520,6 +625,7 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
               content,
               isBinary: binary,
               byteLength: bytes.byteLength,
+              isFormaRepo,
               currentUser,
             });
             return htmlResponse(html);
@@ -862,10 +968,12 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
 
             const repo = yield* forge.getRepo(owner, repoName);
             const pulls = yield* forge.listPullRequests(owner, repoName, stateFilter ?? undefined);
+            const isFormaRepo = yield* hasFormaJson(forge, owner, repoName, repo.defaultBranch);
             const html = yield* renderPage(PullsListPageComponent, {
               repo,
               stateFilter,
               pulls: [...pulls],
+              isFormaRepo,
               currentUser,
             });
             return htmlResponse(html);
@@ -912,6 +1020,9 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
               targetUrl: s.targetUrl,
             }));
             const diffFiles = yield* diffRefs(forge, owner, repoName, pull.baseRef, pull.headRef);
+            const isFormaRepo =
+              (yield* hasFormaJson(forge, owner, repoName, pull.headRef)) ||
+              (yield* hasFormaJson(forge, owner, repoName, pull.baseRef));
 
             const html = yield* renderPage(PullDetailPageComponent, {
               repo,
@@ -920,6 +1031,7 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
               reviews: [...reviews],
               commitStatuses,
               diffFiles,
+              isFormaRepo,
               currentUser,
             });
             return htmlResponse(html);
@@ -1428,8 +1540,11 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
           });
 
           const tabParam = queryParam(req, "tab");
-          const initialTab: "chat" | "pr" | "code" =
-            tabParam === "pr" || tabParam === "code" ? tabParam : "chat";
+          const initialTab: "chat" | "pr" | "code" | "forma" =
+            tabParam === "pr" || tabParam === "code" || tabParam === "forma" ? tabParam : "chat";
+          const isFormaRepo =
+            (yield* hasFormaJson(forge, owner, repoName, session.branch)) ||
+            (yield* hasFormaJson(forge, owner, repoName, session.baseBranch));
 
           const html = yield* renderPage(AgentSessionPageComponent, {
             repo,
@@ -1444,6 +1559,7 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
               blockers: gateResult.blockers.map(formatGateBlocker),
             },
             initialTab,
+            isFormaRepo,
             currentUser,
             error: null,
           });
@@ -1460,11 +1576,14 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
             const repoName = params.repo ?? "";
             const repo = yield* forge.getRepo(owner, repoName);
 
+            const isFormaRepo = yield* hasFormaJson(forge, owner, repoName, repo.defaultBranch);
+
             if (agentsOpt._tag === "None") {
               const html = yield* renderPage(AgentsListPageComponent, {
                 repo,
                 sessions: [],
                 agentsEnabled: false,
+                isFormaRepo,
                 currentUser,
                 error: null,
               });
@@ -1493,6 +1612,7 @@ export const makeForgeUiRoutes = (options?: ForgeUiRoutesOptions) => {
               sessions: [...sessions],
               runners: [...runners],
               agentsEnabled: true,
+              isFormaRepo,
               currentUser,
               error: null,
             });

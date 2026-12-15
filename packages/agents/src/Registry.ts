@@ -33,7 +33,12 @@ export const makeAgentRunnerRegistry = (
       ? defaultId
       : (entries[0]?.[0] ?? defaultScriptedAgentRunner.name);
 
-  const descriptors: ReadonlyArray<AgentRunnerDescriptor> = entries.map(([id, runner]) => ({
+  const orderedEntries = [
+    ...entries.filter(([id]) => id === resolvedDefaultId),
+    ...entries.filter(([id]) => id !== resolvedDefaultId),
+  ];
+
+  const descriptors: ReadonlyArray<AgentRunnerDescriptor> = orderedEntries.map(([id, runner]) => ({
     id,
     name: runner.name,
     model: runner.model ?? null,

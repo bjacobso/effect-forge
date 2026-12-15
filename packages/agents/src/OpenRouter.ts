@@ -8,9 +8,11 @@ import {
   makeEffectAiAgentRunnerLayer,
 } from "./Runners.js";
 
+export const DEFAULT_OPENROUTER_MODEL = "google/gemini-4-hydrogen";
+
 export interface OpenRouterOptions {
   readonly apiKey: string;
-  readonly model: string;
+  readonly model?: string | undefined;
   readonly baseUrl?: string | undefined;
   readonly appName?: string | undefined;
   readonly siteUrl?: string | undefined;
@@ -28,7 +30,7 @@ export const makeOpenRouterLanguageModelLayer = (
   makeOpenAiCompatLanguageModelLayer({
     baseUrl: options.baseUrl ?? "https://openrouter.ai/api/v1",
     apiKey: options.apiKey,
-    model: options.model,
+    model: options.model ?? DEFAULT_OPENROUTER_MODEL,
     providerName: "OpenRouter",
     headers: {
       ...(options.siteUrl !== undefined ? { "http-referer": options.siteUrl } : {}),
@@ -49,7 +51,7 @@ export const makeOpenRouterAgentRunnerLayer = (
 ): Layer.Layer<AgentRunner> =>
   makeEffectAiAgentRunnerLayer({
     name: options.name ?? "openrouter",
-    modelName: options.model,
+    modelName: options.model ?? DEFAULT_OPENROUTER_MODEL,
     ...(options.systemPrompt !== undefined ? { systemPrompt: options.systemPrompt } : {}),
   }).pipe(Layer.provide(makeOpenRouterLanguageModelLayer(options)));
 
